@@ -2879,9 +2879,9 @@ class ConstEvaluator:
                 raise token.error(f"attempt to shift {direction} by `{right.value}_{right.kind or 'i32'}`, "
                                   f"which would overflow") from None
             if word == "/" and right.value == 0:
-                raise token.error(f"attempt to divide `{left.value}{suffix}` by zero") from None
+                raise token.error(f"division by zero: attempt to divide `{left.value}{suffix}` by zero") from None
             if word == "%" and right.value == 0:
-                raise token.error(f"attempt to calculate the remainder of `{left.value}{suffix}` "
+                raise token.error(f"division by zero: attempt to calculate the remainder of `{left.value}{suffix}` "
                                   f"with a divisor of zero") from None
             raise token.error(f"attempt to compute `{left.value}{suffix} {word} {right.value}{suffix}`, "
                               f"which would overflow") from None
