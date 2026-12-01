@@ -11849,12 +11849,16 @@ class Ownership:
                     cursor, holder = self.keep_loan(cursor, loan, expr.token)
                     temporaries.append((holder, expr.token))
             elif holds_references(self.annotation(expr)):
-                # A by-value argument like Option<&T> keeps its borrow, which a result holding references carries on.
+                # A by-value argument like Option<&T> keeps its borrow, which a result holding references carries on,
+                # unless the callee strips that reference, as Option<&T>::copied does.
                 cursor, loan = self.lower_holding(expr, scope, cursor)
                 if loan:
                     cursor, holder = self.keep_loan(cursor, loan, expr.token)
                     temporaries.append((holder, expr.token))
-                    held.append(loan)
+                    declared = function.params[index][2] if function and index < len(function.params) else None
+                    if not (declared is not None and any(contained_references(declared))
+                            and not any(contained_references(function.result))):
+                        held.append(loan)
                     passed.setdefault(index, loan)
             else:
                 cursor = self.lower(expr, scope, cursor)
