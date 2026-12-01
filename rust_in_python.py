@@ -46,7 +46,8 @@ class RustError(Exception):
 
 CONST_RUNTIME_ONLY = ("unsupported constant expression", "unsupported statement in a constant block",
                       "constant bindings require an immutable scalar value", "constant block requires a result",
-                      "scalar constant conditionals require an else branch", "const functions currently require")
+                      "scalar constant conditionals require an else branch", "const functions currently require",
+                      "recursive const functions are unsupported")
 
 
 def const_runtime_only(error):
@@ -2725,6 +2726,436 @@ def resolve_const_operands(expression, resolve, *, defer_const=False):
 
 
 @dataclass(frozen=True)
+class ConstAggregate:
+    kind: str
+    items: tuple
+    fields: tuple | None = None
+
+    def item(self, name, token):
+        if self.fields is not None and name in self.fields:
+            return self.fields.index(name)
+        if self.fields is None and name.isdigit() and int(name) < len(self.items):
+            return int(name)
+        raise token.error("unsupported constant expression")
+
+
+CONST_UNIT = ConstAggregate("tuple", ())
+CONST_EVAL_STEP_LIMIT = 500_000
+
+
+class ConstEvaluator:
+    """Runs const fn calls, loops, and mutable locals in constant contexts the way rustc's const evaluator does."""
+
+    def __init__(self, parser):
+        self.parser = parser
+        self.generics = {}
+        self.steps = 0
+        self.functions = {}
+
+    def step(self, token):
+        self.steps += 1
+        if self.steps > CONST_EVAL_STEP_LIMIT:
+            raise token.error("constant evaluation is taking a long time")
+
+    def conform(self, value, annotation, token):
+        annotation = substitute(annotation, self.generics)
+        if isinstance(value, ConstValue) and annotation in CONST_VALUE_TYPES:
+            if annotation in INTEGER_TYPES:
+                if type(value.value) is not int:
+                    raise token.error(f"expected a {annotation} constant")
+                lower, upper = INTEGER_BOUNDS[annotation]
+                if not lower <= value.value < upper:
+                    raise token.error("this arithmetic operation will overflow")
+            elif annotation in FLOAT_TYPES and type(value.value) is int:
+                raise token.error(f"expected a {annotation} constant")
+            elif annotation in FLOAT_TYPES:
+                return ConstValue(rounded_float(value.value, annotation), annotation)
+            return replace(value, kind=annotation)
+        if isinstance(value, ConstAggregate) and isinstance(annotation, ArrayType) and value.kind == "array":
+            return replace(value, items=tuple(self.conform(item, annotation.element, token) for item in value.items))
+        if isinstance(value, ConstAggregate) and isinstance(annotation, TupleType) and value.kind == "tuple":
+            return replace(value, items=tuple(self.conform(item, kind, token)
+                                              for item, kind in zip(value.items, annotation.elements)))
+        return value
+
+    def scalar(self, expr, hint=None, locals=None):
+        if any(not isinstance(value, (ConstValue, ConstAggregate)) for value in (locals or {}).values()):
+            raise expr.token.error("unsupported constant expression")
+        value = self.eval(expr, [dict(locals or {})], hint)
+        if not isinstance(value, ConstValue):
+            raise expr.token.error("unsupported constant expression")
+        return value
+
+    def lookup(self, env, token):
+        for scope in reversed(env):
+            if token.key in scope:
+                return scope
+        return None
+
+    def bind(self, pattern, value, scope):
+        pattern = ungroup(pattern)
+        kind, token = pattern.kind, pattern.token
+        if kind == "wild" or kind == "rest":
+            return True
+        if kind == "bind":
+            scope[token.key] = value
+            return True
+        if kind == "pattern_binding":
+            if not self.bind(pattern.args[1], value, scope):
+                return False
+            return self.bind(pattern.args[0], value, scope)
+        if kind == "literal":
+            if pattern.args[0] == "()":
+                return True
+            return isinstance(value, ConstValue) and value.value == pattern.args[1]
+        if kind == "pattern_range":
+            first, last, inclusive = pattern.args
+            number = ordinal(value.value)
+            if first is not None and number < ordinal(first.args[1]):
+                return False
+            return last is None or number < ordinal(last.args[1]) + int(inclusive)
+        if kind == "or":
+            return any(self.bind(alternative, value, scope) for alternative in pattern.args)
+        if kind in {"pattern_anonymous_tuple", "pattern_array"} and isinstance(value, ConstAggregate):
+            items = pattern.args
+            if any(ungroup(item).kind == "rest" for item in items):
+                raise token.error("unsupported constant expression")
+            return len(items) == len(value.items) and all(self.bind(item, part, scope)
+                                                          for item, part in zip(items, value.items))
+        if kind == "pattern_record" and isinstance(value, ConstAggregate) and value.kind == token.text:
+            fields, _ = pattern.args
+            return all(self.bind(item, value.items[value.item(name.text, name)], scope) for name, item in fields)
+        raise token.error("unsupported constant expression")
+
+    def assign(self, place, value, env):
+        place = ungroup(place)
+        if place.kind == "name":
+            scope = self.lookup(env, place.token)
+            if scope is None:
+                raise place.token.error("unsupported constant expression")
+            scope[place.token.key] = value
+            return
+        if place.kind in {"field", "index"}:
+            base, selector = place.args
+            aggregate = self.eval(base, env)
+            if not isinstance(aggregate, ConstAggregate):
+                raise place.token.error("unsupported constant expression")
+            if place.kind == "field":
+                position = aggregate.item(selector.text if isinstance(selector, Token) else str(selector), place.token)
+            else:
+                position = self.position(aggregate, self.eval(selector, env, "usize"), place.token)
+            items = list(aggregate.items)
+            items[position] = value
+            self.assign(base, replace(aggregate, items=tuple(items)), env)
+            return
+        raise place.token.error("unsupported constant expression")
+
+    def position(self, aggregate, index, token):
+        if aggregate.kind != "array" or not isinstance(index, ConstValue) or type(index.value) is not int:
+            raise token.error("unsupported constant expression")
+        if not 0 <= index.value < len(aggregate.items):
+            raise token.error(f"index out of bounds: the length is {len(aggregate.items)} "
+                              f"but the index is {index.value}")
+        return index.value
+
+    def arithmetic(self, word, left, right, token, hint):
+        if word in COMPARE:
+            return ConstValue(COMPARE[word](left.value, right.value), "bool")
+        if left.boolean and right.boolean and word in BITWISE:
+            return ConstValue(BITWISE[word](left.value, right.value), "bool")
+        if word in SHIFTS:
+            kind = left.kind or (hint if hint in INTEGER_TYPES else None)
+        else:
+            kind = left.kind or right.kind or (hint if hint in NUMBER_TYPES else None)
+        floating = isinstance(left.value, float)
+        try:
+            value = binary(word, left.value, right.value, token,
+                           kind or ("f64" if floating else "i128"), runtime=True)
+        except RustPanic:
+            suffix = f"_{kind or 'i32'}"
+            if word in SHIFTS:
+                direction = "left" if word == "<<" else "right"
+                raise token.error(f"attempt to shift {direction} by `{right.value}_{right.kind or 'i32'}`, "
+                                  f"which would overflow") from None
+            if word == "/" and right.value == 0:
+                raise token.error(f"attempt to divide `{left.value}{suffix}` by zero") from None
+            if word == "%" and right.value == 0:
+                raise token.error(f"attempt to calculate the remainder of `{left.value}{suffix}` "
+                                  f"with a divisor of zero") from None
+            raise token.error(f"attempt to compute `{left.value}{suffix} {word} {right.value}{suffix}`, "
+                              f"which would overflow") from None
+        return ConstValue(value, kind)
+
+    def call(self, expr, env):
+        token = expr.token
+        if token.text not in self.parser.modules.const_functions:
+            raise token.error("unsupported constant expression")
+        if token.text not in self.functions:
+            self.functions[token.text] = self.parser.modules.read_const_function(token.text)
+        parser, function = self.functions[token.text]
+        if len(expr.args) != len(function.params):
+            raise token.error(f"expected {len(function.params)} const function arguments")
+        generics = {}
+        supplied = tuple(substitute(argument, self.generics) for argument in expr.type_arguments or ())
+        for parameter, argument in zip(function.type_parameters, supplied):
+            if parameter.const_type:
+                if not isinstance(argument, ConstValue):
+                    raise token.error("unsupported constant expression")
+                generics[parameter] = replace(argument, kind=parameter.const_type)
+        if any(parameter.const_type and parameter not in generics for parameter in function.type_parameters):
+            raise token.error("unsupported constant expression")
+        arguments = [self.eval(argument, env, substitute(kind, generics) if kind in CONST_VALUE_TYPES else None)
+                     for argument, (_, _, kind) in zip(expr.args, function.params)]
+        self.step(token)
+        outer = self.parser, self.generics
+        self.parser, self.generics = parser, generics
+        try:
+            scope = {name.key: self.conform(argument, kind, name)
+                     for argument, (name, _, kind) in zip(arguments, function.params) if name.text != "_"}
+            try:
+                value = self.eval(function.body, [scope], function.result)
+            except Return as signal:
+                value = signal.args[0]
+            return self.conform(value, function.result, function.name)
+        finally:
+            self.parser, self.generics = outer
+
+    def eval(self, expr, env, hint=None):
+        expr = ungroup(expr)
+        kind, token, args = expr.kind, expr.token, expr.args
+        if kind == "literal":
+            if args[0] == "()":
+                return CONST_UNIT
+            if args[0] not in CONST_VALUE_TYPES:
+                raise token.error("unsupported constant expression")
+            value = args[1]
+            if args[0] in FLOAT_TYPES:
+                value = float_literal_value(value, hint if expr.unsuffixed and hint in FLOAT_TYPES else args[0], token)
+            return ConstValue(value, None if expr.unsuffixed else args[0])
+        if kind == "name":
+            scope = self.lookup(env, token)
+            if scope is None:
+                return self.parser.const_expression(expr, hint)
+            value = scope[token.key]
+            if not isinstance(value, (ConstValue, ConstAggregate)):
+                raise token.error("unsupported constant expression")
+            return value
+        if kind in {"const_value", "static_item"}:
+            value = substitute(args[0], self.generics)
+            if not isinstance(value, ConstValue):
+                raise token.error("unsupported constant expression")
+            return value
+        if kind in {"lazy_const", "lazy_static"}:
+            item = args[0]
+            if item.mutable:
+                raise token.error("unsupported constant expression")
+            outer = self.generics
+            self.generics = {}
+            try:
+                return self.conform(self.eval(item.expression, [{}], item.annotation), item.annotation, item.name)
+            finally:
+                self.generics = outer
+        if kind == "inline_const":
+            return self.eval(args[0], env, hint)
+        if kind in {"block", "loop", "while"}:
+            try:
+                if kind == "block":
+                    statements, tail = args
+                    inner = [*env, {}]
+                    for statement in statements:
+                        self.eval(statement, inner)
+                    return CONST_UNIT if tail is None else self.eval(tail, inner, hint)
+                while True:
+                    self.step(token)
+                    if kind == "while":
+                        condition = self.eval(args[0], env, "bool")
+                        if not condition.value:
+                            return CONST_UNIT
+                    try:
+                        self.eval(args[-1], env)
+                    except Continue as signal:
+                        label = signal.args[0]
+                        if label is not None and (expr.label is None or label.text != expr.label.text):
+                            raise
+            except Break as signal:
+                label = signal.args[0]
+                if (label is None and kind == "block") or (
+                        label is not None and (expr.label is None or label.text != expr.label.text)):
+                    raise
+                return CONST_UNIT if signal.args[1] is None else signal.args[1]
+        if kind in {"let", "parameter_let"}:
+            pattern, annotation, initializer, otherwise = args
+            if initializer is None:
+                if pattern.kind != "bind":
+                    raise token.error("unsupported constant expression")
+                env[-1][pattern.token.key] = None
+                return None
+            value = self.conform(self.eval(initializer, env, annotation), annotation, token)
+            scope = {}
+            if not self.bind(pattern, value, scope):
+                if otherwise is None:
+                    raise token.error("unsupported constant expression")
+                self.eval(otherwise, env)
+            env[-1].update(scope)
+            return None
+        if kind == "discard":
+            self.eval(args[0], env)
+            return None
+        if kind == "if":
+            condition, yes, no = args
+            if self.eval(condition, env, "bool").value:
+                return self.eval(yes, env, hint)
+            return self.eval(no, env, hint) if no is not None else CONST_UNIT
+        if kind == "match":
+            scrutinee, arms = args
+            value = self.eval(scrutinee, env)
+            for pattern, guard, body in arms:
+                scope = {}
+                if self.bind(pattern, value, scope):
+                    inner = [*env, scope]
+                    if guard is None or self.eval(guard, inner, "bool").value:
+                        return self.eval(body, inner, hint)
+            raise token.error("unsupported constant expression")
+        if kind == "return":
+            raise Return(self.eval(args[0], env) if args[0] is not None else CONST_UNIT)
+        if kind == "break":
+            raise Break(expr.label, self.eval(args[0], env) if args[0] is not None else None)
+        if kind == "continue":
+            raise Continue(expr.label)
+        if kind == "assign":
+            left, right = args
+            if token.text == "=":
+                self.assign(left, self.eval(right, env), env)
+                return None
+            current = self.eval(left, env)
+            value = self.eval(right, env, None if token.text in {"<<=", ">>="} else current.kind)
+            self.assign(left, self.arithmetic(token.text[:-1], current, value, token, current.kind), env)
+            return None
+        if kind == "binary":
+            word = token.text
+            if word in {"&&", "||"}:
+                left = self.eval(args[0], env, "bool")
+                if left.value == (word == "||"):
+                    return left
+                return self.eval(args[1], env, "bool")
+            operand_hint = None if word in COMPARE else hint
+            left = self.eval(args[0], env, operand_hint)
+            right = self.eval(args[1], env, None if word in SHIFTS else left.kind if isinstance(left, ConstValue)
+                              else operand_hint)
+            if (isinstance(left, ConstValue) and left.kind is None and isinstance(right, ConstValue)
+                    and word not in SHIFTS):
+                left = replace(left, kind=right.kind)
+            if word in {"==", "!="} and isinstance(left, ConstAggregate) and isinstance(right, ConstAggregate):
+                return ConstValue((left == right) == (word == "=="), "bool")
+            if not isinstance(left, ConstValue) or not isinstance(right, ConstValue):
+                raise token.error("unsupported constant expression")
+            return self.arithmetic(word, left, right, token, hint)
+        if kind == "unary" and token.text in {"-", "!"}:
+            value = self.eval(args[0], env, hint)
+            if not isinstance(value, ConstValue):
+                raise token.error("unsupported constant expression")
+            width = value.kind or (hint if hint in CONST_VALUE_TYPES else None)
+            if token.text == "!":
+                return ConstValue(complement(value.value, width or ("bool" if value.boolean else "i128")), value.kind)
+            if isinstance(value.value, float):
+                return ConstValue(-value.value, value.kind)
+            if width in INTEGER_TYPES and not INTEGER_BOUNDS[width][0] <= -value.value < INTEGER_BOUNDS[width][1]:
+                raise token.error(f"attempt to negate `{value.value}_{width}`, which would overflow")
+            return ConstValue(-value.value, value.kind)
+        if kind == "cast":
+            operand, target = args
+            if target not in CONST_VALUE_TYPES:
+                raise token.error("unsupported constant expression")
+            value = self.eval(operand, env)
+            if not isinstance(value, ConstValue):
+                raise token.error("unsupported constant expression")
+            return ConstValue(convert_scalar(value.value, target), target)
+        if kind == "tuple":
+            return ConstAggregate("tuple", tuple(self.eval(item, env) for item in args))
+        if kind == "array":
+            element = hint.element if isinstance(hint, ArrayType) else None
+            return ConstAggregate("array", tuple(self.eval(item, env, element) for item in args))
+        if kind == "array_repeat":
+            value, count = args
+            count = substitute(count, self.generics)
+            if not isinstance(count, ConstValue):
+                raise token.error("unsupported constant expression")
+            return ConstAggregate("array", (self.eval(value, env, hint.element if isinstance(hint, ArrayType)
+                                                      else None),) * count.value)
+        if kind == "record":
+            explicit, update = args
+            values = {name.text: self.eval(value, env) for name, value in explicit}
+            if update:
+                base = self.eval(update, env)
+                if not isinstance(base, ConstAggregate) or base.kind != token.text:
+                    raise token.error("unsupported constant expression")
+                values = dict(zip(base.fields, base.items)) | values
+            return ConstAggregate(token.text, tuple(values.values()), tuple(values))
+        if kind == "field":
+            aggregate = self.eval(args[0], env)
+            if not isinstance(aggregate, ConstAggregate):
+                raise token.error("unsupported constant expression")
+            name = args[1].text if isinstance(args[1], Token) else str(args[1])
+            return aggregate.items[aggregate.item(name, token)]
+        if kind == "index":
+            aggregate = self.eval(args[0], env)
+            if not isinstance(aggregate, ConstAggregate):
+                raise token.error("unsupported constant expression")
+            return aggregate.items[self.position(aggregate, self.eval(args[1], env, "usize"), token)]
+        if kind == "method":
+            receiver, *arguments = args
+            value = self.eval(receiver, env)
+            if token.text in {"len", "is_empty"} and not arguments and isinstance(value, ConstAggregate):
+                if value.kind != "array":
+                    raise token.error("unsupported constant expression")
+                return ConstValue(len(value.items) if token.text == "len" else not value.items,
+                                  "usize" if token.text == "len" else "bool")
+            if not isinstance(value, ConstValue) or type(value.value) is not int or value.kind not in INTEGER_TYPES:
+                raise token.error("unsupported constant expression")
+            operands = [self.eval(argument, env) for argument in arguments]
+            width, number = INTEGER_WIDTHS[value.kind], value.value
+            if token.text in {"wrapping_add", "wrapping_sub", "wrapping_mul"} and len(operands) == 1:
+                word = {"wrapping_add": "+", "wrapping_sub": "-", "wrapping_mul": "*"}[token.text]
+                return ConstValue(truncate_integer(ARITHMETIC[word](number, operands[0].value), value.kind), value.kind)
+            if token.text == "pow" and len(operands) == 1:
+                result = number ** operands[0].value
+                if not INTEGER_BOUNDS[value.kind][0] <= result < INTEGER_BOUNDS[value.kind][1]:
+                    raise token.error("evaluation panicked: attempt to multiply with overflow")
+                return ConstValue(result, value.kind)
+            unsigned = number % (1 << width)
+            results = {"count_ones": bin(unsigned).count("1"),
+                       "leading_zeros": width - unsigned.bit_length(),
+                       "trailing_zeros": (unsigned & -unsigned).bit_length() - 1 if unsigned else width,
+                       "is_power_of_two": number > 0 and number & (number - 1) == 0,
+                       "abs": abs(number)}
+            if token.text not in results or operands:
+                raise token.error("unsupported constant expression")
+            if token.text == "abs" and abs(number) >= INTEGER_BOUNDS[value.kind][1]:
+                raise token.error("evaluation panicked: attempt to negate with overflow")
+            result_kind = {"abs": value.kind, "is_power_of_two": "bool"}.get(token.text, "u32")
+            return ConstValue(results[token.text], result_kind)
+        if kind == "call":
+            return self.call(expr, env)
+        if kind == "panic":
+            if not args:
+                message = PANIC_PREFIXES.get(token.text, "explicit panic")
+            else:
+                template, *values = args
+                template = ungroup(template)
+                if template.kind != "literal" or template.args[0] != STATIC_STR:
+                    raise token.error("unsupported constant expression")
+                pieces = re.split(r"(\{\{|\}\}|\{\})", template.args[1])
+                values = iter(ungroup(value).args[1]
+                              if ungroup(value).kind == "literal" and ungroup(value).args[0] == STATIC_STR
+                              else self.eval(value, env).value for value in values)
+                rendered = "".join({"{{": "{", "}}": "}"}.get(piece) or (
+                    display(next(values), False) if piece == "{}" else piece) for piece in pieces)
+                message = rendered if token.text == "panic" else f"{PANIC_PREFIXES[token.text]}: {rendered}"
+            raise token.error(f"evaluation panicked: {message}")
+        raise token.error("unsupported constant expression")
+
+
+@dataclass(frozen=True)
 class TupleType:
     elements: tuple
 
@@ -4250,6 +4681,13 @@ class Parser:
         expression = self.expression()
         if (annotation not in CONST_VALUE_TYPES or mutable) and self.modules is not None:
             # Non-scalar constants are re-evaluated at each use; statics are initialized once on first use.
+            if not mutable and not self.in_std:
+                evaluator = ConstEvaluator(self)
+                try:
+                    evaluator.conform(evaluator.eval(expression, [{}], annotation), annotation, name)
+                except RustError as error:
+                    if not const_runtime_only(error):
+                        raise
             self.expect(";")
             self.modules.lazy_items[name.text] = LazyItem(name, "static" if static else "const", annotation,
                                                           expression, mutable)
@@ -5601,6 +6039,12 @@ class Parser:
         if expr.kind == "call" and expr.qualified is None and expr.type_arguments is None:
             if self.modules is None or expr.token.text not in self.modules.const_functions:
                 raise expr.token.error("constant evaluation requires a const function")
+            if not defer_const:
+                try:
+                    return ConstEvaluator(self).scalar(expr, hint, locals)
+                except RustError as error:
+                    if not const_runtime_only(error):
+                        raise
             parser, function = self.modules.read_const_function(expr.token.text)
             if (len(expr.args) != len(function.params) or function.type_parameters
                     or any(kind not in CONST_VALUE_TYPES for _, _, kind in function.params)):
@@ -5615,6 +6059,12 @@ class Parser:
                 # Loops and mutable locals are evaluated by running the function at first use.
                 raise expr.token.error("unsupported constant expression") from error
         if expr.kind == "block":
+            if not defer_const and self.modules is not None:
+                try:
+                    return ConstEvaluator(self).scalar(expr, hint, locals)
+                except RustError as error:
+                    if not const_runtime_only(error):
+                        raise
             statements, tail = expr.args
             if tail is None:
                 raise expr.token.error("constant block requires a result")
@@ -5771,6 +6221,8 @@ class Parser:
                         and (not left.kind or not right.kind or left.kind == right.kind)):
                     return ConstValue(binary(word, left.value, right.value, expr.token,
                                              kind or hint or "i32"), kind)
+        if not defer_const and expr.kind != "name" and self.modules is not None:
+            return ConstEvaluator(self).scalar(expr, hint, locals)
         raise expr.token.error("unsupported constant expression")
 
     def record_fields(self, parse_value, shorthand):
@@ -7064,20 +7516,22 @@ class Checker:
             if not isinstance(expr, Expr) or expr.kind == "closure":
                 return
             kind, word = expr.kind, expr.token.text
+            if kind == "for":
+                raise expr.token.error(f"cannot use `for` loop in {context}")
             target = self.program.call_functions.get(id(expr))
             dispatch = self.program.dispatches.get(id(expr))
             if (kind == "string" and word.endswith("String::from")) or kind in {"box", "format"} or (
                     kind in {"vector", "vector_repeat"} and word == "@vec" and expr.args):
                 shown = {"box": "Box::new", "format": "format!", "vector": "vec!",
                          "vector_repeat": "vec!"}.get(kind, "String::from")
-                raise expr.token.error(f"cannot call non-const function {shown!r} in {item.kind}s")
+                raise expr.token.error(f"cannot call non-const function {shown!r} in {context}")
             if kind in {"call", "method"} and dispatch is not None and dispatch[0]:
                 raise expr.token.error(f"cannot call non-const method {dispatch[2]!r} of trait "
-                                       f"{dispatch[0].replace(MODULE_SEPARATOR, '::')} in {item.kind}s")
+                                       f"{dispatch[0].replace(MODULE_SEPARATOR, '::')} in {context}")
             if (kind == "call" and isinstance(target, Function) and target.name.source_file != "<std>"
                     and self.program.functions.get(target.name.text) is target
                     and target.name.text not in self.modules.const_functions):
-                raise expr.token.error(f"cannot call non-const function {word!r} in {item.kind}s")
+                raise expr.token.error(f"cannot call non-const function {word!r} in {context}")
             visit(expr.args)
 
         for item in self.modules.lazy_items.values():
@@ -7088,7 +7542,12 @@ class Checker:
                 raise item.name.error(f"`{item.annotation}` cannot be shared between threads safely")
             if item.kind == "static" and item.name.expansion_site:
                 continue
+            context = f"{item.kind}s"
             visit(item.expression)
+        context = "constant functions"
+        for function in self.program.functions.values():
+            if function.name.source_file != "<std>" and function.name.text in self.modules.const_functions:
+                visit(function.body)
 
     def check_function(self, function):
         self.check_bounds(function.type_parameters, function.name)
