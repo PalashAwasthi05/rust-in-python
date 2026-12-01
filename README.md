@@ -52,7 +52,7 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - Immutable `'static` references in records, tuples, arrays, and supported generic values
 - Reference returns, lifetime elision, named lifetime bounds, and immutable `'static` references
 - Generic functions, structs, and enums with inferred and explicit type arguments, associated-type constraints, and argument-position `impl Trait`
-- Opaque owned return types in free functions and inherent methods with `-> impl Trait` and associated-type bindings
+- Opaque owned return types in free functions, inherent methods, and trait methods (each impl with its own type, defaults included) with `-> impl Trait` and associated-type bindings
 - Type aliases in type positions, including lifetime, type, and const parameters
 - Built-in trait bounds for copying, cloning, formatting, comparing, and constructing defaults
 - User-defined traits, supertraits, inherent and trait `impl` blocks, default methods, and associated items
