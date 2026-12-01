@@ -93,6 +93,9 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - Lifetime parameters on structs and impls, and references stored in structs, tuples, vectors, and maps
 - Items nested inside function bodies, non-scalar `const` items, `static mut`, and `unsafe` blocks
 - Drops in Rust order at scope exit, on reassignment, for discarded temporaries, and through `mem::drop`
+- `async fn`, including methods, `async` and `async move` blocks, async closures, and `.await` on futures and `IntoFuture` values, with `await` outside an async body rejected
+- Lazy futures: an async body runs only when polled, suspends at an `.await` whose future is pending, and drops its live locals when an unfinished future is dropped
+- Hand-written `Future` impls with `self: Pin<&mut Self>` receivers, `self: Arc<Self>` and `self: &Arc<Self>` receivers, and block_on loops and task-queue executors over `Pin<Box<dyn Future>>`
 
 ## What the standard library has
 
@@ -107,6 +110,7 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `VecDeque`, and `BinaryHeap`, with the entry API
 - `Rc`, `Weak`, `RefCell`, `Cell`, `Mutex`, `RwLock`, and atomics
 - `thread::spawn` and `mpsc` channels, `std::io` for stdin and stdout, `std::env`, and `std::time`
+- `std::future` (`Future`, `IntoFuture`, `ready`, `pending`, `poll_fn`), `std::pin` (`Pin`, `pin!`, `Box::pin`), and `std::task` (`Context`, `Poll`, `Waker` with `Waker::noop`, and `Wake` for `Arc` wakers)
 
 ## Match something
 
@@ -307,4 +311,4 @@ Trait objects support shared and mutable references, `Box`, and `Rc`. Generic as
 
 Declarative macros preserve definition-site local bindings and labels, caller-supplied tokens, and fragment opacity. Textual inheritance, `#[macro_use]` modules, `#[macro_export(local_inner_macros)]`, crate-root paths, and macro re-exports work within a crate. Python diagnostics for source files point to the original file and use the invocation location for generated macro tokens. The optional host supports compiled cross-crate macro expansion and generated local bindings.
 
-Threads run one at a time: `thread::spawn` runs its closure to completion before returning, which is one valid schedule but deadlocks on programs that need two threads to make progress together. `HashMap` and `HashSet` iterate in insertion order, which rustc never promises, so output that prints them unsorted can differ from a compiled run. `RefCell` does not panic on conflicting borrows. File and network IO, processes, `async`, procedural derive macros other than the built-in derives, Cargo integration, and native code generation are not implemented.
+Threads run one at a time: `thread::spawn` runs its closure to completion before returning, which is one valid schedule but deadlocks on programs that need two threads to make progress together. `HashMap` and `HashSet` iterate in insertion order, which rustc never promises, so output that prints them unsorted can differ from a compiled run. `RefCell` does not panic on conflicting borrows. An async body runs on its own Python thread that hands control back and forth with whoever polls it, so only one runs at a time. `RawWaker` and `RawWakerVTable` are missing because raw pointers are, and `Unpin` is not checked, so `Pin::new` accepts any pointer. File and network IO, processes, procedural derive macros other than the built-in derives, Cargo integration, and native code generation are not implemented.
