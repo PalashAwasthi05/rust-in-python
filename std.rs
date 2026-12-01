@@ -3909,6 +3909,9 @@ pub mod future {
         type Output = T;
         fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> { async_poll::<T, F>(self.get_mut(), cx) }
     }
+    impl<T, F> Drop for AsyncBlock<T, F> {
+        fn drop(&mut self) { async_cancel(self.task); }
+    }
     pub fn async_block<T, F: FnOnce() -> T>(body: F) -> AsyncBlock<T, F> {
         AsyncBlock { body: body, task: 0, marker: PhantomData }
     }
@@ -3925,6 +3928,7 @@ pub mod future {
     fn async_poll<T, F>(future: &mut AsyncBlock<T, F>, cx: &mut Context<'_>) -> Poll<T>;
     fn async_context<'a>() -> &'a mut Context<'a>;
     fn async_suspend();
+    fn async_cancel(task: usize);
 }
 
 pub mod task {

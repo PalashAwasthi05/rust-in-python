@@ -18336,6 +18336,10 @@ def rust_green_local(interpreter, result, key):
     return Address(slot[1])
 
 
+class AsyncCancelled(BaseException):
+    """Unwinds a suspended async body whose future was dropped, so its live locals drop as they would in Rust."""
+
+
 class AsyncTask:
     """An async block's body running as a coroutine: a Python thread that runs only while its future is polled.
 
@@ -18356,6 +18360,7 @@ class AsyncTask:
         self.context = None
         self.outcome = None
         self.finished = False
+        self.cancelled = False
 
     def save(self):
         interpreter = self.interpreter
@@ -18412,6 +18417,21 @@ class AsyncTask:
         self.suspended.release()
         self.resume.acquire()
         self.restore(state)
+        if self.cancelled:
+            raise AsyncCancelled
+
+    def cancel(self):
+        if self.thread is None or self.finished:
+            return
+        self.cancelled = self.finished = True
+        state = self.save()
+        self.interpreter.async_task = self
+        self.resume.release()
+        self.suspended.acquire()
+        self.restore(state)
+        outcome, self.outcome = self.outcome, None
+        if not outcome[0] and not isinstance(outcome[1], AsyncCancelled):
+            raise outcome[1]
 
 
 @intrinsic
@@ -18420,7 +18440,7 @@ def rust_async_poll(interpreter, result, future, context):
     ident = future.child(Token("task", 0, 0)).read()
     if not ident:
         body = future.child(Token("body", 0, 0))
-        ident = len(tasks) + 1
+        ident = interpreter.async_count = getattr(interpreter, "async_count", 0) + 1
         tasks[ident] = AsyncTask(interpreter, body.read())
         body.write(MOVED_OUT)
         future.child(Token("task", 0, 0)).write(ident)
@@ -18429,6 +18449,13 @@ def rust_async_poll(interpreter, result, future, context):
     if value is None and not task.finished:
         return interpreter.variant(result, "Pending")
     return interpreter.variant(result, "Ready", value)
+
+
+@intrinsic
+def rust_async_cancel(interpreter, result, ident):
+    task = interpreter.__dict__.get("async_tasks", {}).pop(ident, None)
+    if task is not None:
+        task.cancel()
 
 
 @intrinsic
