@@ -57,7 +57,7 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - Built-in trait bounds for copying, cloning, formatting, comparing, and constructing defaults
 - User-defined traits, supertraits, inherent and trait `impl` blocks, default methods, and associated items
 - Const generic parameters and fixed-size arrays with length inference, indexing, repeat literals, and patterns
-- Scalar `const fn` calls, inline const blocks, and conditional constant expressions
+- `const fn` evaluated at compile time with recursion, loops, mutable locals, early return, `match`, and struct, array, and tuple values, in const items, statics, array lengths, const generic arguments, and inline const blocks
 - Immutable scalar `static` items with shared borrows and macro-expanded initializers
 - Borrowed slices, array-to-slice coercion, range indexing, and patterns on dereferenced slices
 - `Vec<T>`, `vec!`, indexing, slice views, and basic vector mutation
@@ -301,7 +301,7 @@ The move checker tracks record and tuple-struct fields separately and treats enu
 
 The borrow checker is strict where it can trace a reference and permissive where it cannot. References stored inside tuples, vectors, structs, and maps, references returned without a traceable input, references produced by closures, and the results of interior mutability like `RefCell::borrow_mut` are not tracked. Programs that rustc accepts run. Some programs that rustc rejects for those reasons also run.
 
-Generic bodies are checked against their declared trait bounds. Const parameters support integer widths, `bool`, and `char`. Dependent const expressions cover checked arithmetic and comparisons with structural matching, plus Rust's unit-array bound syntax. Recursion and mutation in constant evaluation remain open.
+Generic bodies are checked against their declared trait bounds. Const parameters support integer widths, `bool`, and `char`. Dependent const expressions cover checked arithmetic and comparisons with structural matching, plus Rust's unit-array bound syntax. Constant evaluation reports overflow, division by zero, out-of-bounds indexing, and panics as compile errors and stops runaway loops after 500,000 steps; `const fn` methods and enum values in constant contexts still run at first use.
 
 Trait objects support shared and mutable references, `Box`, and `Rc`. Generic associated types support type, const, and lifetime parameters. Higher-ranked equalities can tie a projected reference to its receiver's borrow. Trait specialization and inference for unconstrained lending projections remain open.
 

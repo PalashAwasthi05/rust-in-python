@@ -1514,6 +1514,7 @@ class Modules:
         self.statics = {}
         self.const_functions = {}
         self.active_const_functions = set()
+        self.const_methods = set()
         self.type_aliases = {}
         self.alias_names = set()
         self.lazy_items = {}
@@ -4871,7 +4872,8 @@ class Parser:
                 self.expect(";")
                 continue
             constant = self.accept("const")
-            if constant and self.current.text in {"fn", "unsafe"}:
+            const_method = bool(constant) and self.current.text in {"fn", "unsafe"}
+            if const_method:
                 # A `const fn` method behaves like any other method at run time.
                 constant = None
             unsafe = self.current.text == "unsafe" and self.peek() == "fn"
@@ -4915,6 +4917,8 @@ class Parser:
                 function.unsafe = unsafe and not self.in_std
             function.visible_from = visible
             methods[name.text] = function
+            if const_method and self.modules is not None:
+                self.modules.const_methods.add(internal.text)
             if function.body is not None or (self.in_std and not declaration):
                 program.functions[internal.text] = function
         return methods, associated
@@ -7530,7 +7534,8 @@ class Checker:
                                        f"{dispatch[0].replace(MODULE_SEPARATOR, '::')} in {context}")
             if (kind == "call" and isinstance(target, Function) and target.name.source_file != "<std>"
                     and self.program.functions.get(target.name.text) is target
-                    and target.name.text not in self.modules.const_functions):
+                    and target.name.text not in self.modules.const_functions
+                    and target.name.text not in self.modules.const_methods):
                 raise expr.token.error(f"cannot call non-const function {word!r} in {context}")
             visit(expr.args)
 
@@ -7546,7 +7551,8 @@ class Checker:
             visit(item.expression)
         context = "constant functions"
         for function in self.program.functions.values():
-            if function.name.source_file != "<std>" and function.name.text in self.modules.const_functions:
+            if function.name.source_file != "<std>" and (function.name.text in self.modules.const_functions
+                                                         or function.name.text in self.modules.const_methods):
                 visit(function.body)
 
     def check_function(self, function):
