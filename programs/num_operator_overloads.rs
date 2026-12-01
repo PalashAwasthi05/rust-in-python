@@ -58,7 +58,7 @@ fn main() {
     println!("{}", (-8.0f64).powf(1.0 / 3.0));
     println!("{}", 0.0f64.ln());
     println!("{}", 1e308f64 * 10.0);
-    println!("{}", (1.0f64).exp_m1());
+    println!("{:.15}", (1.0f64).exp_m1());
     println!("{}", 1e-10f64.ln_1p());
     println!("{}", f64::consts_check());
 }
