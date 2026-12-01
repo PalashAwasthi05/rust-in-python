@@ -3807,6 +3807,9 @@ class Program:
                 # An `impl Iterator` is IntoIterator with the same Item.
                 return self.normalize(AssociatedType(owner, "Item", ITERATOR), seen)
             if (annotation.item == "IntoIter" and annotation.trait in {None, INTO_ITERATOR}
+                    and isinstance(owner, OpaqueType) and ITERATOR in owner.bounds):
+                return owner
+            if (annotation.item == "IntoIter" and annotation.trait in {None, INTO_ITERATOR}
                     and not isinstance(owner, (TypeParameter, TypeVariable, AssociatedType, OpaqueType))
                     and self.implementation(owner, INTO_ITERATOR) is None):
                 builtin = self.builtin_iterator_type(owner)
@@ -3865,9 +3868,25 @@ class Program:
         if isinstance(annotation, AppliedType):
             return AppliedType(annotation.name, tuple(self.normalize(arg, seen) for arg in annotation.arguments))
         if isinstance(annotation, OpaqueType):
-            return replace(annotation, arguments=tuple(self.normalize(arg, seen) for arg in annotation.arguments),
-                           bindings=tuple((binding.map_arguments(functools.partial(self.normalize, seen=seen)),
-                                           self.normalize(kind, seen)) for binding, kind in annotation.bindings))
+            annotation = replace(annotation, arguments=tuple(self.normalize(arg, seen) for arg in annotation.arguments),
+                                 bindings=tuple((binding.map_arguments(functools.partial(self.normalize, seen=seen)),
+                                                 self.normalize(kind, seen)) for binding, kind in annotation.bindings))
+            if not annotation.function.startswith("@trait:"):
+                return annotation
+            # A trait method's `impl Trait` is the return type of the implementing method once Self is known.
+            prefix, _, method = annotation.function.rpartition(":")
+            trait = self.traits[prefix.removeprefix("@trait:")]
+            declared = trait.methods[method]
+            given = dict(zip(declared.type_parameters, annotation.arguments))
+            owner = given[trait.self_type]
+            found = None if isinstance(owner, (TypeParameter, TypeVariable)) else self.implementation(
+                owner, trait.name.text, arguments_wanted=tuple(given[parameter] for parameter in trait.parameters) or None)
+            if not found or method not in found[0].methods:
+                return annotation
+            impl, arguments = found
+            function = impl.methods[method]
+            arguments.update(zip(function.method_parameters, (given[parameter] for parameter in declared.method_parameters)))
+            return self.normalize(substitute(function.result, arguments), seen)
         if isinstance(annotation, TupleType):
             return TupleType(tuple(self.normalize(kind, seen) for kind in annotation.elements))
         if isinstance(annotation, ArrayType):
@@ -3879,6 +3898,9 @@ class Program:
     def concrete_type(self, annotation):
         seen = set()
         while isinstance(annotation, OpaqueType):
+            if annotation.function.startswith("@trait:") and (implemented := self.normalize(annotation)) != annotation:
+                annotation = implemented
+                continue
             function = self.functions[annotation.function]
             if annotation in seen:
                 raise function.name.error("cannot resolve recursive opaque return type")
@@ -4648,8 +4670,6 @@ class Parser:
         result = "()"
         if self.accept("->"):
             if opaque := self.accept("impl"):
-                if self.current_trait is not None:
-                    raise opaque.error("opaque return types in trait methods are unsupported")
                 bindings = {}
                 bounds = self.trait_bounds(bindings=bindings, signature=lifetimes)
                 result = OpaqueType(name.text, frozenset(bounds), tuple(self.type_parameters.values()),
@@ -7817,6 +7837,17 @@ class Checker:
                 actual_types = tuple(self.resolve(kind) for _, _, kind in method.params)
                 required_result = self.resolve(substitute(required.result, bindings))
                 actual_result = self.resolve(method.result)
+                if isinstance(required.result, OpaqueType):
+                    for bound in sorted(required.result.bounds):
+                        self.obligation(actual_result, bound, method.name)
+                    for binding, expected in substitute(required.result, bindings).bindings:
+                        if binding.item == CALL_ITEM:
+                            self.require_callable(actual_result, expected, method.name)
+                        elif binding.item != ARGS_ITEM:
+                            trait_name = self.program.associated_trait(binding.bound, binding.item)
+                            self.require_associated_equality(binding.project(actual_result, trait_name), expected,
+                                                             method.name)
+                    required_result = actual_result
                 required_signature = self.effective_function(required, required_types, required_result)
                 actual_signature = self.effective_function(method, actual_types, actual_result)
                 if impl.token.module[:1] == STD_ROOT:
@@ -7867,9 +7898,10 @@ class Checker:
         if isinstance(annotation, AppliedType):
             return AppliedType(annotation.name, tuple(self.resolve(arg) for arg in annotation.arguments))
         if isinstance(annotation, OpaqueType):
-            return replace(annotation, arguments=tuple(self.resolve(arg) for arg in annotation.arguments),
-                           bindings=tuple((binding.map_arguments(self.resolve), self.resolve(kind))
-                                          for binding, kind in annotation.bindings))
+            resolved = replace(annotation, arguments=tuple(self.resolve(arg) for arg in annotation.arguments),
+                               bindings=tuple((binding.map_arguments(self.resolve), self.resolve(kind))
+                                              for binding, kind in annotation.bindings))
+            return self.program.normalize(resolved) if resolved.function.startswith("@trait:") else resolved
         if isinstance(annotation, TupleType):
             return TupleType(tuple(map(self.resolve, annotation.elements)))
         if isinstance(annotation, ArrayType):
@@ -8380,7 +8412,8 @@ class Checker:
             while parts:
                 part = parts.pop()
                 if isinstance(part, OpaqueType):
-                    visit(part.function)
+                    if part.function in witnesses:
+                        visit(part.function)
                     for argument in part.arguments:
                         parts.extend(self.type_parts(argument))
                 elif isinstance(part, FunctionType):
@@ -8547,7 +8580,7 @@ class Checker:
                 if method.self_sized:
                     continue
                 if (method.associated_const or method.method_parameters or not self.has_receiver(method)
-                        or self.mentions_self(method.result, trait.self_type)
+                        or isinstance(method.result, OpaqueType) or self.mentions_self(method.result, trait.self_type)
                         or any(self.mentions_self(kind, trait.self_type) for _, _, kind in method.params[1:])):
                     raise token.error(f"{name} is not dyn-compatible")
         given = dict(annotation.bindings)
