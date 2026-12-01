@@ -328,7 +328,14 @@ def token_trees(tokens):
             stack.pop()
             stack[-1][1].append(TokenGroup(opening, tuple(items), token))
         else:
-            stack[-1][1].append(token)
+            items = stack[-1][1]
+            if token.text == "fn" and items and tree_text(items[-1]) == "async" or (
+                    token.text == "fn" and len(items) > 1 and tree_text(items[-1]) == "unsafe"
+                    and tree_text(items[-2]) == "async"):
+                # `async fn` parses as a plain function whose body becomes an async block.
+                del items[-1 if tree_text(items[-1]) == "async" else -2]
+                ASYNC_FUNCTIONS.add(token_position(token))
+            items.append(token)
     raise AssertionError("missing end of input")
 
 
@@ -1271,6 +1278,11 @@ WEAK = MODULE_SEPARATOR.join(("std", "rc", "Weak"))
 ARC = MODULE_SEPARATOR.join(("std", "sync", "Arc"))
 ARC_WEAK = MODULE_SEPARATOR.join(("std", "sync", "Weak"))
 RC_TYPES = {RC, ARC}
+PIN = MODULE_SEPARATOR.join(("std", "pin", "Pin"))
+FUTURE = MODULE_SEPARATOR.join(("std", "future", "Future"))
+ASYNC_BLOCK = MODULE_SEPARATOR.join(("std", "future", "async_block"))
+AWAIT_FUTURE = MODULE_SEPARATOR.join(("std", "future", "await_future"))
+INTO_FUTURE = MODULE_SEPARATOR.join(("std", "future", "into_future"))
 # Send and Sync for std types whose implementation here (single-threaded, built on Rc and RefCell) would give the
 # wrong answer structurally: each entry is False or the traits every type argument needs.
 AUTO_TRAIT_RULES = {
@@ -3087,6 +3099,7 @@ ALLOWED_LINTS = set()
 UNSAFE_FUNCTIONS = set()
 # Positions of tokens inside an unsafe block or function, where calling an `unsafe fn` is allowed.
 UNSAFE_TOKENS = set()
+ASYNC_FUNCTIONS = set()
 
 
 def token_position(token):
@@ -4153,13 +4166,15 @@ class Parser:
                 self.impl_item(program, token)
                 continue
             constant = self.accept("const")
-            unsafe = token_position(self.expect("fn")) in UNSAFE_FUNCTIONS
+            keyword = self.expect("fn")
+            unsafe = token_position(keyword) in UNSAFE_FUNCTIONS
             name = self.declare_token(self.identifier())
             if name.text in program.functions:
                 raise name.error(f"duplicate function {name.text!r}")
             self.unsafe_depth += unsafe
             try:
-                function = self.function(name, declaration=self.in_std)
+                function = self.function(name, declaration=self.in_std,
+                                         asynchronous=token_position(keyword) in ASYNC_FUNCTIONS)
             finally:
                 self.unsafe_depth -= unsafe
             if constant:
@@ -4172,7 +4187,7 @@ class Parser:
     def in_std(self):
         return bool(self.unit and self.unit.path[:1] == STD_ROOT)
 
-    def function(self, name, *, method=False, declaration=False):
+    def function(self, name, *, method=False, declaration=False, asynchronous=False):
         outer_parameters = self.type_parameters
         outer_lifetimes = self.lifetime_scope
         lifetimes, parameters = self.generic_parameters()
@@ -4209,6 +4224,9 @@ class Parser:
                                     tuple(bindings.items()))
             else:
                 result = self.type_name(signature=lifetimes)
+        if asynchronous:
+            result = OpaqueType(name.text, frozenset({FUTURE}), tuple(self.type_parameters.values()),
+                                ((AssociatedBinding(FUTURE, "Output"), result),))
         self.sized_receiver = False
         self.method_outer_parameters = set(outer_parameters) - set(parameters) if method else set()
         self.method_where_bounds = []
@@ -4230,6 +4248,8 @@ class Parser:
                 raise pattern_bindings[0].token.error("parameter patterns require a function body")
             statements, tail = body.args
             body.args = ([*pattern_bindings, *statements], tail)
+        if asynchronous and body is not None:
+            body = Expr("block", body.token, ([], Expr("async", body.token, (body, True, result.bindings[0][1]))))
         function = Function(name, params, result, body, return_inputs, tuple(self.type_parameters.values()),
                             method_parameters=tuple(parameters.values()) if method else (),
                             lifetimes=lifetimes, self_sized=sized_receiver)
@@ -4329,11 +4349,13 @@ class Parser:
             if borrowed:
                 raise name.error("an explicitly typed receiver cannot also use '&self' syntax")
             annotation = self.type_name(signature=lifetimes)
-            allowed = (annotation == self.self_type
-                       or isinstance(annotation, ReferenceType) and annotation.inner == self.self_type
-                       or is_box(annotation) and annotation.arguments[0] == self.self_type)
-            if not allowed:
-                raise name.error("receiver type must be Self, a reference to Self, or Box<Self>")
+            pointee = annotation.arguments[0] if isinstance(annotation, AppliedType) and annotation.name == PIN else annotation
+            if pointee != self.self_type and isinstance(pointee, ReferenceType):
+                pointee = pointee.inner
+            if pointee != self.self_type and isinstance(pointee, AppliedType) and pointee.name in {BOX, *RC_TYPES}:
+                pointee = pointee.arguments[0]
+            if pointee != self.self_type:
+                raise name.error("receiver type must be Self, a reference to Self, or Self behind Box, Rc, Arc, or Pin")
         elif borrowed:
             annotation = ReferenceType(annotation, mutable, lifetime.text if lifetime else None)
         return name, mutable and not borrowed, annotation
@@ -4439,8 +4461,7 @@ class Parser:
             unsafe = self.current.text == "unsafe" and self.peek() == "fn"
             if unsafe:
                 self.advance()
-            if not constant:
-                self.expect("fn")
+            asynchronous = not constant and token_position(self.expect("fn")) in ASYNC_FUNCTIONS
             name = self.identifier()
             if name.text in methods:
                 raise name.error(f"duplicate method {name.text!r}")
@@ -4471,7 +4492,8 @@ class Parser:
             else:
                 self.unsafe_depth += unsafe
                 try:
-                    function = self.function(internal, method=True, declaration=declaration or self.in_std)
+                    function = self.function(internal, method=True, declaration=declaration or self.in_std,
+                                             asynchronous=asynchronous)
                 finally:
                     self.unsafe_depth -= unsafe
                 function.unsafe = unsafe and not self.in_std
@@ -5090,6 +5112,9 @@ class Parser:
                 left = Expr("field", dot, (left, replace(name, text=first)))
                 dot = replace(name, text=".", column=name.column + len(first))
                 name = replace(name, text=second, column=dot.column + 1)
+            if name.text == "await" and self.edition != "2015":
+                left = Expr("await", name, (left,))
+                continue
             if not (is_identifier(name.text) or re.fullmatch(r'0|[1-9][0-9]*', name.text)):
                 raise name.error("expected a field name or tuple field index")
             name = replace(name, text=identifier_text(name.text)) if name.text.startswith("r#") else name
@@ -5212,6 +5237,15 @@ class Parser:
             return Expr("vector", token, tuple(elements))
         if word in {"|", "||"} or word == "move" and self.current.text in {"|", "||"}:
             return self.closure(token, self.advance().text if word == "move" else word)
+        if word == "async" and self.edition != "2015" and (
+                self.current.text in {"{", "|", "||"} or self.current.text == "move" and self.peek() in {"{", "|", "||"}):
+            by_move = bool(self.accept("move"))
+            if self.current.text == "{":
+                return Expr("async", token, (self.block(), by_move, None))
+            closure = self.closure(replace(token, text="move" if by_move else "async"), self.advance().text)
+            params, declared, body, by_move = closure.args
+            closure.args = (params, None, Expr("async", token, (body, True, declared)), by_move)
+            return closure
         if word == "<":
             owner = self.type_name()
             if self.accept(">"):
@@ -6987,6 +7021,8 @@ class Checker:
         self.deref_sources = {}
         self.pretyped = {}
         self.std_string_search = False
+        self.in_async = False
+        self.async_bodies = set()
 
     def pin_all_projections(self):
         """Record the trait of each `T::Item` on a type parameter, so substitution keeps it unambiguous."""
@@ -7106,6 +7142,7 @@ class Checker:
             scope.bindings[name.key] = Binding(annotation, mutable)
         self.check_type(function.result, function.name, allow_never=True)
         self.result = function.result
+        self.in_async = False
         opaque = isinstance(self.result, OpaqueType)
         if opaque:
             self.result = TypeVariable("opaque return type", function.name)
@@ -7277,7 +7314,7 @@ class Checker:
                     self.check_type(kind, impl.token)
                 resolved = self.resolve(kind)
                 if (isinstance(resolved, AssociatedType) and resolved.item == name
-                        and resolved.owner == impl.target):
+                        and resolved.owner == impl.target and resolved.trait in {None, impl.trait}):
                     raise impl.token.error("associated type cannot resolve to itself")
                 if (isinstance(resolved, ReferenceType) and resolved.lifetime != "'static"
                         and impl.token.module[:1] != STD_ROOT and resolved.lifetime is None
@@ -8574,6 +8611,14 @@ class Checker:
             if unsized is not None:
                 self.check_dyn_conversion(*unsized, expr.token)
                 result = expected
+        elif (isinstance(result, AppliedType) and isinstance(expected, AppliedType) and result.name == expected.name == PIN
+              and is_box(self.resolve(result.arguments[0])) and is_box(self.resolve(expected.arguments[0]))
+              and isinstance(self.resolve(self.resolve(expected.arguments[0]).arguments[0]), DynType)
+              and not isinstance(self.resolve(self.resolve(result.arguments[0]).arguments[0]), DynType)):
+            # Pin<Box<T>> unsizes to Pin<Box<dyn Trait>> as its pointer does.
+            self.check_dyn_conversion(self.resolve(result.arguments[0]).arguments[0],
+                                      self.resolve(expected.arguments[0]).arguments[0], expr.token)
+            result = expected
         result = self.coerce_reference(expr, result, expected, scope)
         self.program.expr_types[id(expr)] = result
         return result
@@ -8810,6 +8855,23 @@ class Checker:
         kind, token, args = expr.kind, expr.token, expr.args
         if kind == "closure":
             return self.closure_type(expr, scope, expected)
+        if kind == "async":
+            # An async block is a future that runs its body, as a closure, when first polled.
+            body, by_move, declared = args
+            closure = Expr("closure", token, ([], declared, body, by_move))
+            self.async_bodies.add(id(closure))
+            expr.kind, expr.args = "group", (Expr("call", replace(token, text=ASYNC_BLOCK), (closure,)),)
+            return self.check_expr(expr, scope, expected)
+        if kind == "await":
+            if not self.in_async:
+                raise token.error("`await` is only allowed inside `async` functions and blocks")
+            future = args[0]
+            actual = self.type_of(future, scope)
+            self.pretyped[id(future)] = actual
+            if not self.implements(self.resolve(actual), FUTURE):
+                future = Expr("call", replace(token, text=INTO_FUTURE), (future,))
+            expr.kind, expr.args = "group", (Expr("call", replace(token, text=AWAIT_FUTURE), (future,)),)
+            return self.check_expr(expr, scope, expected)
         if kind == "indirect_call":
             callee = self.type_of(args[0], scope)
             return self.indirect_type(expr, scope, expected, callee)
@@ -9890,12 +9952,12 @@ class Checker:
         if result is None:
             result = TypeVariable("closure result", expr.token)
             self.variables.append(result)
-        previous_result, previous_loops = self.result, self.loops
-        self.result, self.loops = result, []
+        previous_result, previous_loops, previous_async = self.result, self.loops, self.in_async
+        self.result, self.loops, self.in_async = result, [], id(expr) in self.async_bodies
         try:
             actual = self.type_of(body, local, result)
         finally:
-            self.result, self.loops = previous_result, previous_loops
+            self.result, self.loops, self.in_async = previous_result, previous_loops, previous_async
         self.require_argument(actual, result, expr.token)
         if actual == NEVER and isinstance(self.resolve(result), TypeVariable):
             self.require(result, "()", expr.token)
@@ -10063,6 +10125,23 @@ class Checker:
         probe = base
         if isinstance(base, TypeVariable) and (base.integer_literal or base.float_literal):
             probe = "f64" if base.float_literal else "i32"
+        if isinstance(base, AppliedType) and base.name in {PIN, *RC_TYPES}:
+            # Receivers like `self: Pin<&mut Self>` or `self: Arc<Self>` are found before the pointer's own traits.
+            for trait in self.program.traits.values():
+                method = trait.methods.get(name)
+                if method is None or not self.has_receiver(method):
+                    continue
+                probes = (actual,) if isinstance(actual, ReferenceType) else (
+                    actual, ReferenceType(actual, False), ReferenceType(actual, True))
+                matched = next((matched for probe in probes for matched in [{}]
+                                if match_types(method.params[0][2], self.resolve(probe), (trait.self_type,), matched)),
+                               {})
+                if (trait.self_type in matched and self.implements(matched[trait.self_type], trait.name.text)
+                        and self.trait_available(matched[trait.self_type], trait.name.text, expr.token)):
+                    receiver = matched[trait.self_type]
+                    self.require_impl_associated_bounds(receiver, trait.name.text, expr.token)
+                    bindings = self.trait_bindings(trait, receiver, expr)
+                    return self.receiver_call(expr, scope, expected, method, bindings, actual)
         candidates = [trait for trait in self.program.traits.values()
                       if name in trait.methods and self.has_receiver(trait.methods[name])
                       and self.implements(probe, trait.name.text)
@@ -14968,7 +15047,17 @@ class Interpreter:
                 receiver = self.program.normalize(substitute(receiver, self.type_arguments))
                 wanted = tuple(self.program.normalize(substitute(kind, self.type_arguments)) for kind in wanted)
                 if isinstance(receiver, DynType):
-                    receiver = values[0].concrete
+                    holder = values[0]
+                    while type(holder) is Address:
+                        holder = holder.read()
+                    if isinstance(holder, Value) and holder.constructor.path == PIN:
+                        # A pinned trait object, as in `Pin<Box<dyn Future>>`, dispatches on its pointee.
+                        pointer = holder.fields[0]
+                        receiver = pointer.concrete
+                        if isinstance(pointer, DynAddress) and holder is values[0]:
+                            values = (Value(holder.constructor, (pointer.address,)), *values[1:])
+                    else:
+                        receiver = holder.concrete
                     if isinstance(values[0], DynAddress):
                         values = (values[0].address, *values[1:])
                 receiver = self.program.concrete_type(receiver)
@@ -18242,6 +18331,111 @@ def rust_green_local(interpreter, result, key):
     return Address(slot[1])
 
 
+class AsyncTask:
+    """An async block's body running as a coroutine: a Python thread that runs only while its future is polled.
+
+    Polling hands the thread the baton and waits until the body finishes or awaits a future that is still
+    pending; the poll then returns Pending, and the next poll resumes the body inside that await.
+    """
+
+    STACK_SIZE = 64 * 1024 * 1024
+
+    def __init__(self, interpreter, closure):
+        import threading
+        self.threading = threading
+        self.interpreter = interpreter
+        self.closure = closure
+        self.thread = None
+        self.resume = threading.Semaphore(0)
+        self.suspended = threading.Semaphore(0)
+        self.context = None
+        self.outcome = None
+        self.finished = False
+
+    def save(self):
+        interpreter = self.interpreter
+        return (interpreter.temporaries, interpreter.type_arguments, getattr(interpreter, "intrinsic_types", None),
+                getattr(interpreter, "intrinsic_receiver", None), getattr(interpreter, "async_task", None))
+
+    def restore(self, state):
+        interpreter = self.interpreter
+        (interpreter.temporaries, interpreter.type_arguments, interpreter.intrinsic_types,
+         interpreter.intrinsic_receiver, interpreter.async_task) = state
+
+    def poll(self, context):
+        if self.finished:
+            raise RustPanic("`async fn` resumed after completion")
+        self.context = context
+        state = self.save()
+        self.interpreter.async_task = self
+        if self.thread is None:
+            previous = self.threading.stack_size()
+            self.threading.stack_size(self.STACK_SIZE)
+            try:
+                self.thread = self.threading.Thread(target=self.run, args=(state,), daemon=True)
+                self.thread.start()
+            finally:
+                self.threading.stack_size(previous)
+        else:
+            self.resume.release()
+        self.suspended.acquire()
+        self.restore(state)
+        outcome, self.outcome = self.outcome, None
+        if outcome is None:
+            return None
+        self.finished = True
+        done, value = outcome
+        if not done:
+            raise value
+        return value
+
+    def run(self, state):
+        interpreter = self.interpreter
+        self.restore(([], *state[1:4], self))
+        try:
+            value = interpreter.call_value(self.closure)
+            if interpreter.track_drops:
+                interpreter.drop_value(self.closure)
+            self.outcome = (True, value)
+        except BaseException as error:
+            self.outcome = (False, error)
+        self.closure = None
+        self.suspended.release()
+
+    def suspend(self):
+        state = self.save()
+        self.suspended.release()
+        self.resume.acquire()
+        self.restore(state)
+
+
+@intrinsic
+def rust_async_poll(interpreter, result, future, context):
+    tasks = interpreter.__dict__.setdefault("async_tasks", {})
+    ident = future.child(Token("task", 0, 0)).read()
+    if not ident:
+        body = future.child(Token("body", 0, 0))
+        ident = len(tasks) + 1
+        tasks[ident] = AsyncTask(interpreter, body.read())
+        body.write(MOVED_OUT)
+        future.child(Token("task", 0, 0)).write(ident)
+    task = tasks[ident]
+    value = task.poll(context)
+    if value is None and not task.finished:
+        return interpreter.variant(result, "Pending")
+    return interpreter.variant(result, "Ready", value)
+
+
+@intrinsic
+def rust_async_context(interpreter, result):
+    return interpreter.async_task.context
+
+
+@intrinsic
+def rust_async_suspend(interpreter, result):
+    interpreter.async_task.suspend()
+
+
 def compile_program(source, *, proc_extern=(), extern_source=(), source_path=None, edition="2021"):
     PROJECTION_BOUNDS.clear()
     TYPE_BOUNDS.clear()
@@ -18249,6 +18443,7 @@ def compile_program(source, *, proc_extern=(), extern_source=(), source_path=Non
     ALLOWED_LINTS.clear()
     UNSAFE_FUNCTIONS.clear()
     UNSAFE_TOKENS.clear()
+    ASYNC_FUNCTIONS.clear()
     ALLOWED_LINTS.update(re.findall(r"\b(?:arithmetic_overflow|unconditional_panic)\b", source))
     if edition not in RUST_EDITIONS:
         raise RustError(f"unsupported Rust edition {edition!r}")
