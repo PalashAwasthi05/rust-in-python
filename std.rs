@@ -4167,6 +4167,7 @@ pub mod ascii_bytes {
 
 pub mod hint {
     pub fn black_box<T>(dummy: T) -> T { dummy }
+    pub fn spin_loop() { crate::green::green_yield() }
 }
 
 // Scheduler hooks behind std::thread and std::sync, implemented in rust_in_python.py.

@@ -13266,6 +13266,7 @@ class Interpreter:
         self.stdout = stdout
         self.type_arguments = {}
         self.statics = {name: Binding(value.value, False) for name, value in program.statics.items()}
+        self.green_scheduler = None
 
     def match_bindings(self, source, address):
         pattern, types = self.program.patterns[id(source)]
@@ -14840,6 +14841,8 @@ class Interpreter:
                     finally:
                         if self.track_drops and inner is not scope:
                             self.drop_scope(inner.bindings)
+                    if self.green_scheduler is not None:
+                        self.green_scheduler.tick()
                 except Continue as signal:
                     if not handles_jump(expr, signal):
                         raise
@@ -18049,7 +18052,8 @@ class GreenThread:
 
 
 class GreenScheduler:
-    """Runs Rust threads one at a time, switching only where a thread blocks, yields, or spawns.
+    """Runs Rust threads one at a time, switching where a thread blocks, yields, or spawns, and preempting
+    a thread after a time slice of loop iterations so busy-waiting on another thread makes progress.
 
     A spawned thread runs at once and its parent resumes when it finishes or blocks, so programs
     whose output does not depend on timing print what rustc's build prints. Blocked threads poll:
@@ -18059,6 +18063,7 @@ class GreenScheduler:
     """
 
     STACK_SIZE = 256 * 1024 * 1024
+    TIME_SLICE = 2000
 
     def __init__(self, interpreter):
         import threading
@@ -18073,6 +18078,7 @@ class GreenScheduler:
         self.next_ident = 2
         self.fatal = None
         self.locals = {}
+        self.budget = self.TIME_SLICE
 
     @staticmethod
     def of(interpreter):
@@ -18154,6 +18160,12 @@ class GreenScheduler:
         self.ready.append(me)
         self.switch(me, self.ready.popleft())
         return True
+
+    def tick(self):
+        self.budget -= 1
+        if self.budget <= 0:
+            self.budget = self.TIME_SLICE
+            self.yield_now()
 
     def yield_now(self):
         me = self.current
