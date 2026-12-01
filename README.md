@@ -95,6 +95,7 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - Drops in Rust order at scope exit, on reassignment, for discarded temporaries, and through `mem::drop`
 - `async fn`, including methods, `async` and `async move` blocks, async closures, and `.await` on futures and `IntoFuture` values, with `await` outside an async body rejected
 - Lazy futures: an async body runs only when polled, suspends at an `.await` whose future is pending, and drops its live locals when an unfinished future is dropped
+- `async fn` in traits, with default bodies and per-impl overrides, called through generic bounds
 - Hand-written `Future` impls with `self: Pin<&mut Self>` receivers, `self: Arc<Self>` and `self: &Arc<Self>` receivers, and block_on loops and task-queue executors over `Pin<Box<dyn Future>>`
 
 ## What the standard library has
