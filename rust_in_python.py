@@ -7377,7 +7377,11 @@ class Checker:
         if self.has_receiver(function) and isinstance(types[0], ReferenceType) and not result.lifetime:
             inputs = (0,)
         else:
-            inputs = Parser.return_inputs(function.name, params, result, function.lifetimes)
+            try:
+                inputs = Parser.return_inputs(function.name, params, result, function.lifetimes)
+            except RustError:
+                # A projection like `F::Output` can name a reference whose lifetime the caller chose.
+                inputs = ()
         return replace(function, params=params, result=result, return_inputs=inputs)
 
     def resolve(self, annotation, *, defer_const=False):
@@ -8605,7 +8609,7 @@ class Checker:
             self.check_dyn_conversion(result.arguments[0], expected.arguments[0], expr.token)
             result = expected
         elif (isinstance(result, AppliedType) and isinstance(expected, AppliedType) and result.name == expected.name
-              and result.name in POINTER_TYPES and result != expected):
+              and (result.name in POINTER_TYPES or ungroup(expr).kind in {"call", "record"}) and result != expected):
             # `Rc<RefCell<T>>` to `Rc<RefCell<dyn Trait>>`: unsize the last field's `?Sized` parameter.
             unsized = self.nested_unsizing(self.resolve(result.arguments[0]), self.resolve(expected.arguments[0]))
             if unsized is not None:
@@ -8636,7 +8640,8 @@ class Checker:
                 continue
             if found is not None:
                 return None
-            if isinstance(right, DynType) and "?Sized" in parameter.bounds and not isinstance(left, DynType):
+            if isinstance(right, DynType) and ("?Sized" in parameter.bounds or actual.name == BOX) and not isinstance(
+                    left, DynType):
                 found = (left, right)
             else:
                 found = self.nested_unsizing(left, right)
