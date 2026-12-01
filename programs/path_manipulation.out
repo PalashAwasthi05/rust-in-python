@@ -1,0 +1,47 @@
+0
+"/usr/local/lib/libfoo.so.1" /usr/local/lib/libfoo.so.1
+Some("/usr/local/lib") Some("libfoo.so.1") Some("libfoo.so") Some("1")
+true false
+RootDir Normal("usr") Normal("local") Normal("lib") Normal("libfoo.so.1") 
+Components([RootDir, Normal("usr"), Normal("local"), Normal("lib"), Normal("libfoo.so.1")])
+"/tmp/dir/file.txt"
+"/tmp/dir/file.rs" /tmp/dir/file.rs
+"/tmp/dir/other.md"
+true
+"/tmp/dir"
+"/abs"
+"a/b/c.tar.gz" Some("c.tar") Some("gz")
+"a/b/c.tar.zip"
+"a/b/d"
+"": parent=None name=None stem=None ext=None comps=[]
+"/": parent=None name=None stem=None ext=None comps=[RootDir]
+".": parent=Some("") name=None stem=None ext=None comps=[CurDir]
+"..": parent=Some("") name=None stem=None ext=None comps=[ParentDir]
+"./a": parent=Some(".") name=Some("a") stem=Some("a") ext=None comps=[CurDir, Normal("a")]
+"a/./b": parent=Some("a") name=Some("b") stem=Some("b") ext=None comps=[Normal("a"), Normal("b")]
+"a//b/": parent=Some("a") name=Some("b") stem=Some("b") ext=None comps=[Normal("a"), Normal("b")]
+"/foo/..": parent=Some("/foo") name=None stem=None ext=None comps=[RootDir, Normal("foo"), ParentDir]
+".bashrc": parent=Some("") name=Some(".bashrc") stem=Some(".bashrc") ext=None comps=[Normal(".bashrc")]
+"foo.": parent=Some("") name=Some("foo.") stem=Some("foo") ext=Some("") comps=[Normal("foo.")]
+"a/b/.": parent=Some("a") name=Some("b") stem=Some("b") ext=None comps=[Normal("a"), Normal("b")]
+true
+true
+true
+true
+Ok("passwd")
+Err(StripPrefixError(()))
+["/a/b/c", "/a/b", "/a", "/"]
+Some("a/b")
+a/b
+"from/string"
+"string"
+true
+"usr/share/doc"
+["a", "a/z", "b"]
+root
+true
+true
+         pad|
+["/", "a", "b"]
+"into"
+true

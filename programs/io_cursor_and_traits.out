@@ -1,0 +1,27 @@
+0
+boom | Custom { kind: Other, error: "boom" } | Other
+x1 | Custom { kind: Other, error: "x1" }
+No such file or directory (os error 2) | Os { code: 2, kind: NotFound, message: "No such file or directory" } | Some(2)
+entity not found | Kind(NotFound)
+permission denied
+Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+Os { code: 13, kind: PermissionDenied, message: "Permission denied" }
+Os { code: 17, kind: AlreadyExists, message: "File exists" }
+Os { code: 20, kind: NotADirectory, message: "Not a directory" }
+Os { code: 21, kind: IsADirectory, message: "Is a directory" }
+Os { code: 22, kind: InvalidInput, message: "Invalid argument" }
+Os { code: 39, kind: DirectoryNotEmpty, message: "Directory not empty" }
+Os { code: 18, kind: CrossesDevices, message: "Invalid cross-device link" }
+"alpha\n"
+"beta"
+"gamma"
+"hello 5!\nraw"
+[97, 98, 88, 89, 101, 102] 4
+[1, 2]
+[3, 4, 5]
+failed to fill whole buffer Error { kind: UnexpectedEof, message: "failed to fill whole buffer" }
+7 [99, 111, 112, 121, 32, 109, 101]
+stream did not contain valid UTF-8 Error { kind: InvalidData, message: "stream did not contain valid UTF-8" }
+bad
+locked
+["a", "b", "c"]

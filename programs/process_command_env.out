@@ -1,0 +1,26 @@
+4
+Output { status: ExitStatus(unix_wait_status(0)), stdout: "hello world\n", stderr: "" }
+exit status: 0 Some(0) "hello world\n"
+exit status: 1 false Some(1) ExitStatus(unix_wait_status(256))
+true exit status: 0
+before
+inherited out
+after true
+Some(3) "set-here\n" "err\n"
+"/\n"
+"piped through cat\n" exit status: 0
+abc exit status: 0
+true
+No such file or directory (os error 2) | Os { code: 2, kind: NotFound, message: "No such file or directory" } | NotFound
+signal: 9 (SIGKILL) None false
+cd "/tmp" && env -u B A="1" "ls" "-l"
+"ls" ["-l"]
+Ok("value one") Some("value one")
+value one
+Err(NotPresent)
+environment variable not found
+true
+true
+true
+1 true
+true

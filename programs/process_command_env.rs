@@ -1,0 +1,53 @@
+use std::env;
+use std::io::{Read, Write};
+use std::process::{self, Command, Stdio};
+
+fn main() {
+    let output = Command::new("echo").arg("hello").arg("world").output().expect("echo failed");
+    println!("{:?}", output);
+    println!("{} {:?} {:?}", output.status, output.status.code(), String::from_utf8_lossy(&output.stdout));
+    let status = Command::new("false").status().unwrap();
+    println!("{} {} {:?} {:?}", status, status.success(), status.code(), status);
+    let ok = Command::new("true").status().unwrap();
+    println!("{} {}", ok.success(), ok);
+    println!("before");
+    let status = Command::new("echo").args(["inherited", "out"]).status().unwrap();
+    println!("after {}", status.success());
+    let out = Command::new("sh").arg("-c").arg("echo $RIP_VAR; echo err >&2; exit 3").env("RIP_VAR", "set-here").output().unwrap();
+    println!("{:?} {:?} {:?}", out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap());
+    let out = Command::new("pwd").current_dir("/").output().unwrap();
+    println!("{:?}", String::from_utf8(out.stdout).unwrap());
+    let mut child = Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"piped through cat\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    println!("{:?} {}", String::from_utf8(out.stdout).unwrap(), out.status);
+    let mut child = Command::new("sh").arg("-c").arg("printf abc").stdout(Stdio::piped()).spawn().unwrap();
+    let mut text = String::new();
+    child.stdout.as_mut().unwrap().read_to_string(&mut text).unwrap();
+    println!("{} {}", text, child.wait().unwrap());
+    let quiet = Command::new("echo").arg("hidden").stdout(Stdio::null()).status().unwrap();
+    println!("{}", quiet.success());
+    let err = Command::new("definitely-not-a-program-xyz").output().unwrap_err();
+    println!("{} | {:?} | {:?}", err, err, err.kind());
+    let sig = Command::new("sh").arg("-c").arg("kill -9 $$").status().unwrap();
+    println!("{} {:?} {}", sig, sig.code(), sig.success());
+    let mut cmd = Command::new("ls");
+    cmd.arg("-l").current_dir("/tmp").env("A", "1").env_remove("B");
+    println!("{:?}", cmd);
+    println!("{:?} {:?}", cmd.get_program(), cmd.get_args().collect::<Vec<_>>());
+    env::set_var("RIP_PROBE", "value one");
+    println!("{:?} {:?}", env::var("RIP_PROBE"), env::var_os("RIP_PROBE"));
+    let out = Command::new("sh").arg("-c").arg("echo $RIP_PROBE").output().unwrap();
+    print!("{}", String::from_utf8_lossy(&out.stdout));
+    env::remove_var("RIP_PROBE");
+    let missing = env::var("RIP_PROBE");
+    println!("{:?}", missing);
+    if let Err(e) = missing { println!("{}", e); }
+    println!("{}", env::vars().any(|(k, _)| k == "PATH"));
+    println!("{}", env::current_dir().unwrap().is_absolute());
+    println!("{}", env::temp_dir().is_absolute());
+    let args: Vec<String> = env::args().collect();
+    println!("{} {}", args.len(), !args[0].is_empty());
+    println!("{}", process::id() > 0);
+    process::exit(4);
+}

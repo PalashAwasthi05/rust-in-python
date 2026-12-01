@@ -1,0 +1,32 @@
+0
+"first line\nsecond line\n"
+first line
+second line
+third line
+fourth
+len=40 bytes=40
+0: first line
+1: second line
+2: third line
+3: fourth
+11 "first line\n"
+"row 0\nrow 1\nrow 2\n"
+"line"
+No such file or directory (os error 2) | Os { code: 2, kind: NotFound, message: "No such file or directory" } | NotFound
+File exists (os error 17) | AlreadyExists
+AlreadyExists
+DirectoryNotEmpty
+Is a directory (os error 21) IsADirectory
+must specify at least one of read, write, or append access InvalidInput
+false true
+true true
+["a", "moved.txt", "notes.txt", "out.txt"]
+a
+moved.txt
+notes.txt
+out.txt
+false
+No such file or directory (os error 2)
+40
+false
+gone

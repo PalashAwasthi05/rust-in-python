@@ -1,0 +1,8 @@
+0
+Mid.md     dir=false file=true len=1
+alpha.rs   dir=false file=true len=1
+sub        dir=true file=false len=0
+zeta.txt   dir=false file=true len=1
+["inner.txt", "nested"]
+DirectoryNotEmpty
+false
