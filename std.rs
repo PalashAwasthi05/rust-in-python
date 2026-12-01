@@ -1056,6 +1056,9 @@ pub mod slice {
     pub type Windows<'a, T> = Lazy<&'a [T]>;
     pub type Chunks<'a, T> = Lazy<&'a [T]>;
 
+    pub unsafe fn from_raw_parts<'a, T>(data: *const T, len: usize) -> &'a [T];
+    pub unsafe fn from_raw_parts_mut<'a, T>(data: *mut T, len: usize) -> &'a mut [T];
+
     pub struct ChunksExact<'a, T> { chunks: Lazy<&'a [T]>, rem: &'a [T] }
     impl<'a, T> Iterator for ChunksExact<'a, T> {
         type Item = &'a [T];
@@ -1114,6 +1117,8 @@ pub mod slice {
         pub fn concat(&self) -> <T as crate::intrinsics::Join>::Output where T: crate::intrinsics::Join;
         pub fn join<S: crate::intrinsics::Separator>(&self, separator: S) -> <T as crate::intrinsics::Join>::Output where T: crate::intrinsics::Join;
         pub fn max_len(&self) -> usize { self.len() }
+        pub fn as_ptr(&self) -> *const T;
+        pub fn as_mut_ptr(&mut self) -> *mut T;
     }
 
     impl<T> [T] {
@@ -1177,6 +1182,148 @@ pub mod mem {
     pub fn take<T: Default>(dest: &mut T) -> T { replace(dest, T::default()) }
     pub fn drop<T>(_value: T) {}
     pub fn forget<T>(value: T);
+    pub unsafe fn transmute<Src, Dst>(src: Src) -> Dst;
+    pub unsafe fn transmute_copy<Src, Dst>(src: &Src) -> Dst;
+    pub unsafe fn zeroed<T>() -> T;
+    pub fn align_of_val<T: ?Sized>(value: &T) -> usize { align_of::<T>() }
+
+    // Values in a ManuallyDrop are never dropped by the interpreter's drop glue.
+    pub struct ManuallyDrop<T> { value: T }
+    impl<T> ManuallyDrop<T> {
+        pub const fn new(value: T) -> ManuallyDrop<T> { ManuallyDrop { value: value } }
+        pub fn into_inner(slot: ManuallyDrop<T>) -> T { slot.value }
+        pub unsafe fn take(slot: &mut ManuallyDrop<T>) -> T { unsafe { crate::ptr::read(&slot.value as *const T) } }
+        pub unsafe fn drop(slot: &mut ManuallyDrop<T>) { unsafe { crate::ptr::drop_in_place(&mut slot.value as *mut T) } }
+    }
+    impl<T> crate::ops::Deref for ManuallyDrop<T> {
+        type Target = T;
+        fn deref(&self) -> &T { &self.value }
+    }
+    impl<T> crate::ops::DerefMut for ManuallyDrop<T> {
+        fn deref_mut(&mut self) -> &mut T { &mut self.value }
+    }
+    impl<T: Clone> Clone for ManuallyDrop<T> {
+        fn clone(&self) -> ManuallyDrop<T> { ManuallyDrop { value: self.value.clone() } }
+    }
+    impl<T: Copy> Copy for ManuallyDrop<T> {}
+
+    pub struct MaybeUninit<T> { value: ManuallyDrop<T> }
+    impl<T> MaybeUninit<T> {
+        pub const fn new(value: T) -> MaybeUninit<T> { MaybeUninit { value: ManuallyDrop::new(value) } }
+        pub fn uninit() -> MaybeUninit<T> { MaybeUninit { value: ManuallyDrop::new(unsafe { zeroed::<T>() }) } }
+        pub fn zeroed() -> MaybeUninit<T> { MaybeUninit { value: ManuallyDrop::new(unsafe { zeroed::<T>() }) } }
+        pub fn write(&mut self, value: T) -> &mut T {
+            self.value = ManuallyDrop::new(value);
+            &mut self.value.value
+        }
+        pub unsafe fn assume_init(self) -> T { ManuallyDrop::into_inner(self.value) }
+        pub unsafe fn assume_init_read(&self) -> T { unsafe { crate::ptr::read(&self.value.value as *const T) } }
+        pub unsafe fn assume_init_ref(&self) -> &T { &self.value.value }
+        pub unsafe fn assume_init_mut(&mut self) -> &mut T { &mut self.value.value }
+        pub unsafe fn assume_init_drop(&mut self) { unsafe { ManuallyDrop::drop(&mut self.value) } }
+        pub fn as_ptr(&self) -> *const T { &self.value.value as *const T }
+        pub fn as_mut_ptr(&mut self) -> *mut T { &mut self.value.value as *mut T }
+    }
+    impl<T: Copy> Clone for MaybeUninit<T> {
+        fn clone(&self) -> MaybeUninit<T> { MaybeUninit { value: self.value } }
+    }
+    impl<T: Copy> Copy for MaybeUninit<T> {}
+}
+
+pub mod ptr {
+    use crate::fmt;
+    use crate::marker::PhantomData;
+
+    // At runtime a raw pointer is a place in the interpreter plus an element offset.
+    pub struct ConstPtr<T: ?Sized> { marker: PhantomData<T> }
+    pub struct MutPtr<T: ?Sized> { marker: PhantomData<T> }
+
+    macro_rules! raw_pointer {
+        ($p:ident) => {
+            impl<T: ?Sized> $p<T> {
+                pub fn is_null(self) -> bool;
+                pub fn addr(self) -> usize;
+                pub fn cast<U>(self) -> $p<U>;
+            }
+            impl<T> $p<T> {
+                pub unsafe fn add(self, count: usize) -> $p<T>;
+                pub unsafe fn sub(self, count: usize) -> $p<T>;
+                pub unsafe fn offset(self, count: isize) -> $p<T>;
+                pub fn wrapping_add(self, count: usize) -> $p<T>;
+                pub fn wrapping_sub(self, count: usize) -> $p<T>;
+                pub fn wrapping_offset(self, count: isize) -> $p<T>;
+                pub unsafe fn offset_from(self, origin: *const T) -> isize;
+                pub unsafe fn read(self) -> T;
+                pub unsafe fn as_ref<'a>(self) -> Option<&'a T>;
+            }
+            impl<T: ?Sized> Clone for $p<T> {
+                fn clone(&self) -> $p<T>;
+            }
+            impl<T: ?Sized> Copy for $p<T> {}
+            impl<T: ?Sized> PartialEq for $p<T> {
+                fn eq(&self, other: &$p<T>) -> bool;
+            }
+            impl<T: ?Sized> Eq for $p<T> {}
+            impl<T: ?Sized> fmt::Debug for $p<T> {
+                fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "{:p}", *self) }
+            }
+            impl<T: ?Sized> fmt::Pointer for $p<T> {
+                fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "{:p}", *self) }
+            }
+        };
+    }
+    raw_pointer!(ConstPtr);
+    raw_pointer!(MutPtr);
+
+    impl<T> MutPtr<T> {
+        pub unsafe fn write(self, value: T);
+        pub unsafe fn as_mut<'a>(self) -> Option<&'a mut T>;
+        pub unsafe fn replace(self, value: T) -> T { unsafe { replace(self, value) } }
+        pub unsafe fn swap(self, other: *mut T) { unsafe { swap(self, other) } }
+        pub fn cast_const(self) -> *const T { self as *const T }
+    }
+    impl<T> ConstPtr<T> {
+        pub fn cast_mut(self) -> *mut T { self as *mut T }
+    }
+
+    pub fn null<T>() -> *const T { 0 as *const T }
+    pub fn null_mut<T>() -> *mut T { 0 as *mut T }
+    pub unsafe fn read<T>(src: *const T) -> T { unsafe { src.read() } }
+    pub unsafe fn read_volatile<T>(src: *const T) -> T { unsafe { src.read() } }
+    pub unsafe fn read_unaligned<T>(src: *const T) -> T { unsafe { src.read() } }
+    pub unsafe fn write<T>(dst: *mut T, value: T) { unsafe { dst.write(value) } }
+    pub unsafe fn write_volatile<T>(dst: *mut T, value: T) { unsafe { dst.write(value) } }
+    pub unsafe fn write_unaligned<T>(dst: *mut T, value: T) { unsafe { dst.write(value) } }
+    pub unsafe fn replace<T>(dst: *mut T, value: T) -> T {
+        unsafe {
+            let old = dst.read();
+            dst.write(value);
+            old
+        }
+    }
+    pub unsafe fn swap<T>(x: *mut T, y: *mut T) {
+        unsafe {
+            let first = x.read();
+            let second = y.read();
+            x.write(second);
+            y.write(first);
+        }
+    }
+    pub unsafe fn copy<T>(src: *const T, dst: *mut T, count: usize);
+    pub unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) { unsafe { copy(src, dst, count) } }
+    pub unsafe fn drop_in_place<T>(to_drop: *mut T) { unsafe { crate::mem::drop(to_drop.read()) } }
+    pub fn eq<T: ?Sized>(a: *const T, b: *const T) -> bool { a == b }
+    pub fn from_ref<T: ?Sized>(r: &T) -> *const T { r as *const T }
+    pub fn from_mut<T: ?Sized>(r: &mut T) -> *mut T { r as *mut T }
+    // addr_of! and addr_of_mut! expand to &raw borrows; these names let `use std::ptr::addr_of;` resolve.
+    pub fn addr_of() {}
+    pub fn addr_of_mut() {}
+
+    impl<T> Box<T> {
+        pub fn into_raw(b: Box<T>) -> *mut T;
+        pub unsafe fn from_raw(raw: *mut T) -> Box<T>;
+        pub fn leak<'a>(b: Box<T>) -> &'a mut T;
+    }
 }
 
 pub mod option {
@@ -1651,6 +1798,7 @@ pub mod fmt {
     pub trait Binary { fn fmt(&self, f: &mut Formatter) -> Result; }
     pub trait LowerExp { fn fmt(&self, f: &mut Formatter) -> Result; }
     pub trait UpperExp { fn fmt(&self, f: &mut Formatter) -> Result; }
+    pub trait Pointer { fn fmt(&self, f: &mut Formatter) -> Result; }
 
     macro_rules! integer_format_impls {
         ($($t:ident)*) => { $(

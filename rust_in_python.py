@@ -533,6 +533,7 @@ class MacroExpander:
             builtin = identifier_text(item.text) if isinstance(item, Token) else None
             namespace = None
             argument = index + 2
+            raw_address = builtin
             if isinstance(item, Token) and index + 4 < len(items) and tree_text(items[index + 1]) == "::":
                 path = [identifier_text(item.text)]
                 position = index + 1
@@ -540,6 +541,7 @@ class MacroExpander:
                     path.append(identifier_text(tree_text(items[position + 1])))
                     position += 2
                 macro = self.qualified.get(tuple(path))
+                raw_address = path[-1] if path[-2] == "ptr" else None
                 namespace = path[0]
                 builtin = path[1] if len(path) == 2 and namespace in {"std", "core", "alloc"} else None
                 argument = position + 1
@@ -570,6 +572,15 @@ class MacroExpander:
                     item_start = second is not None and tree_text(second) != "{"
                 if (item_start or (item_scope and first is None)) and index < len(items) and tree_text(items[index]) == ";":
                     index += 1
+                continue
+            if (not macro and raw_address in {"addr_of", "addr_of_mut"} and argument < len(items)
+                    and tree_text(items[argument - 1]) == "!" and isinstance(items[argument], TokenGroup)):
+                group = items[argument]
+                operand = replace(group, opening=replace(group.opening, text="("),
+                                  closing=replace(group.closing, text=")"), items=self.expand(group.items, macros, depth))
+                result.extend((replace(item, text="&"), replace(item, text="raw"),
+                               replace(item, text="mut" if raw_address == "addr_of_mut" else "const"), operand))
+                index = argument + 1
                 continue
             if (builtin and argument < len(items) and tree_text(items[argument - 1]) == "!"
                     and isinstance(items[argument], TokenGroup)):
@@ -941,6 +952,11 @@ OPTION = MODULE_SEPARATOR.join(("core", "option", "Option"))
 RESULT = MODULE_SEPARATOR.join(("core", "result", "Result"))
 VEC = MODULE_SEPARATOR.join(("alloc", "vec", "Vec"))
 BOX = MODULE_SEPARATOR.join(("alloc", "boxed", "Box"))
+CONST_POINTER = MODULE_SEPARATOR.join(("std", "ptr", "ConstPtr"))
+MUT_POINTER = MODULE_SEPARATOR.join(("std", "ptr", "MutPtr"))
+RAW_POINTERS = {CONST_POINTER, MUT_POINTER}
+MEM_TRANSMUTE = MODULE_SEPARATOR.join(("std", "mem", "transmute"))
+MANUALLY_DROP = MODULE_SEPARATOR.join(("std", "mem", "ManuallyDrop"))
 STRING = MODULE_SEPARATOR.join(("alloc", "string", "String"))
 EXIT_CODE = MODULE_SEPARATOR.join(("std", "process", "ExitCode"))
 TERMINATION = MODULE_SEPARATOR.join(("std", "process", "Termination"))
@@ -1645,6 +1661,10 @@ class Modules:
                 if isinstance(items[index], Token) and items[index].text == "fn":
                     UNSAFE_FUNCTIONS.add(token_position(items[index]))
             word = tree_text(items[index])
+            if (word == "union" and index + 2 < len(items) and isinstance(items[index + 1], Token)
+                    and is_identifier(items[index + 1].text) and tree_text(items[index + 2]) in {"{", "<"}):
+                word = "@union"
+                items = (*items[:index], replace(items[index], text=word), *items[index + 1:])
             if disabled:
                 # A #[cfg] whose predicate is false removes the whole item before name resolution.
                 if word == "mod":
@@ -1705,14 +1725,14 @@ class Modules:
                 unit.imports.extend(self.import_tree(items[index + 1:end - 1], (), boundary))
                 index = end
                 continue
-            if word in {"fn", "struct", "enum", "trait", "const", "static", "type", "impl", "macro_rules"}:
+            if word in {"fn", "struct", "@union", "enum", "trait", "const", "static", "type", "impl", "macro_rules"}:
                 end = self.item_end(items, index, word)
                 if word not in {"impl", "macro_rules"} and index + 1 < len(items):
                     name = items[index + 1]
                     if word == "static" and tree_text(name) == "mut" and index + 2 < len(items):
                         name = items[index + 2]
                     if isinstance(name, Token):
-                        kind = word
+                        kind = "struct" if word == "@union" else word
                         if word == "struct" and not any(isinstance(part, TokenGroup)
                                                         for part in items[index + 2:end]):
                             kind = "unit_struct"
@@ -3214,6 +3234,8 @@ class Program:
     moves: set = field(default_factory=set)
     cross_compares: dict = field(default_factory=dict)
     discriminants: dict = field(default_factory=dict)
+    reprs: dict = field(default_factory=dict)
+    unions: set = field(default_factory=set)
     crate_name: str = "main"
 
     def discriminant(self, ctor):
@@ -3817,6 +3839,7 @@ class Parser:
         self.statics = modules.statics if modules else {}
         self.current = next(self.tokens)
         self.unsafe_depth = 0
+        self.repr = ()
         self.type_parameters = {}
         self.argument_parameters = None
         self.lifetime_scope = {}
@@ -4059,6 +4082,9 @@ class Parser:
             return TupleType(tuple(kinds))
         if token.text == "!":
             return NEVER
+        if token.text == "*":
+            mutable = bool(self.accept("mut")) or not self.expect("const")
+            return AppliedType(MUT_POINTER if mutable else CONST_POINTER, (self.type_name(signature=signature),))
         if ((is_identifier(token.text) and token.text not in self.reserved)
                 or token.text in {"crate", "self", "super"}):
             name = identifier_text(token.text)
@@ -4140,7 +4166,7 @@ class Parser:
                 continue
             derives = self.attributes()
             self.accept("pub")
-            item = self.accept("struct") or self.accept("enum")
+            item = self.accept("struct") or self.accept("enum") or self.accept("@union")
             if item:
                 self.type_item(program, item, derives)
                 continue
@@ -4164,7 +4190,7 @@ class Parser:
                 self.unsafe_depth -= unsafe
             if constant:
                 self.validate_const_function(function)
-            function.unsafe = bool(unsafe) and not self.in_std
+            function.unsafe = bool(unsafe)
             program.functions[name.text] = function
         return program
 
@@ -4474,7 +4500,7 @@ class Parser:
                     function = self.function(internal, method=True, declaration=declaration or self.in_std)
                 finally:
                     self.unsafe_depth -= unsafe
-                function.unsafe = unsafe and not self.in_std
+                function.unsafe = unsafe
             function.visible_from = visible
             methods[name.text] = function
             if function.body is not None or (self.in_std and not declaration):
@@ -4845,9 +4871,21 @@ class Parser:
     def attributes(self):
         derives = {}
         self.cfg_disabled = False
+        self.repr = ()
         while self.current.text == "#" and self.peek() == "[":
             self.expect("#")
             self.expect("[")
+            if self.current.text == "repr" and self.peek() == "(":
+                self.advance()
+                self.expect("(")
+                while self.current.text != ")":
+                    self.repr += (self.advance().text,)
+                    if self.current.text == "(":
+                        self.skip_group()
+                    self.accept(",")
+                self.expect(")")
+                self.expect("]")
+                continue
             if self.current.text == "cfg" and self.peek() == "(":
                 self.advance()
                 self.expect("(")
@@ -4892,7 +4930,10 @@ class Parser:
         self.lifetime_scope = {**outer_lifetimes, **lifetimes}
         self.where_clause(lifetimes)
         constructors = []
-        if item.text == "struct":
+        program.reprs[name.text] = self.repr
+        if item.text == "@union":
+            program.unions.add(name.text)
+        if item.text in {"struct", "@union"}:
             constructor = self.constructor(name.text, name.text)
             if constructor.style != "record":
                 self.where_clause(lifetimes)
@@ -5307,6 +5348,12 @@ class Parser:
         if word == "&&":
             inner = self.prefix_borrow(token, allow_record)
             return Expr("borrow", token, (inner, False))
+        if word == "&" and self.current.text == "raw" and self.peek() in {"const", "mut"}:
+            self.advance()
+            mutable = self.advance().text == "mut"
+            operand = self.expression(PRECEDENCE["*"] + 2, allow_record=allow_record)
+            pointer = AppliedType(MUT_POINTER if mutable else CONST_POINTER, (None,))
+            return Expr("cast", token, (Expr("borrow", token, (operand, mutable)), pointer))
         if word in {"&", "*"}:
             mutable = bool(self.accept("mut")) if word == "&" else False
             operand = self.expression(PRECEDENCE["*"] + 2, allow_record=allow_record)
@@ -6297,6 +6344,64 @@ class DynAddress:
         self.address.write(value)
 
 
+@dataclass(frozen=True, eq=False)
+class RawPointer:
+    """A raw pointer: element `index` of the array at `place`, or `place` itself when `single`. A null
+    pointer has no place, and a pointer that C code returned holds its machine address in `index`."""
+    place: object
+    index: int = 0
+    single: bool = True
+    stride: int = 1
+
+    def target(self):
+        if self.place is None:
+            raise RustPanic("null pointer dereference" if not self.index else "dereference of a foreign pointer")
+        if not self.single:
+            return self.place.child(Offset(self.index))
+        if self.index:
+            raise RustPanic("dereference of an out-of-bounds raw pointer")
+        return self.place
+
+    def moved(self, count):
+        return RawPointer(self.place, self.index + count * (self.stride if self.place is None else 1), self.single,
+                          self.stride)
+
+    def key(self):
+        if self.place is None:
+            return None, self.index
+        place = self.place
+        while isinstance(place, DynAddress):
+            place = place.address
+        return id(getattr(place, "binding", place)), tuple(part.text for part in getattr(place, "fields", ())), self.index
+
+    def __eq__(self, other):
+        return isinstance(other, RawPointer) and self.key() == other.key()
+
+    def __hash__(self):
+        return hash(self.key())
+
+    def address(self):
+        key = self.key()
+        if key[0] is None:
+            return key[1]
+        return 0x5600_0000_0000 + ((key[0] + (hash(key[1]) & 0xffff) * 0x1000) & 0xff_ffff_fff0) + self.index * self.stride
+
+
+def raw_pointer(value, stride=1):
+    """The raw pointer a reference, Box, Rc, or pointer value converts to."""
+    if isinstance(value, RawPointer):
+        return value
+    if isinstance(value, (BoxValue, RcValue)):
+        return RawPointer(value.address if isinstance(value, BoxValue) else Address(value.cell), 0, True, stride)
+    if isinstance(value, int):
+        return RawPointer(None, value, True, stride)
+    if isinstance(value, SliceAddress):
+        return RawPointer(value.address, value.start, False, stride)
+    if isinstance(value, Address) and value.fields and value.fields[-1].__class__ is Offset:
+        return RawPointer(Address(value.binding, value.fields[:-1]), value.fields[-1].value, False, stride)
+    return RawPointer(value, 0, True, stride)
+
+
 class MapValue:
     """A HashMap, BTreeMap, HashSet, or BTreeSet: keys map to [key, value] pairs, sets store None values."""
 
@@ -6401,6 +6506,73 @@ class Value:
         fields = list(self.fields)
         fields[index] = self.fields[index].replace(path[1:], value) if path[1:] else value
         return Value(self.constructor, tuple(fields))
+
+
+@dataclass(frozen=True)
+class UnionValue(Value):
+    """A union: every field decoded from the same little-endian bytes, which writes to any field update."""
+    raw: bytes = b""
+
+    def replace(self, path, value):
+        if not path:
+            return value
+        index = self.constructor.index(path[0])
+        return union_value(self.constructor, index, self.fields[index].replace(path[1:], value) if path[1:] else value,
+                           self.raw)
+
+
+def plain_size(annotation):
+    """The byte size of an integer, float, bool, char, or array of them; None for other types."""
+    if annotation in INTEGER_WIDTHS:
+        return INTEGER_WIDTHS[annotation] // 8
+    if annotation in {"f32", "f64", "bool", "char"}:
+        return {"f32": 4, "f64": 8, "bool": 1, "char": 4}[annotation]
+    if isinstance(annotation, ArrayType) and isinstance(annotation.length, ConstValue):
+        element = plain_size(annotation.element)
+        return None if element is None else element * annotation.length.value
+    return None
+
+
+def plain_bytes(value, annotation):
+    """A plain value's little-endian bytes, as transmute and unions see them."""
+    if annotation in INTEGER_WIDTHS:
+        width = INTEGER_WIDTHS[annotation]
+        return (value % (1 << width)).to_bytes(width // 8, "little")
+    if annotation in {"f32", "f64"}:
+        return struct.pack("<f" if annotation == "f32" else "<d", value)
+    if annotation == "bool":
+        return bytes((int(value),))
+    if annotation == "char":
+        return ord(value).to_bytes(4, "little")
+    if isinstance(annotation, ArrayType) and plain_size(annotation) is not None:
+        return b"".join(plain_bytes(item, annotation.element) for item in value.items)
+    return None
+
+
+def plain_value(data, annotation):
+    """The value of a plain type that the leading bytes of data encode."""
+    if annotation in INTEGER_WIDTHS:
+        return int.from_bytes(data[:INTEGER_WIDTHS[annotation] // 8], "little", signed=annotation.startswith("i"))
+    if annotation in {"f32", "f64"}:
+        return rounded_float(struct.unpack("<f" if annotation == "f32" else "<d", data[:plain_size(annotation)])[0],
+                             annotation)
+    if annotation == "bool":
+        return bool(data[0])
+    if annotation == "char":
+        return Character(chr(int.from_bytes(data[:4], "little")))
+    size = plain_size(annotation.element)
+    return ArrayValue(tuple(plain_value(data[index * size:], annotation.element)
+                            for index in range(annotation.length.value)))
+
+
+def union_value(ctor, index, value, raw=b""):
+    data = plain_bytes(value, ctor.fields[index][1])
+    if data is None:
+        return UnionValue(ctor, tuple(value if position == index else None for position in range(len(ctor.fields))))
+    sizes = [plain_size(kind) for _, kind in ctor.fields]
+    raw = (data + raw[len(data):]).ljust(max(size or 0 for size in sizes), b"\0")
+    return UnionValue(ctor, tuple(value if position == index else None if size is None else plain_value(raw, kind)
+                                  for position, ((_, kind), size) in enumerate(zip(ctor.fields, sizes))), raw)
 
 
 class Offset:
@@ -6794,7 +6966,7 @@ FORMAT_SPECIFICATION = re.compile(
     r"(?:(?P<fill>[^{}])(?P<filled_alignment>[<^>])|(?P<alignment>[<^>]))?"
     r"(?P<sign>[+-])?(?P<alternate>#)?(?P<zero>0(?!\$))?"
     r"(?P<width>[^\s$.:]+\$|[0-9]+)?"
-    r"(?:\.(?P<precision>[^\s$.:]+\$|[0-9]+|\*))?(?P<kind>[xX]\?|[?boxXeE])?"
+    r"(?:\.(?P<precision>[^\s$.:]+\$|[0-9]+|\*))?(?P<kind>[xX]\?|[?boxXeEp])?"
 )
 
 
@@ -7489,6 +7661,9 @@ class Checker:
         if (isinstance(actual, ReferenceType) and isinstance(expected, ReferenceType)
                 and actual.mutable and not expected.mutable):
             self.require(actual.inner, expected.inner, token)
+        elif (isinstance(actual, AppliedType) and actual.name == MUT_POINTER
+              and isinstance(expected, AppliedType) and expected.name == CONST_POINTER):
+            self.require(actual.arguments[0], expected.arguments[0], token)
         else:
             self.require(actual, expected, token)
 
@@ -7691,6 +7866,11 @@ class Checker:
             if isinstance(self.resolve(variable), TypeVariable):
                 raise variable.token.error(f"type annotations needed for {variable.name}")
         self.check_opaque_witnesses()
+        for function, arguments, token in self.__dict__.get("transmutes", ()):
+            source, target = (self.resolve(arguments.get(parameter)) for parameter in function.type_parameters)
+            if not any(isinstance(part, (TypeParameter, TypeVariable)) for kind in (source, target)
+                       for part in type_leaves(kind)) and rust_layout(self, source)[0] != rust_layout(self, target)[0]:
+                raise token.error("cannot transmute between types of different sizes, or dependently-sized types")
         for key, (token, parts) in self.program.formats.items():
             resolved = []
             for field in parts:
@@ -8540,7 +8720,8 @@ class Checker:
         if id(expr) in self.program.call_functions or expr.kind in {
             "length", "is_empty", "float_method", "iterator", "reverse_iterator", "map_iterator",
             "string_iterator", "iterator_terminal", "lazy_adapter", "enum_method", "string_method",
-            "vector_method", "to_string", "scalar_cast", "range_value", "chars_as_str", "enum_cast", "iterator_len"
+            "vector_method", "to_string", "scalar_cast", "range_value", "chars_as_str", "enum_cast", "iterator_len",
+            "pointer_cast", "pointer_address"
         } and id(expr) in self.program.expr_types:
             cached = self.resolve(self.program.expr_types[id(expr)])
             result = cached
@@ -8876,6 +9057,22 @@ class Checker:
             return "()"
         if kind == "cast":
             value, target = args
+            if isinstance(target, AppliedType) and target.name in RAW_POINTERS:
+                actual = self.resolve(self.type_of(value, scope, "usize" if self.unsuffixed_number(value) else None))
+                if isinstance(actual, ReferenceType):
+                    pointee, writable = actual.inner, actual.mutable
+                elif isinstance(actual, AppliedType) and actual.name in RAW_POINTERS:
+                    pointee, writable = actual.arguments[0], True
+                elif actual in INTEGER_TYPES:
+                    pointee, writable = target.arguments[0], True
+                else:
+                    raise token.error(f"cannot cast {actual} as a raw pointer")
+                if target.name == MUT_POINTER and not writable:
+                    raise token.error("casting a shared reference as a mutable raw pointer is invalid")
+                if target.arguments[0] is None:
+                    target = AppliedType(target.name, (pointee,))
+                expr.kind, expr.args = "pointer_cast", (value, target)
+                return target
             if isinstance(target, ReferenceType) and (isinstance(target.inner, (DynType, SliceType)) or is_str_reference(target)):
                 result = self.type_of(value, scope, target)
                 self.require_argument(result, target, token)
@@ -8900,6 +9097,9 @@ class Checker:
                 if actual == NEVER:
                     expr.kind, expr.args = "group", (value,)
                     return NEVER
+                if isinstance(actual, AppliedType) and actual.name in RAW_POINTERS and target in INTEGER_TYPES:
+                    expr.kind = "pointer_address"
+                    return target
                 if isinstance(actual, TypeVariable):
                     self.scalar_casts.append((actual, target, token))
                 elif not scalar_cast_supported(actual, target):
@@ -8909,6 +9109,9 @@ class Checker:
             raise token.error("supported casts convert numbers, characters, or borrowed references")
         if kind in {"dyn_reference", "slice_reference", "string_reference"}:
             return self.program.expr_types[id(expr)]
+        if kind == "raw_pointee":
+            pointer = self.resolve(self.type_of(args[0], scope))
+            return ReferenceType(pointer.arguments[0], pointer.name == MUT_POINTER)
         if kind == "literal":
             annotation, value = args
             hint = self.resolve(expected)
@@ -9077,6 +9280,9 @@ class Checker:
                 else:
                     value, annotation = self.deref_call(value, annotation, scope, value.token)
             expr.args = (value, name)
+            if (type_head(self.resolve(annotation)) in self.program.unions and token_position(token) not in UNSAFE_TOKENS
+                    and id(expr) not in self.__dict__.get("union_writes", ())):
+                raise token.error("access to union field is unsafe and requires unsafe function or block")
             return self.field_type(annotation, name)
         if kind == "borrow":
             value, mutable = args
@@ -9115,6 +9321,12 @@ class Checker:
             if is_box(annotation):
                 expr.kind, expr.args = "box_deref", (value,)
                 return annotation.arguments[0]
+            if isinstance(annotation, AppliedType) and annotation.name in RAW_POINTERS:
+                if token_position(token) not in UNSAFE_TOKENS:
+                    raise token.error("dereference of raw pointer is unsafe and requires unsafe function or block")
+                value = Expr("raw_pointee", token, (value,))
+                expr.args = (value, False)
+                annotation = self.type_of(value, scope)
             if not isinstance(annotation, ReferenceType) and self.derefs(annotation):
                 target, inner = self.deref_call(value, annotation, scope, token)
                 expr.args = target.args
@@ -9135,7 +9347,10 @@ class Checker:
             if update is True:
                 raise token.error("'..' requires an assignment target or a struct update value")
             ctor = self.constructor(expr, "record", expected)
-            indices = self.field_indices(ctor, fields, bool(update), token)
+            union = type_head(ctor.annotation) in self.program.unions
+            if union and (len(fields) != 1 or update):
+                raise token.error("union expressions should have exactly one field")
+            indices = self.field_indices(ctor, fields, bool(update) or union, token)
             actual = [self.type_of(value, scope, ctor.fields[index][1])
                       for index, (_, value) in zip(indices, fields)]
             for index, kind in zip(indices, actual):
@@ -9309,6 +9524,8 @@ class Checker:
                 bind = Expr("assignment_let", token, (pattern, hint, right, None))
                 expr.kind, expr.args = "block", ([bind, *writes], None)
                 return self.check_expr(expr, scope, expected)
+            if token.text == "=" and target.kind == "field":
+                self.__dict__.setdefault("union_writes", set()).add(id(target))
             self.mark_mutable_place(left)
             if token.text != "=" and token.text[:-1] in OPERATOR_TRAITS:
                 left_type = self.resolve(self.program.expr_types.get(id(left)) or self.type_of(left, scope))
@@ -9524,11 +9741,15 @@ class Checker:
             argument, actual = self.format_argument_type(field.argument, types, template.token, scope)
             if isinstance(actual, SliceType) or actual == "str":
                 raise token.error("formatting an unsized slice requires a reference")
-            while isinstance(actual, ReferenceType):
+            if field.spec.kind == "p" and not (isinstance(actual, ReferenceType) or is_box(actual) or isinstance(
+                    actual, AppliedType) and actual.name in {*RAW_POINTERS, *RC_TYPES}):
+                raise token.error(f"pointer formatting requires a reference or pointer, found {actual}")
+            while isinstance(actual, ReferenceType) and field.spec.kind != "p":
                 actual = actual.inner
             if field.spec.kind == "" and actual == "()":
                 raise token.error("() requires debug formatting")
-            self.obligation(actual, "Debug" if field.spec.kind == "?" else "Display", token)
+            if field.spec.kind != "p":
+                self.obligation(actual, "Debug" if field.spec.kind == "?" else "Display", token)
             width, precision = field.spec.width, field.spec.precision
             spec = replace(field.spec, width=resolved_counts[width.argument] if isinstance(width, FormatCount) else width,
                            precision=resolved_counts[precision.argument] if isinstance(precision, FormatCount) else precision)
@@ -9750,6 +9971,8 @@ class Checker:
             raise expr.token.error(f"call to unsafe function {function.name.text.rsplit(':', 1)[-1]!r} is unsafe "
                                    "and requires an unsafe function or block")
         expr.kind = "call"
+        if function.name.text == MEM_TRANSMUTE:
+            self.__dict__.setdefault("transmutes", []).append((function, arguments, expr.token))
         if function.method_parameters:
             local = self.specialize(function.method_parameters, expr.type_arguments, expr.token, callables=False,
                                     requirements=False)
@@ -12095,7 +12318,8 @@ class Ownership:
         if kind == "borrow":
             cursor, _ = self.lower_reference(expr, scope, cursor)
             return cursor
-        if kind in {"group", "field", "unary", "deref", "scalar_cast", "box", "box_deref", "exit_code"}:
+        if kind in {"group", "field", "unary", "deref", "scalar_cast", "box", "box_deref", "exit_code", "pointer_cast",
+                    "pointer_address", "raw_pointee"}:
             return self.lower(args[0], scope, cursor)
         if kind == "process_exit":
             self.lower(args[0], scope, cursor)
@@ -13000,6 +13224,8 @@ def debug_text(value, spec, indent=0):
 
 def format_value(value, annotation, spec):
     global DEBUG_SPEC
+    if spec.kind == "p":
+        return pad_formatted(f"{raw_pointer(value).address():#x}", False, spec)
     while isinstance(value, (Address, DynAddress, SliceAddress, StringAddress, BoxValue, RcValue)):
         value = value.read()
     if spec.kind == "?":
@@ -13184,6 +13410,8 @@ FORMAT_TRAITS = {kind: MODULE_SEPARATOR.join(("std", "fmt", name)) for kind, nam
 
 def display(value, debug):
     global DEBUG_SPEC
+    if isinstance(value, RawPointer):
+        return f"{value.address():#x}"
     if isinstance(value, (Address, DynAddress, SliceAddress, StringAddress, BoxValue, RcValue)):
         return display(value.read(), debug)
     if isinstance(value, WeakValue):
@@ -13649,6 +13877,8 @@ class Interpreter:
         elif isinstance(value, WeakValue):
             value.counts[1] -= 1
         elif isinstance(value, Value):
+            if value.constructor.path == MANUALLY_DROP:
+                return
             if value.constructor.path:
                 implementation = self.cached_implementation(value.constructor.annotation, DROP)
                 if implementation:
@@ -14229,6 +14459,8 @@ class Interpreter:
             return 0
         if left is None:
             return 0
+        if isinstance(left, RawPointer):
+            return 0 if left == right else (left.address() > right.address()) - (left.address() < right.address())
         if isinstance(left, float) and (math.isnan(left) or math.isnan(right)):
             return None
         return (left > right) - (left < right)
@@ -14341,6 +14573,20 @@ class Interpreter:
         kind, token, args = expr.kind, expr.token, expr.args
         if kind == "exit_code":
             return ExitCodeValue(self.eval(args[0], scope))
+        if kind == "pointer_cast":
+            pointer = raw_pointer(self.eval(args[0], scope))
+            pointee = self.program.normalize(substitute(args[1], self.type_arguments)).arguments[0]
+            stride = 1 if isinstance(pointee, (SliceType, DynType)) or pointee == "str" else rust_layout(self, pointee)[0]
+            source = self.program.normalize(substitute(self.program.expr_types[id(args[0])], self.type_arguments))
+            source = source.inner if isinstance(source, ReferenceType) else source.arguments[0] if isinstance(
+                source, AppliedType) and source.name in RAW_POINTERS else None
+            if isinstance(source, ArrayType) and not isinstance(pointee, ArrayType) and pointer.single:
+                return RawPointer(pointer.place, 0, False, stride)
+            return RawPointer(pointer.place, pointer.index, pointer.single, stride)
+        if kind == "pointer_address":
+            return self.eval(args[0], scope).address()
+        if kind == "raw_pointee":
+            return self.eval(args[0], scope).target()
         if kind == "process_exit":
             status = self.eval(args[0], scope)
             # process::exit ends the process at once: no destructors run while the exception unwinds.
@@ -14737,6 +14983,8 @@ class Interpreter:
                     for index, (name, _) in enumerate(ctor.fields):
                         if index not in explicit_indexes and self.has_drop_glue(fields[index]):
                             source.child(Token(name, 0, 0)).write(MOVED_OUT)
+            if type_head(ctor.annotation) in self.program.unions:
+                return union_value(ctor, *supplied[0])
             for index, value in supplied:
                 fields[index] = value
             return Value(ctor, tuple(fields))
@@ -15088,7 +15336,7 @@ UNCOMMON_EVAL_KINDS = frozenset({
     "exit_code", "process_exit", "box", "box_deref", "iterator_terminal", "iterator", "enum_cast", "chars_as_str",
     "range_value", "lazy_adapter", "string_iterator", "reverse_iterator", "map_iterator", "function_pointer",
     "closure_value", "indirect_call", "try", "enum_method", "vector_method", "string_method", "macro_definition",
-    "dyn_reference", "slice_reference", "string_reference",
+    "dyn_reference", "slice_reference", "string_reference", "pointer_cast", "pointer_address", "raw_pointee",
 })
 
 
@@ -17816,7 +18064,7 @@ def rust_layout(interpreter, annotation):
     if annotation in scalars:
         return scalars[annotation]
     if isinstance(annotation, (ReferenceType, AppliedType)) and (
-            isinstance(annotation, ReferenceType) or annotation.name in POINTER_TYPES):
+            isinstance(annotation, ReferenceType) or annotation.name in {*POINTER_TYPES, *RAW_POINTERS}):
         pointee = annotation.inner if isinstance(annotation, ReferenceType) else annotation.arguments[0]
         fat = isinstance(pointee, (SliceType, DynType)) or pointee == "str"
         return (16 if fat else 8), 8
@@ -17833,16 +18081,28 @@ def rust_layout(interpreter, annotation):
     if layout is None:
         return 8, 8
     constructors = layout[1]
+    reprs = program.reprs.get(type_head(annotation), ())
+    tag_type = next((kind for kind in reprs if kind in INTEGER_WIDTHS), None)
 
-    def record(fields):
+    def record(fields, prefix=()):
         parts = [rust_layout(interpreter, kind) for _, kind in fields]
-        parts.sort(key=lambda part: -part[1])
+        if "C" not in reprs:
+            parts.sort(key=lambda part: -part[1])
+        parts = [*prefix, *parts]
         size = 0
         align = max((part[1] for part in parts), default=1)
         for part_size, part_align in parts:
             size = (size + part_align - 1) // part_align * part_align + part_size
         return (size + align - 1) // align * align, align
 
+    if type_head(annotation) in program.unions:
+        parts = [rust_layout(interpreter, kind) for _, kind in constructors[0].fields]
+        align = max((part[1] for part in parts), default=1)
+        return (max((part[0] for part in parts), default=0) + align - 1) // align * align, align
+    if tag_type is not None and "::" in constructors[0].path:
+        tag = rust_layout(interpreter, tag_type)
+        payloads = [record(ctor.fields, (tag,)) for ctor in constructors]
+        return max(payload[0] for payload in payloads), max(payload[1] for payload in payloads)
     if len(constructors) == 1 and not (isinstance(annotation, AppliedType) and annotation.name in {OPTION, RESULT}):
         return record(constructors[0].fields)
     payloads = [record(ctor.fields) for ctor in constructors]
@@ -17873,6 +18133,8 @@ def rust_align_of(interpreter, result):
 @intrinsic
 def rust_size_of_val(interpreter, result, value):
     target = map_of(value)
+    if isinstance(target, SliceAddress):
+        target = target.read()
     if isinstance(target, FunctionValue):
         if not target.name.startswith("@closure:"):
             return 8
@@ -17889,6 +18151,117 @@ def rust_size_of_val(interpreter, result, value):
         return len(target.items) * rust_layout(interpreter, element)[0] if isinstance(
             interpreter.intrinsic_types[0], SliceType) else rust_layout(interpreter, interpreter.intrinsic_types[0])[0]
     return rust_layout(interpreter, interpreter.intrinsic_types[0])[0]
+
+
+def pointer_stride(interpreter, result):
+    pointee = interpreter.program.normalize(result).arguments[0]
+    return 1 if isinstance(pointee, (SliceType, DynType)) or pointee == "str" else rust_layout(interpreter, pointee)[0]
+
+
+def pointer_moved(interpreter, result, pointer, count):
+    return raw_pointer(pointer).moved(count)
+
+
+for _name in ("ConstPtr", "MutPtr"):
+    INTRINSICS[f"{_name}.is_null"] = lambda interpreter, result, pointer: pointer.place is None and not pointer.index
+    INTRINSICS[f"{_name}.addr"] = lambda interpreter, result, pointer: pointer.address()
+    INTRINSICS[f"{_name}.add"] = INTRINSICS[f"{_name}.offset"] = INTRINSICS[f"{_name}.wrapping_add"] = \
+        INTRINSICS[f"{_name}.wrapping_offset"] = pointer_moved
+    INTRINSICS[f"{_name}.sub"] = INTRINSICS[f"{_name}.wrapping_sub"] = (
+        lambda interpreter, result, pointer, count: pointer.moved(-count))
+    INTRINSICS[f"{_name}.offset_from"] = lambda interpreter, result, pointer, origin: (
+        (pointer.index - origin.index) // (pointer.stride if pointer.place is None else 1))
+    INTRINSICS[f"{_name}.read"] = lambda interpreter, result, pointer: pointer.target().read()
+    INTRINSICS[f"{_name}.clone"] = lambda interpreter, result, pointer: map_of(pointer)
+    INTRINSICS[f"{_name}.eq"] = lambda interpreter, result, pointer, other: map_of(pointer) == map_of(other)
+    INTRINSICS[f"{_name}.as_ref"] = INTRINSICS[f"{_name}.as_mut"] = lambda interpreter, result, pointer: (
+        option(interpreter, result) if pointer.place is None else option(interpreter, result, pointer.target()))
+
+
+@intrinsic
+def ConstPtr__cast(interpreter, result, pointer):
+    stride = pointer_stride(interpreter, result)
+    pointee = interpreter.program.normalize(result).arguments[0]
+    if pointer.single and pointer.place is not None and not pointer.index and not isinstance(pointee, ArrayType) and (
+            isinstance(pointer.place.read(), ArrayValue)):
+        return RawPointer(pointer.place, 0, False, stride)
+    return RawPointer(pointer.place, pointer.index, pointer.single, stride)
+
+
+INTRINSICS["MutPtr.cast"] = ConstPtr__cast
+
+
+@intrinsic
+def MutPtr__write(interpreter, result, pointer, value):
+    pointer.target().write(value)
+
+
+@intrinsic
+def rust_copy(interpreter, result, source, destination, count):
+    values = [source.moved(index).target().read() for index in range(count)]
+    for index, value in enumerate(values):
+        destination.moved(index).target().write(value)
+
+
+@intrinsic
+def method_as_ptr(interpreter, result, items):
+    return raw_pointer(items if isinstance(items, SliceAddress) else items.child(Offset(0)),
+                       pointer_stride(interpreter, result))
+
+
+INTRINSICS[".as_mut_ptr"] = method_as_ptr
+
+
+@intrinsic
+def rust_from_raw_parts(interpreter, result, data, length):
+    if data.single:
+        if length > 1 or data.index:
+            raise RustPanic("slice::from_raw_parts on a pointer to a single value")
+        return SliceAddress(Address(Binding(ArrayValue((data.place.read(),)), False)), 0, length)
+    return SliceAddress(data.place, data.index, data.index + length)
+
+
+INTRINSICS["from_raw_parts_mut"] = rust_from_raw_parts
+
+
+@intrinsic
+def Box__into_raw(interpreter, result, value):
+    return RawPointer(value.address, 0, True, pointer_stride(interpreter, result))
+
+
+@intrinsic
+def Box__from_raw(interpreter, result, pointer):
+    return BoxValue(pointer.target(), interpreter.program.concrete_type(result.arguments[0]))
+
+
+@intrinsic
+def Box__leak(interpreter, result, value):
+    return value.address
+
+
+@intrinsic
+def rust_transmute(interpreter, result, value):
+    program = interpreter.program
+    source = program.concrete_type(program.normalize(interpreter.intrinsic_types[0]))
+    target = program.concrete_type(program.normalize(result))
+    if target in INTEGER_WIDTHS and isinstance(value, (RawPointer, Address, BoxValue)):
+        return raw_pointer(value).address()
+    data = plain_bytes(value, source)
+    if data is None or plain_size(target) is None:
+        return value
+    return plain_value(data, target)
+
+
+@intrinsic
+def rust_transmute_copy(interpreter, result, value):
+    return rust_transmute(interpreter, result, value.read())
+
+
+@intrinsic
+def rust_zeroed(interpreter, result):
+    annotation = interpreter.program.concrete_type(interpreter.program.normalize(result))
+    size = plain_size(annotation)
+    return interpreter.placeholder(annotation) if size is None else plain_value(bytes(size), annotation)
 
 
 @intrinsic

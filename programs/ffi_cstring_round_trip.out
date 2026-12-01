@@ -1,0 +1,15 @@
+0
+"round trip"
+[114, 111, 117, 110, 100, 32, 116, 114, 105, 112]
+11
+round trip
+round trip
+3
+nul byte found in provided data at position: 3
+"literal" 7
+bytes
+true
+literal
+"os text" Some("os text")
+7 os text
+-3 65 9
