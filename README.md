@@ -93,6 +93,11 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - Lifetime parameters on structs and impls, and references stored in structs, tuples, vectors, and maps
 - Items nested inside function bodies, non-scalar `const` items, `static mut`, and `unsafe` blocks
 - Drops in Rust order at scope exit, on reassignment, for discarded temporaries, and through `mem::drop`
+- Raw pointers: `*const T` and `*mut T`, casts from references and between pointers, `&raw const`, `&raw mut`, `ptr::addr_of!`, dereferences that must be inside `unsafe`, element arithmetic with `add`, `sub`, `offset`, and `offset_from`, null pointers, pointer-to-integer casts, and `{:p}` formatting
+- Unions with one-field construction, field reads that must be inside `unsafe`, and reinterpretation between integer, float, bool, char, and array fields as little-endian bytes
+- `mem::transmute` between same-sized plain types, rejected at compile time when the sizes differ
+- `extern "C"` and `unsafe extern "C"` blocks whose functions run from the C library through ctypes, with scalar, pointer, and C string arguments, plus `extern "C" fn` definitions and pointer types
+- `c"..."` C string literals
 
 ## What the standard library has
 
@@ -107,6 +112,10 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `VecDeque`, and `BinaryHeap`, with the entry API
 - `Rc`, `Weak`, `RefCell`, `Cell`, `Mutex`, `RwLock`, and atomics
 - `thread::spawn` and `mpsc` channels, `std::io` for stdin and stdout, `std::env`, and `std::time`
+- `std::ptr` with `read`, `write`, `swap`, `replace`, `copy`, `copy_nonoverlapping`, `null`, and `null_mut`, plus `as_ptr`, `as_mut_ptr`, `slice::from_raw_parts`, and `Box::into_raw`, `from_raw`, and `leak`
+- `std::mem` layout queries that follow rustc's rules for primitives, arrays, tuples, reordered and `#[repr(C)]` structs, `#[repr(u8)]`-style enums, unions, and pointer niches, plus `MaybeUninit` and `ManuallyDrop`
+- `std::ffi` with the `c_int`-style aliases, `CString`, `CStr`, `NulError`, `OsString`, and `OsStr`, and `std::os::raw`
+- `std::net` with `TcpListener`, `TcpStream`, `UdpSocket`, `SocketAddr`, `IpAddr`, `Ipv4Addr`, and `Ipv6Addr` parsing and display, and `ToSocketAddrs` for strings and `(host, port)` pairs. Blocking socket calls let other threads run, so a server thread and a client on the main thread can talk
 
 ## Match something
 
@@ -296,6 +305,8 @@ Both commands accept `--edition`, which defaults to 2021. Edition 2024 enables l
 ## Scope
 
 This is a tree-walking interpreter, so it is slow. A program that does a few million operations takes a while. Startup parses and checks the whole standard library each run, which costs about a third of a second.
+
+A raw pointer is a place in the interpreter plus an element offset, so pointer arithmetic works within one array, slice, or `Vec`. Casting a pointer to another pointee type only works between an array and its element type. The addresses that `{:p}` and pointer-to-integer casts show are made up, though they stay consistent within a run. Unions and `transmute` reinterpret bytes only for plain types: integers, floats, `bool`, `char`, and arrays of them. Foreign functions run from the C library already loaded into the Python process. Variadic functions such as `printf` and foreign statics are not supported. `ToSocketAddrs` always yields a vector iterator rather than declaring an associated `Iter` type.
 
 The move checker tracks record and tuple-struct fields separately and treats enum payloads as a single storage location. Function signatures can tie reference returns, including string slices, to input lifetimes, and at calls the borrow checker uses those declared input regions, including bounds between lifetimes.
 

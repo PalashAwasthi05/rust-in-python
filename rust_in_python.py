@@ -3054,6 +3054,9 @@ def loose_match(template, actual, parameters, result):
     if isinstance(template, ReferenceType) and isinstance(actual, ReferenceType):
         return template.mutable == actual.mutable and loose_match(template.inner, actual.inner, parameters, result)
     if isinstance(template, (ArrayType, SliceType)) and type(template) is type(actual):
+        if (isinstance(template, ArrayType) and isinstance(template.length, ConstValue)
+                and isinstance(actual.length, ConstValue) and template.length.value != actual.length.value):
+            return False
         return loose_match(template.element, actual.element, parameters, result)
     return template == actual
 
@@ -7866,6 +7869,18 @@ class Checker:
                 except RustError:
                     pass
         remaining_equalities = self.solve_associated_equalities(self.associated_equalities)
+        for annotation, trait, token in self.obligations:
+            # (host, 80) meeting a (&str, u16) impl: a literal settles on the one impl that fits.
+            annotation = self.resolve(annotation)
+            if not any(isinstance(part, TypeVariable) and part.integer_literal for part in type_leaves(annotation)):
+                continue
+            targets = [impl.target for impl in self.program.impls if impl.trait == trait
+                       and may_match_types(impl.target, annotation, impl.parameters)]
+            if len(targets) == 1 and not any(isinstance(part, TypeParameter) for part in type_leaves(targets[0])):
+                try:
+                    self.require(annotation, targets[0], token)
+                except RustError:
+                    pass
         for annotation, value, token in self.integer_literals:
             resolved = self.resolve(annotation)
             if isinstance(resolved, TypeVariable):
@@ -10815,6 +10830,8 @@ class Checker:
                                                         for part in type_leaves(template)):
                             # The impl's own lifetimes, as in impl<'a> Extend<&'a str>, fit any caller.
                             self.require(variable, generic_lifetimes_erased(substitute(template, found)), expr.token)
+        if any(isinstance(part, TypeVariable) and part.integer_literal for part in type_leaves(self.resolve(receiver))):
+            self.obligation(receiver, trait.name.text, expr.token)
         self.program.dispatches[id(expr)] = (trait.name.text, receiver, expr.token.text.rsplit("::", 1)[-1],
                                              tuple(arguments))
         if not arguments:
@@ -18730,6 +18747,201 @@ def rust_green_local(interpreter, result, key):
         value = interpreter.call_value(owner.fields[0])
         slot = scheduler.locals[(scheduler.current.ident, id(owner))] = (owner, Binding(value, True))
     return Address(slot[1])
+
+
+def socket_call(interpreter, sock, operation, write=False):
+    """Run an operation on a non-blocking socket, letting other green threads run while it would block.
+    An OS error records its errno for io::Error::last_os_error and gives None."""
+    import select
+    while True:
+        try:
+            return operation()
+        except BlockingIOError:
+            scheduler = getattr(interpreter, "green_scheduler", None)
+            others = scheduler is not None and bool(scheduler.ready)
+            select.select([] if write else [sock], [sock] if write else [], [], 0.005 if others else None)
+            if others:
+                scheduler.yield_now()
+        except OSError as error:
+            interpreter.last_errno = error.errno or 0
+            return None
+
+
+def socket_text(address):
+    return f"[{address[0]}]:{address[1]}" if ":" in address[0] else f"{address[0]}:{address[1]}"
+
+
+def socket_handle(interpreter, sock):
+    sockets = interpreter.__dict__.setdefault("sockets", {})
+    sock.setblocking(False)
+    handle = max(sockets, default=-1) + 1
+    sockets[handle] = sock
+    return handle
+
+
+def open_socket(interpreter, host, kind, operation):
+    import socket
+    sock = socket.socket(socket.AF_INET6 if ":" in text_of(host) else socket.AF_INET, kind)
+    sock.setblocking(False)
+    if socket_call(interpreter, sock, lambda: operation(sock)) is None:
+        sock.close()
+        return -1
+    return socket_handle(interpreter, sock)
+
+
+@intrinsic
+def rust_net_listen(interpreter, result, host, port):
+    import socket
+
+    def listen(sock):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((text_of(host), port))
+        sock.listen(128)
+        return True
+    return open_socket(interpreter, host, socket.SOCK_STREAM, listen)
+
+
+@intrinsic
+def rust_net_udp_bind(interpreter, result, host, port):
+    import socket
+    return open_socket(interpreter, host, socket.SOCK_DGRAM, lambda sock: sock.bind((text_of(host), port)) or True)
+
+
+@intrinsic
+def rust_net_connect(interpreter, result, host, port):
+    import errno
+    import select
+    import socket
+
+    def connect(sock):
+        code = sock.connect_ex((text_of(host), port))
+        if code == errno.EINPROGRESS:
+            def connected():
+                if not select.select([], [sock], [], 0)[1]:
+                    raise BlockingIOError
+                return sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            code = socket_call(interpreter, sock, connected, write=True)
+        if code:
+            raise OSError(code, os.strerror(code))
+        return True
+    return open_socket(interpreter, host, socket.SOCK_STREAM, connect)
+
+
+@intrinsic
+def rust_net_accept(interpreter, result, handle):
+    sock = interpreter.sockets[handle]
+    accepted = socket_call(interpreter, sock, sock.accept)
+    return -1 if accepted is None else socket_handle(interpreter, accepted[0])
+
+
+def buffer_store(buffer, data):
+    items = list(buffer.read().items)
+    items[:len(data)] = data
+    buffer.write(ArrayValue(tuple(items)))
+
+
+@intrinsic
+def rust_net_read(interpreter, result, handle, buffer):
+    sock = interpreter.sockets[handle]
+    data = socket_call(interpreter, sock, lambda: sock.recv(buffer.read().length()))
+    if data is None:
+        return -1
+    buffer_store(buffer, data)
+    return len(data)
+
+
+@intrinsic
+def rust_net_write(interpreter, result, handle, data):
+    sock = interpreter.sockets[handle]
+    sent = socket_call(interpreter, sock, lambda: sock.send(bytes(data.read().items)), write=True)
+    return -1 if sent is None else sent
+
+
+@intrinsic
+def rust_net_send_to(interpreter, result, handle, data, host, port):
+    sock = interpreter.sockets[handle]
+    sent = socket_call(interpreter, sock, lambda: sock.sendto(bytes(data.read().items), (text_of(host), port)),
+                       write=True)
+    return -1 if sent is None else sent
+
+
+@intrinsic
+def rust_net_recv_from(interpreter, result, handle, buffer, source):
+    sock = interpreter.sockets[handle]
+    received = socket_call(interpreter, sock, lambda: sock.recvfrom(buffer.read().length()))
+    if received is None:
+        return -1
+    buffer_store(buffer, received[0])
+    source.write(socket_text(received[1]))
+    return len(received[0])
+
+
+@intrinsic
+def rust_net_address(interpreter, result, handle, peer, out):
+    sock = interpreter.sockets[handle]
+    address = socket_call(interpreter, sock, sock.getpeername if peer else sock.getsockname)
+    if address is None:
+        return -1
+    out.write(socket_text(address))
+    return 0
+
+
+@intrinsic
+def rust_net_shutdown(interpreter, result, handle, how):
+    sock = interpreter.sockets[handle]
+    return -1 if socket_call(interpreter, sock, lambda: sock.shutdown(how) or True) is None else 0
+
+
+@intrinsic
+def rust_net_clone(interpreter, result, handle):
+    return socket_handle(interpreter, interpreter.sockets[handle].dup())
+
+
+@intrinsic
+def rust_net_close(interpreter, result, handle):
+    interpreter.sockets.pop(handle).close()
+
+
+@intrinsic
+def rust_net_resolve(interpreter, result, host):
+    import socket
+    try:
+        found = socket.getaddrinfo(text_of(host), None, type=socket.SOCK_STREAM)
+    except OSError:
+        found = []
+    return ArrayValue(tuple(dict.fromkeys(entry[4][0] for entry in found)))
+
+
+@intrinsic
+def rust_net_parse_ipv4(interpreter, result, text):
+    parts = text_of(text).split(".")
+    if len(parts) != 4 or not all(re.fullmatch(r"0|[1-9][0-9]{0,2}", part) and int(part) < 256 for part in parts):
+        return option(interpreter, result)
+    return option(interpreter, result, ArrayValue(tuple(int(part) for part in parts)))
+
+
+@intrinsic
+def rust_net_parse_ipv6(interpreter, result, text):
+    import ipaddress
+    value = text_of(text)
+    try:
+        packed = ipaddress.IPv6Address(value).packed if "%" not in value else None
+    except ValueError:
+        packed = None
+    if packed is None:
+        return option(interpreter, result)
+    return option(interpreter, result, ArrayValue(tuple(int.from_bytes(packed[index:index + 2], "big")
+                                                        for index in range(0, 16, 2))))
+
+
+@intrinsic
+def rust_last_errno(interpreter, result):
+    return getattr(interpreter, "last_errno", 0)
+
+
+@intrinsic
+def rust_error_text(interpreter, result, code):
+    return os.strerror(code)
 
 
 def compile_program(source, *, proc_extern=(), extern_source=(), source_path=None, edition="2021"):

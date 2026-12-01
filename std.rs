@@ -4014,13 +4014,40 @@ pub mod io {
     use crate::iter::Lazy;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum ErrorKind { NotFound, InvalidInput, InvalidData, UnexpectedEof, Other }
+    pub enum ErrorKind {
+        NotFound, PermissionDenied, ConnectionRefused, ConnectionReset, ConnectionAborted, NotConnected, AddrInUse,
+        AddrNotAvailable, BrokenPipe, AlreadyExists, WouldBlock, InvalidInput, InvalidData, TimedOut, Interrupted,
+        UnexpectedEof, Other,
+    }
+    fn last_errno() -> i32;
+    fn error_text(code: i32) -> String;
     #[derive(Debug)]
     pub struct Error { kind: ErrorKind, message: String }
     impl Error {
         pub fn new(kind: ErrorKind, message: &str) -> Error { Error { kind: kind, message: message.to_string() } }
         pub fn other(message: &str) -> Error { Error { kind: ErrorKind::Other, message: message.to_string() } }
         pub fn kind(&self) -> ErrorKind { self.kind }
+        pub fn last_os_error() -> Error { Error::from_raw_os_error(last_errno()) }
+        pub fn from_raw_os_error(code: i32) -> Error {
+            let kind = match code {
+                1 | 13 => ErrorKind::PermissionDenied,
+                2 => ErrorKind::NotFound,
+                4 => ErrorKind::Interrupted,
+                11 => ErrorKind::WouldBlock,
+                17 => ErrorKind::AlreadyExists,
+                22 => ErrorKind::InvalidInput,
+                32 => ErrorKind::BrokenPipe,
+                98 => ErrorKind::AddrInUse,
+                99 => ErrorKind::AddrNotAvailable,
+                103 => ErrorKind::ConnectionAborted,
+                104 => ErrorKind::ConnectionReset,
+                107 => ErrorKind::NotConnected,
+                110 => ErrorKind::TimedOut,
+                111 => ErrorKind::ConnectionRefused,
+                _ => ErrorKind::Other,
+            };
+            Error { kind: kind, message: format!("{} (os error {})", error_text(code), code) }
+        }
     }
     impl crate::fmt::Display for Error {
         fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result { f.write_str(&self.message) }
@@ -4047,6 +4074,30 @@ pub mod io {
     }
     pub trait Read {
         fn read_to_string(&mut self, buf: &mut String) -> Result<usize>;
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> { Err(Error::new(ErrorKind::Other, "read is unsupported")) }
+        fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+            let mut filled = 0;
+            while filled < buf.len() {
+                let count = self.read(&mut buf[filled..])?;
+                if count == 0 {
+                    return Err(Error::new(ErrorKind::UnexpectedEof, "failed to fill whole buffer"));
+                }
+                filled += count;
+            }
+            Ok(())
+        }
+        fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize> {
+            let mut chunk = [0u8; 4096];
+            let mut total = 0;
+            loop {
+                let count = self.read(&mut chunk)?;
+                if count == 0 {
+                    return Ok(total);
+                }
+                buf.extend_from_slice(&chunk[..count]);
+                total += count;
+            }
+        }
     }
 
     pub struct Stdout { error: bool }
@@ -4087,6 +4138,504 @@ pub mod io {
     }
     impl<W: Write> Write for BufWriter<W> {
         fn write_str_out(&mut self, text: &str) { self.inner.write_str_out(text) }
+    }
+}
+
+pub mod net {
+    use crate::fmt;
+    use crate::io::{self, Read, Write};
+    use crate::str::FromStr;
+
+    // Sockets are Python sockets the interpreter keeps by handle; a negative result sets the last OS error.
+    fn net_listen(host: &str, port: u16) -> isize;
+    fn net_connect(host: &str, port: u16) -> isize;
+    fn net_udp_bind(host: &str, port: u16) -> isize;
+    fn net_accept(handle: usize) -> isize;
+    fn net_read(handle: usize, buf: &mut [u8]) -> isize;
+    fn net_write(handle: usize, data: &[u8]) -> isize;
+    fn net_send_to(handle: usize, data: &[u8], host: &str, port: u16) -> isize;
+    fn net_recv_from(handle: usize, buf: &mut [u8], from: &mut String) -> isize;
+    fn net_address(handle: usize, peer: bool, out: &mut String) -> isize;
+    fn net_shutdown(handle: usize, how: u8) -> isize;
+    fn net_clone(handle: usize) -> isize;
+    fn net_close(handle: usize);
+    fn net_resolve(host: &str) -> Vec<String>;
+    fn net_parse_ipv4(text: &str) -> Option<[u8; 4]>;
+    fn net_parse_ipv6(text: &str) -> Option<[u16; 8]>;
+
+    fn checked(result: isize) -> io::Result<usize> {
+        if result < 0 { Err(io::Error::last_os_error()) } else { Ok(result as usize) }
+    }
+    fn address_of(handle: usize, peer: bool) -> io::Result<SocketAddr> {
+        let mut text = String::new();
+        checked(net_address(handle, peer, &mut text))?;
+        Ok(text.parse().unwrap())
+    }
+    fn first_address<A: ToSocketAddrs>(addr: A) -> io::Result<SocketAddr> {
+        match addr.to_socket_addrs()?.next() {
+            Some(address) => Ok(address),
+            None => Err(io::Error::new(io::ErrorKind::InvalidInput, "could not resolve to any addresses")),
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum AddrKind { Ip, Ipv4, Ipv6, Socket, SocketV4, SocketV6 }
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AddrParseError(AddrKind);
+    impl fmt::Display for AddrParseError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str(match self.0 {
+                AddrKind::Ip => "invalid IP address syntax",
+                AddrKind::Ipv4 => "invalid IPv4 address syntax",
+                AddrKind::Ipv6 => "invalid IPv6 address syntax",
+                AddrKind::Socket => "invalid socket address syntax",
+                AddrKind::SocketV4 => "invalid IPv4 socket address syntax",
+                AddrKind::SocketV6 => "invalid IPv6 socket address syntax",
+            })
+        }
+    }
+    impl crate::error::Error for AddrParseError {}
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub struct Ipv4Addr { octets: [u8; 4] }
+    impl Ipv4Addr {
+        pub const LOCALHOST: Ipv4Addr = Ipv4Addr { octets: [127, 0, 0, 1] };
+        pub const UNSPECIFIED: Ipv4Addr = Ipv4Addr { octets: [0, 0, 0, 0] };
+        pub const BROADCAST: Ipv4Addr = Ipv4Addr { octets: [255, 255, 255, 255] };
+        pub const fn new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr { Ipv4Addr { octets: [a, b, c, d] } }
+        pub fn octets(&self) -> [u8; 4] { self.octets }
+        pub fn to_bits(self) -> u32 { u32::from_be_bytes(self.octets) }
+        pub fn from_bits(bits: u32) -> Ipv4Addr { Ipv4Addr { octets: bits.to_be_bytes() } }
+        pub fn is_unspecified(&self) -> bool { self.octets == [0, 0, 0, 0] }
+        pub fn is_loopback(&self) -> bool { self.octets[0] == 127 }
+        pub fn is_private(&self) -> bool {
+            match self.octets {
+                [10, ..] => true,
+                [172, b, ..] => b >= 16 && b <= 31,
+                [192, 168, ..] => true,
+                _ => false,
+            }
+        }
+        pub fn is_link_local(&self) -> bool { self.octets[0] == 169 && self.octets[1] == 254 }
+        pub fn is_multicast(&self) -> bool { self.octets[0] >= 224 && self.octets[0] <= 239 }
+        pub fn is_broadcast(&self) -> bool { self.octets == [255, 255, 255, 255] }
+        pub fn is_documentation(&self) -> bool {
+            match self.octets {
+                [192, 0, 2, _] | [198, 51, 100, _] | [203, 0, 113, _] => true,
+                _ => false,
+            }
+        }
+        pub fn to_ipv6_mapped(&self) -> Ipv6Addr {
+            let [a, b, c, d] = self.octets;
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, ((a as u16) << 8) | b as u16, ((c as u16) << 8) | d as u16)
+        }
+    }
+    impl fmt::Display for Ipv4Addr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            let text = format!("{}.{}.{}.{}", self.octets[0], self.octets[1], self.octets[2], self.octets[3]);
+            f.pad(&text)
+        }
+    }
+    impl fmt::Debug for Ipv4Addr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(self, f) }
+    }
+    impl FromStr for Ipv4Addr {
+        type Err = AddrParseError;
+        fn from_str(s: &str) -> Result<Ipv4Addr, AddrParseError> {
+            match net_parse_ipv4(s) { Some(octets) => Ok(Ipv4Addr { octets: octets }), None => Err(AddrParseError(AddrKind::Ipv4)) }
+        }
+    }
+    impl From<[u8; 4]> for Ipv4Addr {
+        fn from(octets: [u8; 4]) -> Ipv4Addr { Ipv4Addr { octets: octets } }
+    }
+    impl From<u32> for Ipv4Addr {
+        fn from(bits: u32) -> Ipv4Addr { Ipv4Addr::from_bits(bits) }
+    }
+    impl From<Ipv4Addr> for u32 {
+        fn from(ip: Ipv4Addr) -> u32 { ip.to_bits() }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub struct Ipv6Addr { segments: [u16; 8] }
+    impl Ipv6Addr {
+        pub const LOCALHOST: Ipv6Addr = Ipv6Addr { segments: [0, 0, 0, 0, 0, 0, 0, 1] };
+        pub const UNSPECIFIED: Ipv6Addr = Ipv6Addr { segments: [0, 0, 0, 0, 0, 0, 0, 0] };
+        pub const fn new(a: u16, b: u16, c: u16, d: u16, e: u16, f: u16, g: u16, h: u16) -> Ipv6Addr {
+            Ipv6Addr { segments: [a, b, c, d, e, f, g, h] }
+        }
+        pub fn segments(&self) -> [u16; 8] { self.segments }
+        pub fn octets(&self) -> [u8; 16] {
+            let mut octets = [0u8; 16];
+            for index in 0..8 {
+                octets[index * 2] = (self.segments[index] >> 8) as u8;
+                octets[index * 2 + 1] = self.segments[index] as u8;
+            }
+            octets
+        }
+        pub fn is_unspecified(&self) -> bool { self.segments == [0; 8] }
+        pub fn is_loopback(&self) -> bool { self.segments == [0, 0, 0, 0, 0, 0, 0, 1] }
+        pub fn is_multicast(&self) -> bool { (self.segments[0] & 0xff00) == 0xff00 }
+        pub fn to_ipv4_mapped(&self) -> Option<Ipv4Addr> {
+            let s = self.segments;
+            if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff {
+                Some(Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8))
+            } else {
+                None
+            }
+        }
+    }
+    impl fmt::Display for Ipv6Addr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            if let Some(v4) = self.to_ipv4_mapped() {
+                return f.pad(&format!("::ffff:{}", v4));
+            }
+            let s = self.segments;
+            let mut best_start = 8;
+            let mut best_len = 0;
+            let mut index = 0;
+            while index < 8 {
+                if s[index] == 0 {
+                    let start = index;
+                    while index < 8 && s[index] == 0 {
+                        index += 1;
+                    }
+                    if index - start > best_len {
+                        best_start = start;
+                        best_len = index - start;
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+            let join = |parts: &[u16]| parts.iter().map(|part| format!("{:x}", part)).collect::<Vec<String>>().join(":");
+            let text = if best_len < 2 {
+                join(&s)
+            } else {
+                format!("{}::{}", join(&s[..best_start]), join(&s[best_start + best_len..]))
+            };
+            f.pad(&text)
+        }
+    }
+    impl fmt::Debug for Ipv6Addr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(self, f) }
+    }
+    impl FromStr for Ipv6Addr {
+        type Err = AddrParseError;
+        fn from_str(s: &str) -> Result<Ipv6Addr, AddrParseError> {
+            match net_parse_ipv6(s) { Some(segments) => Ok(Ipv6Addr { segments: segments }), None => Err(AddrParseError(AddrKind::Ipv6)) }
+        }
+    }
+    impl From<[u16; 8]> for Ipv6Addr {
+        fn from(segments: [u16; 8]) -> Ipv6Addr { Ipv6Addr { segments: segments } }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub enum IpAddr { V4(Ipv4Addr), V6(Ipv6Addr) }
+    impl IpAddr {
+        pub fn is_ipv4(&self) -> bool { match self { IpAddr::V4(_) => true, IpAddr::V6(_) => false } }
+        pub fn is_ipv6(&self) -> bool { !self.is_ipv4() }
+        pub fn is_loopback(&self) -> bool { match self { IpAddr::V4(ip) => ip.is_loopback(), IpAddr::V6(ip) => ip.is_loopback() } }
+        pub fn is_unspecified(&self) -> bool {
+            match self { IpAddr::V4(ip) => ip.is_unspecified(), IpAddr::V6(ip) => ip.is_unspecified() }
+        }
+        pub fn is_multicast(&self) -> bool { match self { IpAddr::V4(ip) => ip.is_multicast(), IpAddr::V6(ip) => ip.is_multicast() } }
+    }
+    impl fmt::Display for IpAddr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            match self { IpAddr::V4(ip) => fmt::Display::fmt(ip, f), IpAddr::V6(ip) => fmt::Display::fmt(ip, f) }
+        }
+    }
+    impl fmt::Debug for IpAddr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(self, f) }
+    }
+    impl FromStr for IpAddr {
+        type Err = AddrParseError;
+        fn from_str(s: &str) -> Result<IpAddr, AddrParseError> {
+            if let Some(octets) = net_parse_ipv4(s) {
+                return Ok(IpAddr::V4(Ipv4Addr { octets: octets }));
+            }
+            match net_parse_ipv6(s) { Some(segments) => Ok(IpAddr::V6(Ipv6Addr { segments: segments })), None => Err(AddrParseError(AddrKind::Ip)) }
+        }
+    }
+    impl From<Ipv4Addr> for IpAddr {
+        fn from(ip: Ipv4Addr) -> IpAddr { IpAddr::V4(ip) }
+    }
+    impl From<Ipv6Addr> for IpAddr {
+        fn from(ip: Ipv6Addr) -> IpAddr { IpAddr::V6(ip) }
+    }
+    impl From<[u8; 4]> for IpAddr {
+        fn from(octets: [u8; 4]) -> IpAddr { IpAddr::V4(Ipv4Addr { octets: octets }) }
+    }
+    impl From<[u16; 8]> for IpAddr {
+        fn from(segments: [u16; 8]) -> IpAddr { IpAddr::V6(Ipv6Addr { segments: segments }) }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub struct SocketAddrV4 { ip: Ipv4Addr, port: u16 }
+    impl SocketAddrV4 {
+        pub const fn new(ip: Ipv4Addr, port: u16) -> SocketAddrV4 { SocketAddrV4 { ip: ip, port: port } }
+        pub fn ip(&self) -> &Ipv4Addr { &self.ip }
+        pub fn port(&self) -> u16 { self.port }
+        pub fn set_ip(&mut self, ip: Ipv4Addr) { self.ip = ip }
+        pub fn set_port(&mut self, port: u16) { self.port = port }
+    }
+    impl fmt::Display for SocketAddrV4 {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.pad(&format!("{}:{}", self.ip, self.port)) }
+    }
+    impl fmt::Debug for SocketAddrV4 {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(self, f) }
+    }
+    impl FromStr for SocketAddrV4 {
+        type Err = AddrParseError;
+        fn from_str(s: &str) -> Result<SocketAddrV4, AddrParseError> {
+            match s.parse::<SocketAddr>() {
+                Ok(SocketAddr::V4(address)) => Ok(address),
+                _ => Err(AddrParseError(AddrKind::SocketV4)),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub struct SocketAddrV6 { ip: Ipv6Addr, port: u16, flowinfo: u32, scope_id: u32 }
+    impl SocketAddrV6 {
+        pub const fn new(ip: Ipv6Addr, port: u16, flowinfo: u32, scope_id: u32) -> SocketAddrV6 {
+            SocketAddrV6 { ip: ip, port: port, flowinfo: flowinfo, scope_id: scope_id }
+        }
+        pub fn ip(&self) -> &Ipv6Addr { &self.ip }
+        pub fn port(&self) -> u16 { self.port }
+        pub fn flowinfo(&self) -> u32 { self.flowinfo }
+        pub fn scope_id(&self) -> u32 { self.scope_id }
+        pub fn set_ip(&mut self, ip: Ipv6Addr) { self.ip = ip }
+        pub fn set_port(&mut self, port: u16) { self.port = port }
+    }
+    impl fmt::Display for SocketAddrV6 {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            if self.scope_id == 0 {
+                f.pad(&format!("[{}]:{}", self.ip, self.port))
+            } else {
+                f.pad(&format!("[{}%{}]:{}", self.ip, self.scope_id, self.port))
+            }
+        }
+    }
+    impl fmt::Debug for SocketAddrV6 {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(self, f) }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub enum SocketAddr { V4(SocketAddrV4), V6(SocketAddrV6) }
+    impl SocketAddr {
+        pub fn new(ip: IpAddr, port: u16) -> SocketAddr {
+            match ip {
+                IpAddr::V4(ip) => SocketAddr::V4(SocketAddrV4::new(ip, port)),
+                IpAddr::V6(ip) => SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0)),
+            }
+        }
+        pub fn ip(&self) -> IpAddr {
+            match self { SocketAddr::V4(address) => IpAddr::V4(address.ip), SocketAddr::V6(address) => IpAddr::V6(address.ip) }
+        }
+        pub fn port(&self) -> u16 { match self { SocketAddr::V4(address) => address.port, SocketAddr::V6(address) => address.port } }
+        pub fn set_port(&mut self, port: u16) {
+            match self { SocketAddr::V4(address) => address.port = port, SocketAddr::V6(address) => address.port = port }
+        }
+        pub fn set_ip(&mut self, ip: IpAddr) { *self = SocketAddr::new(ip, self.port()) }
+        pub fn is_ipv4(&self) -> bool { match self { SocketAddr::V4(_) => true, SocketAddr::V6(_) => false } }
+        pub fn is_ipv6(&self) -> bool { !self.is_ipv4() }
+    }
+    impl fmt::Display for SocketAddr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            match self { SocketAddr::V4(address) => fmt::Display::fmt(address, f), SocketAddr::V6(address) => fmt::Display::fmt(address, f) }
+        }
+    }
+    impl fmt::Debug for SocketAddr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(self, f) }
+    }
+    impl FromStr for SocketAddr {
+        type Err = AddrParseError;
+        fn from_str(s: &str) -> Result<SocketAddr, AddrParseError> {
+            let error = AddrParseError(AddrKind::Socket);
+            if let Some(rest) = s.strip_prefix('[') {
+                let (ip, port) = match rest.split_once("]:") { Some(parts) => parts, None => return Err(error) };
+                let segments = match net_parse_ipv6(ip) { Some(segments) => segments, None => return Err(error) };
+                let port = match port.parse::<u16>() { Ok(port) => port, Err(_) => return Err(error) };
+                return Ok(SocketAddr::V6(SocketAddrV6::new(Ipv6Addr { segments: segments }, port, 0, 0)));
+            }
+            let (ip, port) = match s.rsplit_once(':') { Some(parts) => parts, None => return Err(error) };
+            let octets = match net_parse_ipv4(ip) { Some(octets) => octets, None => return Err(error) };
+            match port.parse::<u16>() {
+                Ok(port) => Ok(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr { octets: octets }, port))),
+                Err(_) => Err(error),
+            }
+        }
+    }
+    impl From<SocketAddrV4> for SocketAddr {
+        fn from(address: SocketAddrV4) -> SocketAddr { SocketAddr::V4(address) }
+    }
+    impl From<SocketAddrV6> for SocketAddr {
+        fn from(address: SocketAddrV6) -> SocketAddr { SocketAddr::V6(address) }
+    }
+    impl<I: Into<IpAddr>> From<(I, u16)> for SocketAddr {
+        fn from(pair: (I, u16)) -> SocketAddr { SocketAddr::new(pair.0.into(), pair.1) }
+    }
+
+    // Every implementation yields a vector iterator, so the trait names it instead of an Iter type.
+    pub trait ToSocketAddrs {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>>;
+    }
+    fn resolve(host: &str, port: u16) -> io::Result<crate::vec::IntoIter<SocketAddr>> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, port)].into_iter());
+        }
+        let found: Vec<SocketAddr> = net_resolve(host).iter().map(|ip| SocketAddr::new(ip.parse().unwrap(), port)).collect();
+        if found.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::Other, "failed to lookup address information: Name or service not known"));
+        }
+        Ok(found.into_iter())
+    }
+    impl ToSocketAddrs for SocketAddr {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { Ok(vec![*self].into_iter()) }
+    }
+    impl ToSocketAddrs for SocketAddrV4 {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { Ok(vec![SocketAddr::V4(*self)].into_iter()) }
+    }
+    impl ToSocketAddrs for str {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> {
+            if let Ok(address) = self.parse::<SocketAddr>() {
+                return Ok(vec![address].into_iter());
+            }
+            match self.rsplit_once(':') {
+                Some((host, port)) => match port.parse::<u16>() {
+                    Ok(port) => resolve(host, port),
+                    Err(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid port value")),
+                },
+                None => Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid socket address")),
+            }
+        }
+    }
+    impl ToSocketAddrs for &str {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { (**self).to_socket_addrs() }
+    }
+    impl ToSocketAddrs for String {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { self.as_str().to_socket_addrs() }
+    }
+    impl ToSocketAddrs for (&str, u16) {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { resolve(self.0, self.1) }
+    }
+    impl ToSocketAddrs for (String, u16) {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { resolve(&self.0, self.1) }
+    }
+    impl ToSocketAddrs for (IpAddr, u16) {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { Ok(vec![SocketAddr::new(self.0, self.1)].into_iter()) }
+    }
+    impl ToSocketAddrs for (Ipv4Addr, u16) {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> {
+            Ok(vec![SocketAddr::new(IpAddr::V4(self.0), self.1)].into_iter())
+        }
+    }
+    impl<T: ToSocketAddrs + ?Sized> ToSocketAddrs for &T {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { (**self).to_socket_addrs() }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Shutdown { Read, Write, Both }
+
+    #[derive(Debug)]
+    pub struct TcpListener { handle: usize }
+    impl TcpListener {
+        pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListener> {
+            let address = first_address(addr)?;
+            crate::intrinsics::track_drops();
+            Ok(TcpListener { handle: checked(net_listen(&address.ip().to_string(), address.port()))? })
+        }
+        pub fn local_addr(&self) -> io::Result<SocketAddr> { address_of(self.handle, false) }
+        pub fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
+            let stream = TcpStream { handle: checked(net_accept(self.handle))? };
+            let peer = stream.peer_addr()?;
+            Ok((stream, peer))
+        }
+        pub fn incoming(&self) -> Incoming<'_> { Incoming { listener: self } }
+        pub fn try_clone(&self) -> io::Result<TcpListener> { Ok(TcpListener { handle: checked(net_clone(self.handle))? }) }
+        pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> { Ok(()) }
+    }
+    impl Drop for TcpListener {
+        fn drop(&mut self) { net_close(self.handle) }
+    }
+    pub struct Incoming<'a> { listener: &'a TcpListener }
+    impl<'a> Iterator for Incoming<'a> {
+        type Item = io::Result<TcpStream>;
+        fn next(&mut self) -> Option<io::Result<TcpStream>> { Some(self.listener.accept().map(|pair| pair.0)) }
+    }
+
+    #[derive(Debug)]
+    pub struct TcpStream { handle: usize }
+    impl TcpStream {
+        pub fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<TcpStream> {
+            let address = first_address(addr)?;
+            crate::intrinsics::track_drops();
+            Ok(TcpStream { handle: checked(net_connect(&address.ip().to_string(), address.port()))? })
+        }
+        pub fn peer_addr(&self) -> io::Result<SocketAddr> { address_of(self.handle, true) }
+        pub fn local_addr(&self) -> io::Result<SocketAddr> { address_of(self.handle, false) }
+        pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+            let code = match how { Shutdown::Read => 0, Shutdown::Write => 1, Shutdown::Both => 2 };
+            checked(net_shutdown(self.handle, code))?;
+            Ok(())
+        }
+        pub fn try_clone(&self) -> io::Result<TcpStream> { Ok(TcpStream { handle: checked(net_clone(self.handle))? }) }
+        pub fn set_nodelay(&self, nodelay: bool) -> io::Result<()> { Ok(()) }
+        pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> { Ok(()) }
+    }
+    impl Drop for TcpStream {
+        fn drop(&mut self) { net_close(self.handle) }
+    }
+    impl Read for TcpStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { checked(net_read(self.handle, buf)) }
+        fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
+            let mut bytes = Vec::new();
+            let count = self.read_to_end(&mut bytes)?;
+            match String::from_utf8(bytes) {
+                Ok(text) => {
+                    buf.push_str(&text);
+                    Ok(count)
+                }
+                Err(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "stream did not contain valid UTF-8")),
+            }
+        }
+    }
+    impl Write for TcpStream {
+        fn write_str_out(&mut self, text: &str) { net_write(self.handle, text.as_bytes()); }
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> { checked(net_write(self.handle, data)) }
+        fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+            let mut sent = 0;
+            while sent < data.len() {
+                sent += checked(net_write(self.handle, &data[sent..]))?;
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct UdpSocket { handle: usize }
+    impl UdpSocket {
+        pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<UdpSocket> {
+            let address = first_address(addr)?;
+            crate::intrinsics::track_drops();
+            Ok(UdpSocket { handle: checked(net_udp_bind(&address.ip().to_string(), address.port()))? })
+        }
+        pub fn local_addr(&self) -> io::Result<SocketAddr> { address_of(self.handle, false) }
+        pub fn peer_addr(&self) -> io::Result<SocketAddr> { address_of(self.handle, true) }
+        pub fn send_to<A: ToSocketAddrs>(&self, buf: &[u8], addr: A) -> io::Result<usize> {
+            let address = first_address(addr)?;
+            checked(net_send_to(self.handle, buf, &address.ip().to_string(), address.port()))
+        }
+        pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            let mut from = String::new();
+            let count = checked(net_recv_from(self.handle, buf, &mut from))?;
+            Ok((count, from.parse().unwrap()))
+        }
+        pub fn try_clone(&self) -> io::Result<UdpSocket> { Ok(UdpSocket { handle: checked(net_clone(self.handle))? }) }
+    }
+    impl Drop for UdpSocket {
+        fn drop(&mut self) { net_close(self.handle) }
     }
 }
 
