@@ -1655,6 +1655,14 @@ class Modules:
             if index >= len(items):
                 output.extend(items[start:])
                 break
+            position = index + (tree_text(items[index]) == "unsafe")
+            if (position + 2 < len(items) and tree_text(items[position]) == "extern"
+                    and is_string_literal(tree_text(items[position + 1]))):
+                if isinstance(items[position + 2], TokenGroup) and tree_text(items[position + 2]) == "{":
+                    items = (*items[:start], *self.foreign_items(items[position + 2].items), *items[position + 3:])
+                    index = start
+                    continue
+                items = (*items[:position], *items[position + 2:])
             if (tree_text(items[index]) == "unsafe" and index + 1 < len(items)
                     and tree_text(items[index + 1]) in {"fn", "impl", "trait"}):
                 index += 1
@@ -1767,6 +1775,28 @@ class Modules:
             output.append(items[index])
             index += 1
         return tuple(output)
+
+    @staticmethod
+    def foreign_items(items):
+        """The declarations of an `extern "C" { ... }` block, each marked @foreign, or @foreign_safe when declared `safe`."""
+        output = []
+        index = 0
+        while index < len(items):
+            if tree_text(items[index]) == "#":
+                index += 2
+                continue
+            end = Modules.item_end(items, index, "fn")
+            words = [tree_text(item) for item in items[index:end]]
+            if "fn" not in words:
+                raise items[index].error("only functions are supported in extern blocks")
+            parameters = items[index + words.index("fn") + 2]
+            if isinstance(parameters, TokenGroup) and any(tree_text(item) == "..." for item in parameters.items):
+                raise items[index].error("variadic foreign functions are unsupported")
+            marker = "@foreign_safe" if "safe" in words[:words.index("fn")] else "@foreign"
+            output.append(replace(items[index], text=marker))
+            output.extend(item for item in items[index:end] if tree_text(item) not in {"safe", "unsafe"})
+            index = end
+        return output
 
     @staticmethod
     def variant_names(items):
@@ -2442,6 +2472,7 @@ class Function:
     # Shared reference captures whose binding the closure uses as a place, so it must borrow the binding itself.
     reference_slots: set = field(default_factory=set)
     unsafe: bool = False
+    foreign: bool = False
 
 
 @dataclass(frozen=True)
@@ -3969,6 +4000,11 @@ class Parser:
             token = replace(token, text="&")
         if token.text == "_":
             return None
+        if token.text == "unsafe" and self.current.text in {"fn", "extern"}:
+            token = self.advance()
+        if token.text == "extern" and is_string_literal(self.current.text):
+            self.advance()
+            token = self.advance()
         if token.text == "fn":
             outer = self.argument_parameters
             self.argument_parameters = None
@@ -4164,6 +4200,7 @@ class Parser:
                 self.advance()
                 self.constant_item()
                 continue
+            foreign = self.accept("@foreign") or self.accept("@foreign_safe")
             derives = self.attributes()
             self.accept("pub")
             item = self.accept("struct") or self.accept("enum") or self.accept("@union")
@@ -4185,12 +4222,13 @@ class Parser:
                 raise name.error(f"duplicate function {name.text!r}")
             self.unsafe_depth += unsafe
             try:
-                function = self.function(name, declaration=self.in_std)
+                function = self.function(name, declaration=self.in_std or bool(foreign))
             finally:
                 self.unsafe_depth -= unsafe
             if constant:
                 self.validate_const_function(function)
-            function.unsafe = bool(unsafe)
+            function.unsafe = bool(unsafe) or bool(foreign) and foreign.text == "@foreign"
+            function.foreign = bool(foreign)
             program.functions[name.text] = function
         return program
 
@@ -5390,6 +5428,16 @@ class Parser:
         if word in self.constants:
             constant = self.constants[word]
             return Expr("literal", token, (constant.kind, constant.value))
+        if (word == "c" and self.current.text.startswith('"') and self.current.line == token.line
+                and self.current.column == token.column + 1):
+            # c"text" is the &'static CStr that std::ffi::CStr::from_literal(b"text\0") builds.
+            literal = self.advance()
+            self.lookahead.appendleft(self.current)
+            for text in reversed(("::", "ffi", "::", "CStr", "::", "from_literal", "(",
+                                  "b" + literal.text[:-1] + '\0"', ")")):
+                self.lookahead.appendleft(replace(literal, text=text))
+            self.current = replace(literal, text="std")
+            return self.prefix(allow_record)
         literal = self.literal(token)
         if literal:
             return literal
@@ -14335,6 +14383,8 @@ class Interpreter:
 
     def call_body(self, name, values, arguments, environment, parameters):
         function = self.functions[name]
+        if function.foreign:
+            return foreign_call(self, function, values)
         if function.body is None:
             previous = self.type_arguments
             # Intrinsics may run Rust code (closures, user iterators) that calls other intrinsics.
@@ -18262,6 +18312,73 @@ def rust_zeroed(interpreter, result):
     annotation = interpreter.program.concrete_type(interpreter.program.normalize(result))
     size = plain_size(annotation)
     return interpreter.placeholder(annotation) if size is None else plain_value(bytes(size), annotation)
+
+
+def ctypes_type(annotation):
+    import ctypes
+    if isinstance(annotation, AppliedType) and annotation.name in RAW_POINTERS:
+        return ctypes.c_void_p
+    return {"i8": ctypes.c_int8, "i16": ctypes.c_int16, "i32": ctypes.c_int32, "i64": ctypes.c_int64,
+            "u8": ctypes.c_uint8, "u16": ctypes.c_uint16, "u32": ctypes.c_uint32, "u64": ctypes.c_uint64,
+            "isize": ctypes.c_ssize_t, "usize": ctypes.c_size_t, "f32": ctypes.c_float, "f64": ctypes.c_double,
+            "bool": ctypes.c_bool, "()": None}[annotation]
+
+
+def foreign_call(interpreter, function, values):
+    """Call a C function from the process's libraries through ctypes. Pointer arguments into interpreter memory
+    pass as buffers holding the rest of their array; C writes to a mutable pointer are copied back."""
+    import ctypes
+    program = interpreter.program
+    name = function.name.text.rsplit(MODULE_SEPARATOR, 1)[-1]
+    try:
+        symbol = getattr(ctypes.CDLL(None), name)
+    except AttributeError:
+        raise RustError(f"undefined foreign function {name!r}") from None
+    kinds = [program.concrete_type(program.normalize(kind)) for _, _, kind in function.params]
+    result = program.concrete_type(program.normalize(function.result))
+    try:
+        symbol.argtypes = [ctypes_type(kind) for kind in kinds]
+        symbol.restype = ctypes_type(result)
+    except KeyError:
+        raise RustError(f"foreign function {name!r} uses a type ctypes cannot pass") from None
+    arguments, buffers = [], []
+    for value, kind in zip(values, kinds):
+        if not isinstance(value, RawPointer):
+            arguments.append(value)
+        elif value.place is None:
+            arguments.append(value.index or None)
+        else:
+            pointee = kind.arguments[0]
+            count = (len(value.place.read().items) - value.index) if not value.single else 1
+            places = [value.moved(index).target() for index in range(count)]
+            buffer = ctypes.create_string_buffer(b"".join(plain_bytes(place.read(), pointee) for place in places), )
+            buffers.append((value, kind, pointee, places, buffer))
+            arguments.append(ctypes.addressof(buffer))
+    answer = symbol(*arguments)
+    for value, kind, pointee, places, buffer in buffers:
+        if kind.name == MUT_POINTER:
+            size = plain_size(pointee)
+            for index, place in enumerate(places):
+                place.write(plain_value(buffer.raw[index * size:], pointee))
+    if not isinstance(result, AppliedType) or result.name not in RAW_POINTERS:
+        return rounded_float(answer, result) if result in FLOAT_TYPES else answer
+    stride = plain_size(result.arguments[0]) or 1
+    for value, kind, pointee, places, buffer in buffers:
+        offset = (answer or 0) - ctypes.addressof(buffer)
+        if 0 <= offset < len(buffer.raw) and offset % stride == 0:
+            return value.moved(offset // stride)
+    return RawPointer(None, answer or 0, True, stride)
+
+
+@intrinsic
+def rust_c_string_bytes(interpreter, result, pointer):
+    if pointer.place is None:
+        import ctypes
+        return ArrayValue((*ctypes.string_at(pointer.index), 0))
+    data = []
+    while not data or data[-1]:
+        data.append(pointer.moved(len(data)).target().read() % 256)
+    return ArrayValue(tuple(data))
 
 
 @intrinsic

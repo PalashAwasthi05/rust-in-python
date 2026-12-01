@@ -4102,6 +4102,254 @@ pub mod env {
     }
 }
 
+pub mod ffi {
+    use crate::fmt;
+    use crate::borrow::Cow;
+
+    pub type c_char = i8;
+    pub type c_schar = i8;
+    pub type c_uchar = u8;
+    pub type c_short = i16;
+    pub type c_ushort = u16;
+    pub type c_int = i32;
+    pub type c_uint = u32;
+    pub type c_long = i64;
+    pub type c_ulong = u64;
+    pub type c_longlong = i64;
+    pub type c_ulonglong = u64;
+    pub type c_float = f32;
+    pub type c_double = f64;
+    pub type c_size_t = usize;
+    pub type c_ssize_t = isize;
+    pub enum c_void {}
+
+    // The bytes of a C string up to and including its nul terminator, read through a pointer.
+    pub unsafe fn c_string_bytes(ptr: *const c_char) -> Vec<u8>;
+
+    fn escape_c_bytes(bytes: &[u8], f: &mut fmt::Formatter) -> fmt::Result {
+        let mut text = String::from("\"");
+        for byte in bytes {
+            match *byte {
+                b'"' => text.push_str("\\\""),
+                b'\\' => text.push_str("\\\\"),
+                b'\n' => text.push_str("\\n"),
+                b'\r' => text.push_str("\\r"),
+                b'\t' => text.push_str("\\t"),
+                b'\'' => text.push_str("\\'"),
+                0x20..=0x7e => text.push(*byte as char),
+                other => text.push_str(&format!("\\x{:02x}", other)),
+            }
+        }
+        text.push('"');
+        f.write_str(&text)
+    }
+
+    #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct CStr { bytes: Vec<u8> }
+
+    impl CStr {
+        pub fn from_literal(bytes: &[u8]) -> &'static CStr { Box::leak(Box::new(CStr { bytes: bytes.to_vec() })) }
+        pub unsafe fn from_ptr<'a>(ptr: *const c_char) -> &'a CStr {
+            Box::leak(Box::new(CStr { bytes: unsafe { c_string_bytes(ptr) } }))
+        }
+        pub fn from_bytes_with_nul(bytes: &[u8]) -> Result<&CStr, FromBytesWithNulError> {
+            match bytes.iter().position(|byte| *byte == 0) {
+                Some(position) if position + 1 == bytes.len() => Ok(CStr::from_literal(bytes)),
+                Some(position) => Err(FromBytesWithNulError::InteriorNul { position: position }),
+                None => Err(FromBytesWithNulError::NotNulTerminated),
+            }
+        }
+        pub fn from_bytes_until_nul(bytes: &[u8]) -> Result<&CStr, FromBytesUntilNulError> {
+            match bytes.iter().position(|byte| *byte == 0) {
+                Some(position) => Ok(CStr::from_literal(&bytes[..position + 1])),
+                None => Err(FromBytesUntilNulError(())),
+            }
+        }
+        pub fn as_ptr(&self) -> *const c_char { self.bytes.as_ptr() as *const c_char }
+        pub fn to_bytes(&self) -> &[u8] { &self.bytes[..self.bytes.len() - 1] }
+        pub fn to_bytes_with_nul(&self) -> &[u8] { &self.bytes }
+        pub fn count_bytes(&self) -> usize { self.bytes.len() - 1 }
+        pub fn is_empty(&self) -> bool { self.bytes.len() == 1 }
+        pub fn to_str(&self) -> Result<&str, crate::str::Utf8Error> { crate::str::from_utf8(self.to_bytes()) }
+        pub fn to_string_lossy(&self) -> Cow<'_, str> { Cow::Owned(String::from_utf8_lossy(self.to_bytes())) }
+        pub fn to_owned(&self) -> CString { CString { inner: CStr { bytes: self.bytes.clone() } } }
+    }
+    impl fmt::Debug for CStr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { escape_c_bytes(self.to_bytes(), f) }
+    }
+    impl AsRef<CStr> for CStr {
+        fn as_ref(&self) -> &CStr { self }
+    }
+
+    #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct CString { inner: CStr }
+
+    impl CString {
+        pub fn new<T: Into<Vec<u8>>>(t: T) -> Result<CString, NulError> {
+            let mut bytes: Vec<u8> = t.into();
+            if let Some(position) = bytes.iter().position(|byte| *byte == 0) {
+                return Err(NulError(position, bytes));
+            }
+            bytes.push(0);
+            Ok(CString { inner: CStr { bytes: bytes } })
+        }
+        pub unsafe fn from_vec_unchecked(mut bytes: Vec<u8>) -> CString {
+            bytes.push(0);
+            CString { inner: CStr { bytes: bytes } }
+        }
+        pub fn as_c_str(&self) -> &CStr { &self.inner }
+        pub fn as_bytes(&self) -> &[u8] { self.inner.to_bytes() }
+        pub fn as_bytes_with_nul(&self) -> &[u8] { &self.inner.bytes }
+        pub fn into_bytes(self) -> Vec<u8> {
+            let mut bytes = self.inner.bytes;
+            bytes.pop();
+            bytes
+        }
+        pub fn into_bytes_with_nul(self) -> Vec<u8> { self.inner.bytes }
+        pub fn into_string(self) -> Result<String, IntoStringError> {
+            let bytes = self.into_bytes();
+            match String::from_utf8(bytes.clone()) {
+                Ok(text) => Ok(text),
+                Err(error) => Err(IntoStringError { inner: CString::new(bytes).unwrap(), error: error.utf8_error() }),
+            }
+        }
+        pub fn into_raw(self) -> *mut c_char {
+            let leaked = Box::leak(Box::new(self.inner.bytes));
+            leaked.as_mut_ptr() as *mut c_char
+        }
+        pub unsafe fn from_raw(ptr: *mut c_char) -> CString {
+            CString { inner: CStr { bytes: unsafe { c_string_bytes(ptr as *const c_char) } } }
+        }
+        pub fn into_boxed_c_str(self) -> Box<CStr> { Box::new(self.inner) }
+    }
+    impl Clone for CString {
+        fn clone(&self) -> CString { self.inner.to_owned() }
+    }
+    impl crate::ops::Deref for CString {
+        type Target = CStr;
+        fn deref(&self) -> &CStr { &self.inner }
+    }
+    impl AsRef<CStr> for CString {
+        fn as_ref(&self) -> &CStr { &self.inner }
+    }
+    impl fmt::Debug for CString {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { escape_c_bytes(self.as_bytes(), f) }
+    }
+    impl Default for CString {
+        fn default() -> CString { CString { inner: CStr { bytes: vec![0] } } }
+    }
+    impl From<&CStr> for CString {
+        fn from(value: &CStr) -> CString { value.to_owned() }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct NulError(usize, Vec<u8>);
+    impl NulError {
+        pub fn nul_position(&self) -> usize { self.0 }
+        pub fn into_vec(self) -> Vec<u8> { self.1 }
+    }
+    impl fmt::Display for NulError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "nul byte found in provided data at position: {}", self.0)
+        }
+    }
+    impl crate::error::Error for NulError {}
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum FromBytesWithNulError { InteriorNul { position: usize }, NotNulTerminated }
+    impl fmt::Display for FromBytesWithNulError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            match self {
+                FromBytesWithNulError::InteriorNul { position } => {
+                    write!(f, "data provided contains an interior nul byte at byte pos {}", position)
+                }
+                FromBytesWithNulError::NotNulTerminated => write!(f, "data provided is not nul terminated"),
+            }
+        }
+    }
+    impl crate::error::Error for FromBytesWithNulError {}
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct FromBytesUntilNulError(());
+    impl fmt::Display for FromBytesUntilNulError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "data provided does not contain a nul") }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct IntoStringError { inner: CString, error: crate::str::Utf8Error }
+    impl IntoStringError {
+        pub fn into_cstring(self) -> CString { self.inner }
+        pub fn utf8_error(&self) -> crate::str::Utf8Error { self.error }
+    }
+    impl fmt::Display for IntoStringError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "C string contained non-utf8 bytes") }
+    }
+
+    // OsStr is modelled by the UTF-8 text it holds.
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct OsStr { text: String }
+    impl OsStr {
+        pub fn new(text: &str) -> &OsStr { Box::leak(Box::new(OsStr { text: text.to_string() })) }
+        pub fn to_str(&self) -> Option<&str> { Some(&self.text) }
+        pub fn to_string_lossy(&self) -> Cow<'_, str> { Cow::Borrowed(&self.text) }
+        pub fn to_os_string(&self) -> OsString { OsString { inner: self.clone() } }
+        pub fn len(&self) -> usize { self.text.len() }
+        pub fn is_empty(&self) -> bool { self.text.is_empty() }
+        pub fn as_encoded_bytes(&self) -> &[u8] { self.text.as_bytes() }
+        pub fn to_ascii_lowercase(&self) -> OsString { OsString::from(self.text.to_ascii_lowercase()) }
+        pub fn to_ascii_uppercase(&self) -> OsString { OsString::from(self.text.to_ascii_uppercase()) }
+    }
+    impl fmt::Debug for OsStr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "{:?}", self.text) }
+    }
+    impl AsRef<OsStr> for OsStr {
+        fn as_ref(&self) -> &OsStr { self }
+    }
+    impl AsRef<OsStr> for str {
+        fn as_ref(&self) -> &OsStr { OsStr::new(self) }
+    }
+    impl AsRef<OsStr> for String {
+        fn as_ref(&self) -> &OsStr { OsStr::new(self) }
+    }
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+    pub struct OsString { inner: OsStr }
+    impl OsString {
+        pub fn new() -> OsString { OsString { inner: OsStr { text: String::new() } } }
+        pub fn as_os_str(&self) -> &OsStr { &self.inner }
+        pub fn into_string(self) -> Result<String, OsString> { Ok(self.inner.text) }
+        pub fn push<T: AsRef<OsStr>>(&mut self, s: T) { self.inner.text.push_str(&s.as_ref().text) }
+        pub fn capacity(&self) -> usize { self.inner.text.len() }
+        pub fn clear(&mut self) { self.inner.text.clear() }
+    }
+    impl Default for OsStr {
+        fn default() -> OsStr { OsStr { text: String::new() } }
+    }
+    impl crate::ops::Deref for OsString {
+        type Target = OsStr;
+        fn deref(&self) -> &OsStr { &self.inner }
+    }
+    impl AsRef<OsStr> for OsString {
+        fn as_ref(&self) -> &OsStr { &self.inner }
+    }
+    impl fmt::Debug for OsString {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "{:?}", self.inner.text) }
+    }
+    impl From<String> for OsString {
+        fn from(text: String) -> OsString { OsString { inner: OsStr { text: text } } }
+    }
+    impl From<&str> for OsString {
+        fn from(text: &str) -> OsString { OsString { inner: OsStr { text: text.to_string() } } }
+    }
+}
+
+pub mod os {
+    pub mod raw {
+        pub use crate::ffi::{c_char, c_double, c_float, c_int, c_long, c_longlong, c_schar, c_short, c_uchar, c_uint,
+                             c_ulong, c_ulonglong, c_ushort, c_void};
+    }
+}
+
 // exit, ExitCode and Termination are built in; the module exists so `use std::process;` resolves.
 pub mod process {}
 pub mod borrow {
