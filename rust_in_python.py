@@ -1406,6 +1406,7 @@ RC_TYPES = {RC, ARC}
 PIN = MODULE_SEPARATOR.join(("std", "pin", "Pin"))
 FUTURE = MODULE_SEPARATOR.join(("std", "future", "Future"))
 ASYNC_BLOCK = MODULE_SEPARATOR.join(("std", "future", "async_block"))
+ASYNC_BLOCK_TYPE = MODULE_SEPARATOR.join(("std", "future", "AsyncBlock"))
 AWAIT_FUTURE = MODULE_SEPARATOR.join(("std", "future", "await_future"))
 INTO_FUTURE = MODULE_SEPARATOR.join(("std", "future", "into_future"))
 # Send and Sync for std types whose implementation here (single-threaded, built on Rc and RefCell) would give the
@@ -2668,6 +2669,8 @@ class Function:
     # Lifetime arguments the result's struct types named before they were erased, like 'a in Token<'a>.
     result_lifetimes: tuple = ()
     variadic: bool = False
+    # Types of an async body's locals in scope at an .await, which its future holds across the suspension.
+    held: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -4594,7 +4597,8 @@ class Program:
                 return True
             return all(self.auto_trait(capture.annotation if capture.by_move
                                        else ReferenceType(capture.annotation, capture.mutable), trait, seen)
-                       for capture in function.captures)
+                       for capture in function.captures) and (trait == "Unpin" or all(
+                self.auto_trait(kind, trait, seen) for kind in function.held))
         if isinstance(annotation, AppliedType):
             name, arguments = annotation.name, annotation.arguments
         elif isinstance(annotation, str) and annotation in self.types:
@@ -9433,6 +9437,7 @@ class Checker:
         for function in self.closures:
             function.captures = tuple(replace(capture, annotation=self.resolve(capture.annotation))
                                       for capture in function.captures)
+            function.held = tuple(map(self.resolve, function.held))
         for annotation, token in self.generic_arguments:
             annotation = self.resolve(annotation)
         for index, (annotation, trait, token) in enumerate(self.obligations):
@@ -9454,6 +9459,15 @@ class Checker:
                             if not self.implements(kind, trait):
                                 annotation = capture.annotation
                                 break
+                    future = annotation
+                    if isinstance(future, OpaqueType) and future.function in self.program.opaque_witnesses:
+                        future = self.program.concrete_type(future)
+                    if isinstance(future, AppliedType) and future.name == ASYNC_BLOCK_TYPE:
+                        body = self.program.functions.get(future.arguments[1].closure)
+                        for kind in body.held if body else ():
+                            if not self.implements(kind, trait):
+                                raise token.error(f"future cannot be {verb} between threads safely: `{kind}` is "
+                                                  f"held across an await")
                     raise token.error(f"`{annotation}` cannot be {verb} between threads safely")
                 raise token.error(f"{annotation} does not implement {trait}")
         for annotation, expected, token in self.numeric_operands:
@@ -11861,12 +11875,38 @@ class Checker:
         function.captures = tuple(
             replace(capture, whole=False) if self.copies_fields_only(captures, capture) else capture
             for capture in captures.captures.values())
+        if id(expr) in self.async_bodies:
+            held = {}
+
+            def visit(node, live):
+                if isinstance(node, (tuple, list)):
+                    for part in node:
+                        visit(part, live)
+                    return
+                if not isinstance(node, Expr) or node.kind in {"closure", "closure_value", "function_pointer"}:
+                    return
+                if node.kind == "block":
+                    statements, tail = node.args
+                    declared = list(live)
+                    for statement in statements:
+                        visit(statement, declared)
+                        if isinstance(statement, Expr) and statement.kind == "let":
+                            bindings = self.program.patterns[id(statement.args[0])][1]
+                            declared += [((id(statement), binding), kind) for binding, (kind, _) in bindings.items()]
+                    visit(tail, declared)
+                    return
+                visit(node.args, live)
+                if node.kind == "call" and node.token.text == AWAIT_FUTURE:
+                    held.update(live)
+
+            visit(body, [])
+            function.held = tuple(map(self.resolve, held.values()))
         self.closures.append(function)
         self.program.functions[name.text] = function
         expr.kind, expr.args = ("closure_value" if function.captures else "function_pointer"), (name.text, arguments)
         self.pointers.append(expr)
         return FunctionType(tuple(kind for _, _, kind in params), self.resolve(result),
-                            name.text if function.captures else None)
+                            name.text if function.captures or function.held else None)
 
     @staticmethod
     def has_receiver(method):
