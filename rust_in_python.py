@@ -15797,8 +15797,19 @@ class Interpreter:
         if name == DEQUE:
             return Value(self.program.layout(target)[1][0], (items,))
         if name == HEAP:
-            ordered = sorted(items.items, key=functools.cmp_to_key(self.compare), reverse=True)
-            return Value(self.program.layout(target)[1][0], (ArrayValue(tuple(ordered)),))
+            heap = list(items.items)
+            for hole in reversed(range(len(heap) // 2)):
+                child = 2 * hole + 1
+                while child <= len(heap) - 2:
+                    child += self.compare(heap[child], heap[child + 1]) <= 0
+                    if self.compare(heap[hole], heap[child]) >= 0:
+                        break
+                    heap[hole], heap[child] = heap[child], heap[hole]
+                    hole, child = child, 2 * child + 1
+                else:
+                    if child == len(heap) - 1 and self.compare(heap[hole], heap[child]) < 0:
+                        heap[hole], heap[child] = heap[child], heap[hole]
+            return Value(self.program.layout(target)[1][0], (ArrayValue(tuple(heap)),))
         return items
 
     def run_for(self, expr, source, body, values, scope):
