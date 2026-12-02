@@ -1873,6 +1873,8 @@ pub mod marker {
             write!(f, "PhantomData<{}>", crate::any::type_name::<T>())
         }
     }
+    #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+    pub struct PhantomPinned;
 }
 
 pub mod ops {
@@ -2629,10 +2631,16 @@ pub mod collections {
         pub use super::HashMap;
         pub use super::{Entry, OccupiedEntry, VacantEntry};
         pub use crate::hash::DefaultHasher;
+        pub type Iter<'a, K, V> = crate::iter::Lazy<(&'a K, &'a V)>;
+        pub type IterMut<'a, K, V> = crate::iter::Lazy<(&'a K, &'a mut V)>;
+        pub type IntoIter<K, V> = crate::iter::Lazy<(K, V)>;
     }
     pub mod btree_map {
         pub use super::BTreeMap;
         pub use super::{Entry, OccupiedEntry, VacantEntry};
+        pub type Iter<'a, K, V> = crate::iter::Lazy<(&'a K, &'a V)>;
+        pub type IterMut<'a, K, V> = crate::iter::Lazy<(&'a K, &'a mut V)>;
+        pub type IntoIter<K, V> = crate::iter::Lazy<(K, V)>;
     }
     pub mod hash_set {
         pub use super::HashSet;
@@ -4092,6 +4100,7 @@ pub mod pin {
     pub struct Pin<P> { pointer: P }
     impl<P: Deref> Pin<P> {
         pub fn new(pointer: P) -> Pin<P> { Pin { pointer: pointer } }
+        pub fn pin_macro(pointer: P) -> Pin<P> { Pin { pointer: pointer } }
         pub unsafe fn new_unchecked(pointer: P) -> Pin<P> { Pin { pointer: pointer } }
         pub fn into_inner(pin: Pin<P>) -> P { pin.pointer }
         pub unsafe fn into_inner_unchecked(pin: Pin<P>) -> P { pin.pointer }
@@ -4113,7 +4122,7 @@ pub mod pin {
         pub fn get_ref(self) -> &'a T { self.pointer }
     }
     macro_rules! pin {
-        ($value:expr $(,)?) => { ::std::pin::Pin::new(&mut { $value }) };
+        ($value:expr $(,)?) => { ::std::pin::Pin::pin_macro(&mut { $value }) };
     }
     pub use pin;
     impl<T> Box<T> {
