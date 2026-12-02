@@ -16,7 +16,7 @@ pub mod prelude {
     pub use crate::string::ToString;
 }
 
-pub mod intrinsics {
+pub(crate) mod intrinsics {
     pub fn downcast_ref<T>(value: &dyn crate::error::Error) -> Option<&T>;
     pub fn downcast_mut<T>(value: &mut dyn crate::error::Error) -> Option<&mut T>;
     pub trait Concat {}
@@ -410,9 +410,7 @@ pub mod iter {
         fn is_sorted_by_key<F, K>(self, f: F) -> bool where Self: Sized, F: FnMut(Self::Item) -> K, K: PartialOrd {
             self.map(f).is_sorted()
         }
-        fn sum_by<B>(self) -> B where Self: Sized { crate::intrinsics::iter_collect_into(self) }
         fn cycle(self) -> Lazy<Self::Item> where Self: Sized { crate::intrinsics::iter_cycle(self) }
-        fn array_chunks_vec(self, size: usize) -> Lazy<Vec<Self::Item>> where Self: Sized { crate::intrinsics::iter_chunks(self, size) }
     }
 
     // Built-in collections extend through their own inherent methods; these impls let inference
@@ -1179,8 +1177,8 @@ pub mod slice {
         pub fn last_mut(&mut self) -> Option<&mut T>;
         pub fn get(&self, index: usize) -> Option<&T>;
         pub fn get_mut(&mut self, index: usize) -> Option<&mut T>;
-        pub fn get_range<R: crate::ops::RangeBounds>(&self, range: R) -> Option<&[T]>;
-        pub fn get_mut_range<R: crate::ops::RangeBounds>(&mut self, range: R) -> Option<&mut [T]>;
+        pub(crate) fn get_range<R: crate::ops::RangeBounds>(&self, range: R) -> Option<&[T]>;
+        pub(crate) fn get_mut_range<R: crate::ops::RangeBounds>(&mut self, range: R) -> Option<&mut [T]>;
         pub fn split_first(&self) -> Option<(&T, &[T])>;
         pub fn split_last(&self) -> Option<(&T, &[T])>;
         pub fn split_at(&self, mid: usize) -> (&[T], &[T]);
@@ -1230,7 +1228,6 @@ pub mod slice {
             }
             crate::intrinsics::lazy_elements(groups)
         }
-        pub fn iter_positions(&self) -> usize { self.len() }
         pub fn concat(&self) -> <T as crate::intrinsics::Join>::Output where T: crate::intrinsics::Join;
         pub fn join<S: crate::intrinsics::Separator>(&self, separator: S) -> <T as crate::intrinsics::Join>::Output where T: crate::intrinsics::Join;
         pub fn max_len(&self) -> usize { self.len() }
@@ -2047,7 +2044,7 @@ pub mod fmt {
     #[derive(Clone)]
     pub struct Arguments<'a> { text: String, life: crate::marker::PhantomData<&'a str> }
     impl<'a> Arguments<'a> {
-        pub fn from_text(text: String) -> Arguments<'a> { Arguments { text, life: crate::marker::PhantomData } }
+        pub(crate) fn from_text(text: String) -> Arguments<'a> { Arguments { text, life: crate::marker::PhantomData } }
     }
     impl<'a> Display for Arguments<'a> {
         fn fmt(&self, f: &mut Formatter) -> Result { f.write_str(&self.text) }
@@ -2438,9 +2435,8 @@ pub mod hash {
         }
         fn write_u64(&mut self, i: u64) { self.write(&i.to_le_bytes()) }
     }
-    pub fn hash_of<T: Hash>(value: &T) -> u64 { crate::intrinsics::hash_value(value) }
     // Hash::hash for primitives and derived impls: feeds one structural hash into the hasher.
-    pub fn hash_builtin<T, H: Hasher>(value: &T, state: &mut H) { state.write_u64(crate::intrinsics::hash_value(value)) }
+    pub(crate) fn hash_builtin<T, H: Hasher>(value: &T, state: &mut H) { state.write_u64(crate::intrinsics::hash_value(value)) }
     pub trait BuildHasher {
         type Hasher: Hasher;
         fn build_hasher(&self) -> Self::Hasher;
@@ -5813,7 +5809,7 @@ pub mod ffi {
     pub struct CStr { bytes: Vec<u8> }
 
     impl CStr {
-        pub fn from_literal(bytes: &[u8]) -> &'static CStr { Box::leak(Box::new(CStr { bytes: bytes.to_vec() })) }
+        pub(crate) fn from_literal(bytes: &[u8]) -> &'static CStr { Box::leak(Box::new(CStr { bytes: bytes.to_vec() })) }
         pub unsafe fn from_ptr<'a>(ptr: *const c_char) -> &'a CStr {
             Box::leak(Box::new(CStr { bytes: unsafe { c_string_bytes(ptr) } }))
         }
@@ -6007,7 +6003,6 @@ pub mod ffi {
     impl crate::borrow::ToOwned for OsStr {
         type Owned = OsString;
         fn to_owned(&self) -> OsString { self.to_os_string() }
-        fn borrow_owned(owned: &OsString) -> &OsStr { owned.as_os_str() }
     }
     impl crate::borrow::Borrow<OsStr> for OsString { fn borrow(&self) -> &OsStr { self.as_os_str() } }
 }
@@ -6359,7 +6354,6 @@ pub mod path {
     impl crate::borrow::ToOwned for Path {
         type Owned = PathBuf;
         fn to_owned(&self) -> PathBuf { self.to_path_buf() }
-        fn borrow_owned(owned: &PathBuf) -> &Path { owned.as_path() }
     }
     impl crate::borrow::Borrow<Path> for PathBuf { fn borrow(&self) -> &Path { self.as_path() } }
     impl<'a> IntoIterator for &'a Path {
@@ -7629,20 +7623,16 @@ pub mod borrow {
     impl<T> Borrow<[T]> for Vec<T> { fn borrow(&self) -> &[T] { self.as_slice() } }
 
     pub trait ToOwned {
-        type Owned;
+        type Owned: Borrow<Self>;
         fn to_owned(&self) -> Self::Owned;
-        #[doc(hidden)]
-        fn borrow_owned(owned: &Self::Owned) -> &Self;
     }
     impl ToOwned for str {
         type Owned = String;
         fn to_owned(&self) -> String { String::from(self) }
-        fn borrow_owned(owned: &String) -> &str { owned.as_str() }
     }
     impl<T: Clone> ToOwned for [T] {
         type Owned = Vec<T>;
         fn to_owned(&self) -> Vec<T> { self.to_vec() }
-        fn borrow_owned(owned: &Vec<T>) -> &[T] { owned.as_slice() }
     }
 
     pub enum Cow<'a, B: ?Sized + ToOwned + 'a> {
@@ -7661,7 +7651,7 @@ pub mod borrow {
     }
     impl<'a, B: ?Sized + ToOwned> crate::ops::Deref for Cow<'a, B> {
         type Target = B;
-        fn deref(&self) -> &B { match self { Cow::Borrowed(b) => *b, Cow::Owned(o) => B::borrow_owned(o) } }
+        fn deref(&self) -> &B { match self { Cow::Borrowed(b) => *b, Cow::Owned(o) => o.borrow() } }
     }
     impl<'a, B: ?Sized + ToOwned> Clone for Cow<'a, B> where B::Owned: Clone {
         fn clone(&self) -> Self { match self { Cow::Borrowed(b) => Cow::Borrowed(*b), Cow::Owned(o) => Cow::Owned(o.clone()) } }

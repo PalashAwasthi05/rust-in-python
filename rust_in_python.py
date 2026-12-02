@@ -1778,6 +1778,12 @@ class Modules:
             if index >= len(items):
                 output.extend(items[start:])
                 break
+            if (index + 3 < len(items) and tuple(map(tree_text, items[index:index + 2])) == ("extern", "crate")
+                    and tree_text(items[index + 2]) in STD_CRATES and tree_text(items[index + 3]) == ";"):
+                # `extern crate core;` names a standard crate every path already reaches.
+                items = (*items[:start], *items[index + 4:])
+                index = start
+                continue
             position = index + (tree_text(items[index]) == "unsafe")
             if (position + 2 < len(items) and tree_text(items[position]) == "extern"
                     and is_string_literal(tree_text(items[position + 1]))):
@@ -2158,7 +2164,7 @@ class Modules:
     def visibility(unit, group):
         words = tuple(token.text for token in flatten_trees(group.items))
         if words == ("crate",):
-            return unit.crate_root
+            return STD_ROOT if unit.path[:1] == STD_ROOT else unit.crate_root
         if words == ("self",):
             return unit.path
         if words == ("super",) and unit.path != unit.crate_root:
@@ -2466,7 +2472,7 @@ class Modules:
     def expand(self):
         crate_name = Path(self.source_path).stem.replace("-", "_") if self.source_path else "rust_out"
         expander = MacroExpander(self.edition, crate_name)
-        builtin_items, _ = token_trees(lex(PRELUDE_MACROS))
+        builtin_items, _ = token_trees(lex(PRELUDE_MACROS, source_file="<prelude>"))
         builtins = {}
         for index in range(0, len(builtin_items), 4):
             _, _, name, body = builtin_items[index:index + 4]
@@ -4526,6 +4532,13 @@ class Program:
     def auto_trait(self, annotation, trait, seen):
         """Whether a type is Send or Sync. Types the checker cannot see into (generic parameters, trait objects,
         unresolved inference variables) are given the benefit of the doubt."""
+        if isinstance(annotation, OpaqueType) and annotation.function in self.opaque_witnesses and annotation not in seen:
+            # An opaque type leaks its hidden type's auto traits, as in rustc.
+            seen.add(annotation)
+            try:
+                return self.auto_trait(self.concrete_type(annotation), trait, seen)
+            except (RustError, KeyError):
+                pass
         if trait == "Unpin":
             # Every reference is Unpin. Futures from async bodies and generic parameters without an Unpin bound are not.
             if isinstance(annotation, ReferenceType):
@@ -4542,6 +4555,8 @@ class Program:
             return all(self.auto_trait(element, trait, seen) for element in annotation.elements)
         if isinstance(annotation, (ArrayType, SliceType)):
             return self.auto_trait(annotation.element, trait, seen)
+        if isinstance(annotation, IteratorType):
+            return self.auto_trait(annotation.item, trait, seen)
         if isinstance(annotation, FunctionType):
             function = self.functions.get(annotation.closure) if annotation.closure else None
             if function is None:
@@ -4798,6 +4813,8 @@ class Parser:
         self.lifetime_scope = {}
         # Lifetime arguments of struct types erased while parsing a function result, like 'a in Token<'a>.
         self.erased_lifetimes = None
+        # Elided reference lifetimes in a const or static item's type are 'static.
+        self.elided_static = False
         self.parameter_defaults = {}
         self.current_trait_parameters = ()
         self.method_outer_parameters = set()
@@ -5036,7 +5053,8 @@ class Parser:
                 raise token.error("missing lifetime specifier")
             if lifetime and lifetime.text != "'static" and (signature is None or lifetime.text not in signature):
                 raise lifetime.error(f"undeclared or unsupported lifetime {lifetime.text}")
-            return ReferenceType(self.type_name(signature=signature), mutable, lifetime.text if lifetime else None)
+            return ReferenceType(self.type_name(signature=signature), mutable,
+                                 lifetime.text if lifetime else "'static" if self.elided_static else None)
         if token.text == "(":
             if self.accept(")"):
                 return "()"
@@ -5267,7 +5285,11 @@ class Parser:
         if name.text in values:
             raise name.error(f"duplicate constant {name.text!r}")
         self.expect(":")
-        annotation = self.type_name(static_string=False)
+        self.elided_static = True
+        try:
+            annotation = self.type_name(static_string=False)
+        finally:
+            self.elided_static = False
         self.expect("=")
         if foreign := self.accept("@foreign_static") or self.accept("@foreign_safe_static"):
             self.expect(";")
@@ -6465,8 +6487,8 @@ class Parser:
             self.lookahead.appendleft(self.current)
             for text in reversed(("::", "ffi", "::", "CStr", "::", "from_literal", "(",
                                   "b" + literal.text[:-1] + '\0"', ")")):
-                self.lookahead.appendleft(replace(literal, text=text))
-            self.current = replace(literal, text="std")
+                self.lookahead.appendleft(replace(literal, text=text, source_file="<prelude>", expansion_site=literal))
+            self.current = replace(literal, text="std", source_file="<prelude>", expansion_site=literal)
             return self.prefix(allow_record)
         literal = self.literal(token)
         if literal:
@@ -8529,6 +8551,8 @@ class Checker:
         self.mutable_places = set()
         self.deref_sources = {}
         self.pretyped = {}
+        self.deferred_operators = []
+        self.final_operators = False
         self.std_string_search = False
         self.in_async = False
         self.async_bodies = set()
@@ -8789,6 +8813,11 @@ class Checker:
         return False
 
     def check_implementations(self):
+        for impl in self.program.impls:
+            head = type_head(impl.target)
+            if impl.trait == DROP and ("Copy" in self.program.derives.get(head, {}) or any(
+                    other.trait == "Copy" and type_head(other.target) == head for other in self.program.impls)):
+                raise impl.token.error("the trait `Copy` cannot be implemented for this type; the type has a destructor")
         for trait in self.program.traits.values():
             self.check_bounds((trait.self_type,), trait.name)
             if trait.name.text in self.program.trait_closure(trait.bounds):
@@ -9256,6 +9285,7 @@ class Checker:
         return annotation
 
     def finish_inference(self):
+        self.settle_operators(final=True)
         self.solve_callables()
         settled = set()
         progress = True
@@ -9272,6 +9302,17 @@ class Checker:
                     self.check_collect(item, result, token)
                 except RustError:
                     pass
+        for name, witness in self.program.opaque_witnesses.items():
+            function = self.functions[name]
+            for binding, expected in function.result.bindings:
+                if binding.item in {CALL_ITEM, ARGS_ITEM} or isinstance(self.resolve(witness), TypeVariable):
+                    continue
+                trait = self.program.associated_trait(binding.bound, binding.item)
+                if trait is not None:
+                    try:
+                        self.require_associated_equality(binding.project(witness, trait), expected, function.name)
+                    except RustError:
+                        pass
         remaining_equalities = self.solve_associated_equalities(self.associated_equalities)
         for annotation, trait, token in self.obligations:
             # (host, 80) meeting a (&str, u16) impl: a literal settles on the one impl that fits, and
@@ -9326,17 +9367,6 @@ class Checker:
             source = self.resolve(actual)
             if not scalar_cast_supported(source, target):
                 raise token.error(f"cannot cast {source} to {target}")
-        for name, witness in self.program.opaque_witnesses.items():
-            function = self.functions[name]
-            for binding, expected in function.result.bindings:
-                if binding.item in {CALL_ITEM, ARGS_ITEM} or isinstance(self.resolve(witness), TypeVariable):
-                    continue
-                trait = self.program.associated_trait(binding.bound, binding.item)
-                if trait is not None:
-                    try:
-                        self.require_associated_equality(binding.project(witness, trait), expected, function.name)
-                    except RustError:
-                        pass
         for name, item, result, token in self.iterator_results:
             self.check_iterator_result(name, self.resolve(item), self.resolve(result), token)
         for variable in self.variables:
@@ -10326,8 +10356,9 @@ class Checker:
         numeric_literal = isinstance(resolved_target, TypeVariable) and (
             resolved_target.integer_literal or resolved_target.float_literal)
         if isinstance(inner, ReferenceType) and (numeric_literal or not isinstance(
-                resolved_target, (ReferenceType, TypeVariable))):
-            # Deref coercion: &&T becomes &T by reading through the outer reference.
+                resolved_target, (ReferenceType, TypeVariable, DynType))):
+            # Deref coercion: &&T becomes &T by reading through the outer reference. &&T to &dyn Trait is an
+            # unsizing coercion of &T instead.
             original = replace(expr)
             for table in (self.program.call_types, self.program.call_functions, self.program.dispatches):
                 if id(expr) in table:
@@ -11190,6 +11221,14 @@ class Checker:
                         self.require(left_type, right_type, token)
                         trait, method = OPERATOR_TRAITS[token.text]
                         return self.operator_call(expr, scope, expected, trait, method, args, right_type)
+                    right = self.resolve(right_type)
+                    if (isinstance(right, TypeVariable) and not right.integer_literal and not right.float_literal
+                            and not self.final_operators):
+                        # `|a, b| a + b` picks its operator once a call fixes the operand types, as in rustc.
+                        result = TypeVariable("operator result", token)
+                        self.variables.append(result)
+                        self.deferred_operators.append((expr, scope, left_type, result))
+                        return result
             if token.text in {"&&", "||"}:
                 hint = "bool"
             elif (hint not in NUMBER_TYPES and not (hint == "bool" and token.text in BITWISE)) or token.text in COMPARE:
@@ -11665,10 +11704,32 @@ class Checker:
         self.associated_equalities.extend(self.solve_associated_equalities(self.associated_requirements(arguments, token)))
         self.solve_callables()
         self.select_trait_impls()
+        if self.deferred_operators:
+            self.settle_operators()
         if expected is not None and defer_projection:
             self.require_argument(result, expected, token)
         self.program.call_types[id(expr)] = (params, arguments)
         return NEVER if NEVER in actual_types else self.resolve(result)
+
+    def settle_operators(self, *, final=False):
+        pending, self.deferred_operators = self.deferred_operators, []
+        for entry in pending:
+            expr, scope, left, result = entry
+            left = self.resolve(left)
+            if isinstance(left, TypeVariable):
+                if not final:
+                    self.deferred_operators.append(entry)
+                    continue
+                if left.integer_literal or left.float_literal:
+                    # Like rustc, `{integer} - {integer}` behind a closure settles only after literal fallback.
+                    self.require(left, "f64" if left.float_literal else "i32", expr.token)
+            for operand in expr.args:
+                self.pretyped.pop(id(operand), None)
+            self.final_operators = final
+            try:
+                self.require(result, self.type_of(expr, scope), expr.token)
+            finally:
+                self.final_operators = False
 
     @staticmethod
     def local_binding(scope, token):
@@ -11802,7 +11863,7 @@ class Checker:
         base = self.resolve(base)
         if (name in {"get", "get_mut"} and len(rest) == 1 and rest[0].kind == "range_value"
                 and (isinstance(base, (SliceType, ArrayType)) or isinstance(base, AppliedType) and base.name == VEC)):
-            expr.token = replace(expr.token, text=f"{name}_range")
+            expr.token = replace(expr.token, text=f"{name}_range", source_file="<prelude>", expansion_site=expr.token)
             return self.method_type(expr, scope, expected)
         if isinstance(base, TypeVariable) and (base.integer_literal or base.float_literal):
             representative = "f64" if base.float_literal else "i32"
@@ -12558,6 +12619,10 @@ class Checker:
     def visible_method(method, token):
         scope = method.visible_from
         if token.module[:len(scope)] != scope:
+            if scope[:1] == STD_ROOT:
+                if token.source_file == "<prelude>":
+                    return
+                raise token.error(f"no method named `{token.text.split('::')[-1]}` found")
             raise token.error(f"method {token.text!r} is private")
 
     def receiver_call(self, expr, scope, expected, method, arguments, actual):
@@ -13095,6 +13160,8 @@ class Loan:
     expiring: frozenset = frozenset()
     # For a two-phase borrow activated at a call boundary, the reserved loan it was taken as.
     reserved: Loan | None = None
+    # For an item a borrowing iterator handed out, the iterator's loan: they cover the same place without conflicting.
+    sibling: Loan | None = None
 
     def ancestors(self):
         visited = set()
@@ -13521,6 +13588,9 @@ class Ownership:
             regions = tuple(replace(origin, fields=(*origin.fields, *projection), holder=None)
                             if not origin.indexed else origin for loan in held for origin in loan.regions())
         permitted |= current
+        if parent and parent.sibling:
+            permitted |= set(parent.sibling.ancestors())
+        permitted |= {loan for loan in live if loan.sibling in permitted}
         reference = place.local.loan
         if kind == "move" and (reference or owned):
             owned = owned or {reference}
@@ -13958,7 +14028,7 @@ class Ownership:
             held = passed[0].place.local.loan
             if held not in self.item_loans:
                 self.item_loans[held] = Loan(held.place, held.mutable, held.parents, possible=held.possible,
-                                             expiring=held.expiring)
+                                             expiring=held.expiring, sibling=held)
             return cursor, self.item_loans[held]
         if constructor and function is None and passed and holds_references(result_type):
             # A variant or tuple struct built from borrows, like `Some(&mut x)`, holds their loans.
