@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict, deque
+from contextlib import redirect_stderr
 from dataclasses import dataclass, field, fields as dataclass_fields
 from dataclasses import replace as dataclass_replace
 from decimal import Decimal
@@ -22,6 +23,7 @@ from fractions import Fraction
 import functools
 import gc
 import hashlib
+from io import StringIO
 import itertools
 import json
 import math
@@ -520,6 +522,7 @@ def macro_sequence(items, *, matcher):
 
 class MacroExpander:
     def __init__(self, edition, crate_name):
+        self.crate_root = ()
         self.edition = edition
         self.crate_name = crate_name
         self.module_path = ()
@@ -636,7 +639,7 @@ class MacroExpander:
                     index = argument + 1
                     continue
                 if builtin == "cfg":
-                    value = "true" if cfg_enabled(group.items) else "false"
+                    value = "true" if cfg_enabled(group.items, self.crate_root) else "false"
                     result.append(replace(item, text=value, end=group.closing.end))
                     index = argument + 1
                     continue
@@ -1602,7 +1605,11 @@ CFG_VALUES = {"target_family": {"unix"}, "target_pointer_width": {"64"}, "target
               "target_has_atomic": {"8", "16", "32", "64", "ptr"}}
 
 
-def cfg_enabled(items):
+# Per-crate configuration for Cargo builds: crate root -> (flags, values), such as cfg(test) and enabled features.
+CRATE_CFG = {}
+
+
+def cfg_enabled(items, crate=()):
     """Evaluate a #[cfg(...)] predicate given the token trees inside its parentheses."""
     items = list(items)
     if not items:
@@ -1620,21 +1627,22 @@ def cfg_enabled(items):
                 current.append(part)
         if current:
             groups.append(current)
-        results = [cfg_enabled(group) for group in groups]
+        results = [cfg_enabled(group, crate) for group in groups]
         if word == "not":
             if len(results) != 1:
                 raise head.error("cfg(not(..)) takes one predicate")
             return not results[0]
         return all(results) if word == "all" else any(results)
+    flags, values = CRATE_CFG.get(crate, (CFG_FLAGS, CFG_VALUES))
     if len(items) == 1 and isinstance(head, Token):
-        return word in CFG_FLAGS
+        return word in flags
     if len(items) == 3 and tree_text(items[1]) == "=" and isinstance(items[2], Token):
-        return decode_string(items[2]) in CFG_VALUES.get(word, set())
+        return decode_string(items[2]) in values.get(word, set())
     raise getattr(head, "error", RustError)("unsupported cfg predicate")
 
 
 class Modules:
-    def __init__(self, trees, source_path, edition, dependencies=None):
+    def __init__(self, trees, source_path, edition, dependencies=None, crate_name=None):
         self.source_path = os.fspath(source_path) if source_path is not None else None
         self.directory = Path(source_path).absolute().parent if source_path is not None else None
         root = ModuleUnit((), self.directory)
@@ -1642,6 +1650,9 @@ class Modules:
         self.crate_files = {(): self.source_path}
         self.external_roots = {}
         self.edition = edition
+        self.crate_editions = {}
+        self.crate_name = crate_name
+        self.tests = {}
         self.exported = {}
         self.macro_paths = {}
         self.constants = {}
@@ -1660,13 +1671,17 @@ class Modules:
         self.local_macros = {}
         self.reexported_macros = {}
         for name, file in (dependencies or {}).items():
+            # A Cargo dependency names its own edition and, after rustc expanded its procedural macros, its trees.
+            file, crate_edition, contents = (file, edition, None) if isinstance(file, Path) else file
             key = (f"@external:{name}",)
             dependency = ModuleUnit(key, file.resolve().parent, crate_root=key)
             self.units[key] = dependency
             self.external_roots[name] = key
             self.crate_files[key] = os.fspath(file)
-            contents, _ = token_trees(lex(file.read_text(encoding="utf-8"), edition=edition,
-                                          source_file=os.fspath(file)))
+            self.crate_editions[key] = crate_edition
+            if contents is None:
+                contents, _ = token_trees(lex(file.read_text(encoding="utf-8"), edition=crate_edition,
+                                              source_file=os.fspath(file)))
             dependency.items = self.scan(dependency, contents)
         root.items = self.scan(root, trees)
         std = ModuleUnit(STD_ROOT, None)
@@ -1733,6 +1748,7 @@ class Modules:
             macro_use = False
             custom_path = None
             disabled = False
+            test_attributes = {}
             while index + 1 < len(items) and tree_text(items[index]) == "#":
                 inner = tree_text(items[index + 1]) == "!"
                 position = index + (2 if inner else 1)
@@ -1754,8 +1770,10 @@ class Modules:
                     macro_use = True
                 elif (not inner and len(attribute.items) == 2 and tree_text(attribute.items[0]) == "cfg"
                       and isinstance(attribute.items[1], TokenGroup)):
-                    if not cfg_enabled(attribute.items[1].items):
+                    if not cfg_enabled(attribute.items[1].items, unit.crate_root):
                         disabled = True
+                elif not inner and tree_text(attribute.items[0]) in {"test", "should_panic", "ignore"}:
+                    test_attributes[tree_text(attribute.items[0])] = attribute
                 elif (not inner and len(attribute.items) == 3
                       and tuple(map(tree_text, attribute.items[:2])) == ("path", "=")
                       and isinstance(attribute.items[2], Token)):
@@ -1802,6 +1820,13 @@ class Modules:
                     and is_identifier(items[index + 1].text) and tree_text(items[index + 2]) in {"{", "<"}):
                 word = "@union"
                 items = (*items[:index], replace(items[index], text=word), *items[index + 1:])
+            if "test" in test_attributes and not disabled:
+                if word != "fn" or index + 1 >= len(items) or not isinstance(items[index + 1], Token):
+                    raise test_attributes["test"].opening.error("#[test] applies only to functions")
+                if "test" not in CRATE_CFG.get(unit.crate_root, (CFG_FLAGS,))[0]:
+                    disabled = True
+                else:
+                    self.tests[(*unit.path, identifier_text(items[index + 1].text))] = test_attributes
             if disabled:
                 # A #[cfg] whose predicate is false removes the whole item before name resolution.
                 if word == "mod":
@@ -2153,7 +2178,8 @@ class Modules:
             crate_file = self.crate_files[unit.crate_root]
             root = self.units[unit.crate_root]
             source_file = os.path.join(os.path.dirname(crate_file), os.path.relpath(filename, root.directory))
-            return token_trees(lex(filename.read_text(encoding="utf-8"), edition=self.edition,
+            return token_trees(lex(filename.read_text(encoding="utf-8"),
+                                   edition=self.crate_editions.get(unit.crate_root, self.edition),
                                    source_file=source_file))[0]
         except RustError as error:
             if error.located:
@@ -2470,7 +2496,8 @@ class Modules:
         return token
 
     def expand(self):
-        crate_name = Path(self.source_path).stem.replace("-", "_") if self.source_path else "rust_out"
+        crate_name = self.crate_name or (Path(self.source_path).stem.replace("-", "_") if self.source_path
+                                         else "rust_out")
         expander = MacroExpander(self.edition, crate_name)
         builtin_items, _ = token_trees(lex(PRELUDE_MACROS, source_file="<prelude>"))
         builtins = {}
@@ -2515,6 +2542,8 @@ class Modules:
             previous_crate = expander.crate_name
             expander.qualified = self.macro_qualifiers(unit)
             expander.module_path = unit.path[len(unit.crate_root):]
+            expander.crate_root = unit.crate_root
+            expander.edition = self.crate_editions.get(unit.crate_root, self.edition)
             if unit.crate_root:
                 expander.crate_name = unit.crate_root[0].removeprefix("@external:")
             try:
@@ -2523,6 +2552,8 @@ class Modules:
                 expander.qualified = previous
                 expander.module_path = previous_path
                 expander.crate_name = previous_crate
+                expander.crate_root = ()
+                expander.edition = self.edition
             unit.items = self.scan(unit, expanded, expanded=True)
             return definitions
 
@@ -4793,7 +4824,9 @@ class Parser:
     cfg_disabled = False
 
     def __init__(self, source, *, tokens=None, fragment=False, modules=None, unit=None, edition="2021"):
-        self.edition = modules.edition if modules else edition
+        crate = unit.crate_root if unit else ()
+        self.edition = modules.crate_editions.get(crate, modules.edition) if modules else edition
+        self.crate_cfg = CRATE_CFG.get(crate, (CFG_FLAGS, CFG_VALUES))
         self.tokens = iter(lex(source, edition=self.edition) if tokens is None else tokens)
         self.fragment = fragment
         self.reserved = RESERVED_BY_EDITION[self.edition]
@@ -4881,8 +4914,8 @@ class Parser:
             value = self.advance()
             if not is_string_literal(value.text):
                 raise value.error("expected a string literal")
-            return decode_string(value) in CFG_VALUES.get(name.text, set())
-        return name.text in CFG_FLAGS
+            return decode_string(value) in self.crate_cfg[1].get(name.text, set())
+        return name.text in self.crate_cfg[0]
 
     def alias_record_path(self, path, type_arguments):
         """A struct expression or pattern through a type alias names the aliased struct."""
@@ -8599,11 +8632,13 @@ class Checker:
             self.check_derives(name)
         self.check_implementations()
         main = self.functions.get("main")
-        if main is None:
+        # Library crates, and crates whose main a test harness supplies, need none.
+        if main is None and not self.program.library:
             raise RustError("missing fn main()")
-        if main.params or main.type_parameters:
+        if main is not None and (main.params or main.type_parameters):
             raise main.name.error("main must take no arguments and cannot be generic")
-        self.obligation(main.result, TERMINATION, main.name)
+        if main is not None:
+            self.obligation(main.result, TERMINATION, main.name)
         for function in tuple(self.functions.values()):
             added = []
             for parameter, bounds, bindings in function.where_bounds:
@@ -17626,7 +17661,7 @@ fn main() {
 """
 
 
-def rustc_source(source, libraries, source_path=None, *, edition="2021"):
+def rustc_source(source, libraries, source_path=None, *, edition="2021", crate_name=None, metadata=(), config=None):
     # Keep the interpreter's library entry points through rustc expansion.
     prefix = "__rust_in_python_host"
     while prefix in source:
@@ -17718,11 +17753,14 @@ def rustc_source(source, libraries, source_path=None, *, edition="2021"):
         source = source[:first] + replacement + source[end:]
     with TemporaryDirectory(prefix="rust-in-python-") as folder:
         directory = Path(source_path).resolve().parent if source_path is not None else folder
-        crate_name = Path(source_path).stem.replace("-", "_") if source_path else "rust_out"
+        crate_name = crate_name or (Path(source_path).stem.replace("-", "_") if source_path else "rust_out")
         args = ["rustc", f"--edition={edition}", "--crate-name", crate_name,
                 "--crate-type", "lib", "-Zunpretty=expanded,hygiene", "-"]
-        for name, library in libraries.items():
+        for name, library in (*libraries.items(), *metadata):
             args.extend(("--extern", f"{name}={library}"))
+        if config is not None:
+            args.extend(part for flag in config[0] - CFG_FLAGS for part in ("--cfg", flag))
+            args.extend(part for value in config[1].get("feature", ()) for part in ("--cfg", f'feature="{value}"'))
         expand = functools.partial(subprocess.run, args, text=True, capture_output=True, timeout=30,
                                    env={**os.environ, "RUSTC_BOOTSTRAP": "1"}, check=False)
         try:
@@ -22025,7 +22063,11 @@ def rust_async_suspend(interpreter, result):
     interpreter.async_task.suspend()
 
 
-def compile_program(source, *, proc_extern=(), extern_source=(), source_path=None, edition="2021"):
+def compile_program(source, *, proc_extern=(), extern_source=(), source_path=None, edition="2021",
+                    dependencies=None, crate_name=None, config=None, metadata=(), library=False):
+    """Compile one crate. Cargo builds also pass dependency crates as name -> (root, edition, trees or None),
+    the crate name, per-crate cfg as crate root -> (flags, values), and rustc metadata for source dependencies
+    that let rustc expand procedural macros in a crate that imports them."""
     gc.set_threshold(COMPILE_GC_THRESHOLD, *RUN_GC_THRESHOLDS[1:])
     PROJECTION_BOUNDS.clear()
     TYPE_BOUNDS.clear()
@@ -22036,6 +22078,8 @@ def compile_program(source, *, proc_extern=(), extern_source=(), source_path=Non
     UNSAFE_FUNCTIONS.clear()
     UNSAFE_TOKENS.clear()
     ASYNC_FUNCTIONS.clear()
+    CRATE_CFG.clear()
+    CRATE_CFG.update(config or {})
     ALLOWED_LINTS.update(re.findall(r"\b(?:arithmetic_overflow|unconditional_panic)\b", source))
     if edition not in RUST_EDITIONS:
         raise RustError(f"unsupported Rust edition {edition!r}")
@@ -22043,16 +22087,19 @@ def compile_program(source, *, proc_extern=(), extern_source=(), source_path=Non
         if extern_source:
             raise RustError("source dependencies and compiled macro crates require separate expansion modes")
         libraries = external_files(proc_extern, "compiled Rust macro crate")
-        trees, end = rustc_source(source, libraries, source_path, edition=edition)
+        trees, end = rustc_source(source, libraries, source_path, edition=edition, crate_name=crate_name,
+                                  metadata=metadata, config=CRATE_CFG.get(()))
     else:
         source_file = os.fspath(source_path) if source_path is not None else None
         trees, end = token_trees(lex(source, edition=edition, source_file=source_file))
-    dependencies = external_files(extern_source, "Rust dependency source")
-    modules = Modules(trees, source_path, edition, dependencies)
+    dependencies = {**external_files(extern_source, "Rust dependency source"), **(dependencies or {})}
+    modules = Modules(trees, source_path, edition, dependencies, crate_name)
     modules.expand()
     program = Program(type_aliases=modules.type_aliases, statics=modules.statics, lazy_items=modules.lazy_items,
                       edition=edition)
-    program.crate_name = Path(source_path).stem.replace("-", "_") if source_path else "rust_out"
+    program.library = library
+    program.crate_name = crate_name or (Path(source_path).stem.replace("-", "_") if source_path else "rust_out")
+    program.tests = {MODULE_SEPARATOR.join(path): attributes for path, attributes in modules.tests.items()}
     program.add_prelude()
     scalars = modules.constants | modules.statics
     prelude = modules.units[STD_PRELUDE]
@@ -22085,6 +22132,10 @@ def compile_program(source, *, proc_extern=(), extern_source=(), source_path=Non
 def run(source, stdout=None, *, proc_extern=(), extern_source=(), source_path=None, edition="2021"):
     program = compile_program(source, proc_extern=proc_extern, extern_source=extern_source,
                               source_path=source_path, edition=edition)
+    return run_program(program, stdout)
+
+
+def run_program(program, stdout=None):
     interpreter = Interpreter(program, sys.stdout if stdout is None else stdout)
     try:
         value = interpreter.call("main", ())
@@ -22103,7 +22154,535 @@ def run(source, stdout=None, *, proc_extern=(), extern_source=(), source_path=No
     return status or None
 
 
+CARGO_COMMANDS = ("run", "test", "check", "build")
+
+
+def toml_loads(text):
+    """Parse TOML with tomllib, or on Python 3.10 with a small parser covering what Cargo manifests use:
+    tables, arrays of tables, dotted keys, strings, integers, booleans, arrays, and inline tables."""
+    try:
+        import tomllib
+    except ImportError:
+        tomllib = None
+    if tomllib is not None:
+        try:
+            return tomllib.loads(text)
+        except tomllib.TOMLDecodeError as error:
+            raise RustError(f"invalid TOML: {error}") from error
+    position = 0
+
+    def skip(newlines=True):
+        nonlocal position
+        while position < len(text):
+            if text[position] == "#":
+                while position < len(text) and text[position] != "\n":
+                    position += 1
+            elif text[position] in " \t\r" or (newlines and text[position] == "\n"):
+                position += 1
+            else:
+                break
+
+    def key():
+        nonlocal position
+        parts = []
+        while True:
+            skip(False)
+            if text[position] in "\"'":
+                parts.append(value())
+            else:
+                match = re.compile(r"[A-Za-z0-9_-]+").match(text, position)
+                if not match:
+                    raise RustError(f"invalid TOML key at offset {position}")
+                parts.append(match.group())
+                position = match.end()
+            skip(False)
+            if text[position] != ".":
+                return parts
+            position += 1
+
+    def value():
+        nonlocal position
+        skip()
+        if text.startswith(('"""', "'''"), position):
+            quote = text[position:position + 3]
+            end = text.index(quote, position + 3)
+            raw = text[position + 3:end].removeprefix("\n")
+            position = end + 3
+            return raw if quote == "'''" else json.loads('"' + raw.replace("\n", "\\n") + '"')
+        if text[position] == '"':
+            match = re.compile(r'"(?:[^"\\\n]|\\.)*"').match(text, position)
+            position = match.end()
+            return json.loads(match.group())
+        if text[position] == "'":
+            end = text.index("'", position + 1)
+            raw, position = text[position + 1:end], end + 1
+            return raw
+        if text[position] in "[{":
+            closing = "]" if text[position] == "[" else "}"
+            position += 1
+            result = [] if closing == "]" else {}
+            while True:
+                skip()
+                if text[position] == closing:
+                    position += 1
+                    return result
+                if closing == "]":
+                    result.append(value())
+                else:
+                    *parents, last = key()
+                    position += 1
+                    target = result
+                    for part in parents:
+                        target = target.setdefault(part, {})
+                    target[last] = value()
+                skip()
+                if text[position] == ",":
+                    position += 1
+        match = re.compile(r"true|false|[+-]?[0-9][0-9_]*(?:\.[0-9_]+)?").match(text, position)
+        if not match:
+            raise RustError(f"invalid TOML value at offset {position}")
+        position = match.end()
+        word = match.group().replace("_", "")
+        return word == "true" if word in {"true", "false"} else float(word) if "." in word else int(word)
+
+    root = table = {}
+    while True:
+        skip()
+        if position >= len(text):
+            return root
+        if text[position] == "[":
+            array = text.startswith("[[", position)
+            position += 2 if array else 1
+            *parents, last = key()
+            position += 2 if array else 1
+            table = root
+            for part in parents:
+                table = table.setdefault(part, {})
+                table = table[-1] if isinstance(table, list) else table
+            if array:
+                table.setdefault(last, []).append({})
+                table = table[last][-1]
+            else:
+                table = table.setdefault(last, {})
+            continue
+        *parents, last = key()
+        if text[position] != "=":
+            raise RustError(f"expected = in TOML at offset {position}")
+        position += 1
+        target = table
+        for part in parents:
+            target = target.setdefault(part, {})
+        target[last] = value()
+
+
+@dataclass(eq=False)
+class CargoPackage:
+    manifest: Path
+    name: str
+    edition: str
+    lib: Path | None
+    lib_name: str
+    proc_macro: bool
+    bins: list
+    tests: list
+    features: dict
+    # Dependency key -> (package, specification, crate name), for [dependencies] and [dev-dependencies].
+    dependencies: dict
+    dev_dependencies: dict
+    default_run: str | None = None
+    enabled: set = field(default_factory=set)
+    active: set = field(default_factory=set)
+    activated: bool = False
+
+
+def cargo_package(manifest, packages, workspace=None):
+    """Load the package a Cargo.toml describes, and its path dependencies, once per manifest."""
+    manifest = manifest.resolve()
+    if manifest in packages:
+        return packages[manifest]
+    if not manifest.is_file():
+        raise RustError(f"manifest does not exist: {manifest}")
+    data = toml_loads(manifest.read_text(encoding="utf-8"))
+    info = data.get("package")
+    if info is None:
+        raise RustError(f"{manifest}: no [package] table (a virtual workspace needs -p or a member manifest)")
+    inherited = (workspace or {}).get("package", {})
+    info = {name: inherited.get(name) if isinstance(item, dict) and item.get("workspace") else item
+            for name, item in info.items()}
+    root = manifest.parent
+    lib_table = data.get("lib", {})
+    lib = root / lib_table.get("path", "src/lib.rs")
+    bins = {}
+    if (root / "src/main.rs").is_file():
+        bins[info["name"]] = root / "src/main.rs"
+    for file in sorted((root / "src/bin").glob("*.rs")):
+        bins[file.stem] = file
+    for file in sorted((root / "src/bin").glob("*/main.rs")):
+        bins[file.parent.name] = file
+    for entry in data.get("bin", []):
+        default = "src/main.rs" if entry["name"] == info["name"] else f"src/bin/{entry['name']}.rs"
+        bins[entry["name"]] = root / entry.get("path", default)
+    tests = {file.stem: file for file in sorted((root / "tests").glob("*.rs"))}
+    tests.update({entry["name"]: root / entry.get("path", f"tests/{entry['name']}.rs")
+                  for entry in data.get("test", [])})
+    edition = str(info.get("edition") or "2015")
+    if edition not in RUST_EDITIONS:
+        raise RustError(f"{manifest}: unsupported edition {edition!r}")
+    package = packages[manifest] = CargoPackage(
+        manifest, info["name"], edition, lib if lib.is_file() else None,
+        lib_table.get("name", info["name"]).replace("-", "_"), bool(lib_table.get("proc-macro")),
+        sorted(bins.items()), sorted(tests.items()), data.get("features", {}), {}, {}, info.get("default-run"))
+    for table, target in (("dependencies", package.dependencies), ("dev-dependencies", package.dev_dependencies)):
+        for key, spec in data.get(table, {}).items():
+            if isinstance(spec, dict) and spec.get("workspace"):
+                spec = {**(workspace or {}).get("dependencies", {}).get(key, {}), **spec}
+            if not isinstance(spec, dict) or "path" not in spec:
+                raise RustError(f"{manifest}: dependency {key!r} needs crates.io or git, which is not supported; "
+                                "only path dependencies are")
+            dependency = cargo_package(root / spec["path"] / "Cargo.toml", packages, workspace)
+            if dependency.lib is None:
+                raise RustError(f"{manifest}: dependency {key!r} has no library target")
+            target[key] = (dependency, spec, key.replace("-", "_") if "package" in spec else dependency.lib_name)
+    return package
+
+
+def cargo_activate(package, spec):
+    """Enable the features a dependency specification asks for, and on first use the non-optional dependencies."""
+    for feature in spec.get("features", ()):
+        cargo_enable(package, feature)
+    if spec.get("default-features", spec.get("default_features", True)) and "default" in package.features:
+        cargo_enable(package, "default")
+    if not package.activated:
+        package.activated = True
+        for key, (dependency, dependency_spec, _) in package.dependencies.items():
+            if not dependency_spec.get("optional"):
+                package.active.add(key)
+                cargo_activate(dependency, dependency_spec)
+
+
+def cargo_enable(package, feature):
+    if feature in package.enabled:
+        return
+    optional = {key for key, (_, spec, _) in package.dependencies.items() if spec.get("optional")}
+    if feature not in package.features and feature not in optional:
+        raise RustError(f"package {package.name!r} does not have the feature {feature!r}")
+    package.enabled.add(feature)
+    entries = package.features.get(feature, (f"dep:{feature}",))
+    for entry in entries:
+        name, slash, child = entry.partition("/")
+        key = name.removeprefix("dep:").removesuffix("?")
+        if not slash and not name.startswith("dep:"):
+            cargo_enable(package, entry)
+            continue
+        if key not in package.dependencies:
+            raise RustError(f"feature {feature!r} of package {package.name!r} names unknown dependency {key!r}")
+        dependency, spec, _ = package.dependencies[key]
+        if name.endswith("?") and key not in package.active:
+            continue
+        if key not in package.active:
+            package.active.add(key)
+            cargo_activate(dependency, spec)
+        if slash:
+            cargo_enable(dependency, child)
+
+
+def cargo_label(path, workspace_root):
+    """Cargo hands rustc paths relative to the workspace root for its members, so panics print them that way."""
+    path = Path(path).resolve()
+    return os.path.relpath(path, workspace_root) if path.is_relative_to(workspace_root) else os.fspath(path)
+
+
+def cargo_newer(output, package):
+    return output.is_file() and output.stat().st_mtime >= max(
+        file.stat().st_mtime for file in (package.manifest, *package.manifest.parent.rglob("*.rs")))
+
+
+def cargo_rustc(package, build, compiled):
+    """Build a proc-macro crate as a dynamic library, or a source crate's rustc metadata so rustc can expand
+    procedural macros in crates that import it. Outputs live in target/rust-in-python, rebuilt when sources change."""
+    if package.manifest in compiled:
+        return compiled[package.manifest]
+    build.mkdir(parents=True, exist_ok=True)
+    extension = "dylib" if sys.platform == "darwin" else "so"
+    output = build / (f"lib{package.lib_name}.{extension}" if package.proc_macro else f"lib{package.lib_name}.rmeta")
+    args = ["rustc", f"--edition={package.edition}", "--crate-name", package.lib_name, "-L", f"dependency={build}",
+            "--crate-type", "proc-macro" if package.proc_macro else "lib", "--cap-lints", "allow", "-o", output]
+    args.extend(("--extern", "proc_macro") if package.proc_macro else ("--emit=metadata",))
+    for feature in sorted(package.enabled):
+        args.extend(("--cfg", f'feature="{feature}"'))
+    for key in sorted(package.active):
+        dependency, _, crate = package.dependencies[key]
+        args.extend(("--extern", f"{crate}={cargo_rustc(dependency, build, compiled)}"))
+    args.append(package.lib)
+    if not cargo_newer(output, package):
+        result = subprocess.run(args, capture_output=True, text=True, check=False)
+        if result.returncode:
+            raise RustError(f"rustc could not build {package.name}\n{result.stderr.strip()}")
+    compiled[package.manifest] = output
+    return output
+
+
+def cargo_crate(package, root, crate_name, workspace_root, *, test=False, with_lib=False, compiled=None):
+    """Compile one Cargo target: its source path dependencies become extern crates with their own editions and
+    features, and its proc-macro dependencies are built with rustc and expanded through the macro host."""
+    build = workspace_root / "target" / "rust-in-python"
+    compiled = {} if compiled is None else compiled
+    direct = {key: package.dependencies[key] for key in sorted(package.active)}
+    if test:
+        for key, entry in package.dev_dependencies.items():
+            cargo_activate(entry[0], entry[1])
+            direct[key] = entry
+    direct = list(direct.values())
+    if with_lib:
+        direct.insert(0, (package, {}, package.lib_name))
+    sources = {}
+    pending = list(direct)
+    while pending:
+        dependency, _, crate = pending.pop(0)
+        if dependency.proc_macro:
+            continue
+        if sources.setdefault(crate, dependency) is not dependency:
+            raise RustError(f"two dependencies provide a crate named {crate!r}")
+        pending.extend(dependency.dependencies[key] for key in sorted(dependency.active))
+    config = {(): (CFG_FLAGS | {"test"} if test else CFG_FLAGS, {**CFG_VALUES, "feature": package.enabled})}
+    dependencies = {}
+    for crate, dependency in sources.items():
+        config[(f"@external:{crate}",)] = (CFG_FLAGS, {**CFG_VALUES, "feature": dependency.enabled})
+        label = Path(cargo_label(dependency.lib, workspace_root))
+        macros = {name: cargo_rustc(item, build, compiled) for item, _, name in
+                  (dependency.dependencies[key] for key in sorted(dependency.active)) if item.proc_macro}
+        trees = None
+        if macros:
+            metadata = [(name, cargo_rustc(item, build, compiled)) for item, _, name in
+                        (dependency.dependencies[key] for key in sorted(dependency.active)) if not item.proc_macro]
+            trees = rustc_source(label.read_text(encoding="utf-8"), macros, label, edition=dependency.edition,
+                                 crate_name=crate, metadata=metadata,
+                                 config=config[(f"@external:{crate}",)])[0]
+        dependencies[crate] = (label, dependency.edition, trees)
+    macros = [f"{crate}={cargo_rustc(item, build, compiled)}" for item, _, crate in direct if item.proc_macro]
+    metadata = [(crate, cargo_rustc(item, build, compiled)) for item, _, crate in direct
+                if macros and not item.proc_macro]
+    label = cargo_label(root, workspace_root)
+    return compile_program(Path(label).read_text(encoding="utf-8"), proc_extern=macros, source_path=label,
+                           edition=package.edition, dependencies=dependencies, crate_name=crate_name,
+                           config=config, metadata=metadata, library=test or root == package.lib)
+
+
+def cargo_tests(program, filters, *, exact=False, ignored="skip"):
+    """Run a crate's #[test] functions one at a time and print libtest's report; return whether all passed.
+    A proc-macro crate, which cannot run here, has no program and must have no tests."""
+    tests = program.tests if program is not None else {}
+    names = sorted((key.replace(MODULE_SEPARATOR, "::"), key) for key in tests)
+    selected = [(name, key) for name, key in names
+                if not filters or any(name == part if exact else part in name for part in filters)]
+    if ignored == "only":
+        selected = [(name, key) for name, key in selected if "ignore" in tests[key]]
+    print(f"\nrunning {len(selected)} test{'' if len(selected) == 1 else 's'}")
+    passed, failures, skipped = 0, [], 0
+    for name, key in selected:
+        attributes = tests[key]
+        expected = attributes.get("should_panic")
+        title = f"test {name}{' - should panic' if expected else ''} ... "
+        if "ignore" in attributes and ignored == "skip":
+            reason = attributes["ignore"].items[2:]
+            print(title + "ignored" + (f", {decode_string(reason[0])}" if reason else ""), flush=True)
+            skipped += 1
+            continue
+        if expected is not None and len(expected.items) > 1:
+            arguments = expected.items[1].items
+            expected = decode_string(arguments[-1]) if arguments else ""
+        else:
+            expected = "" if expected is not None else None
+        captured = StringIO()
+        note = None
+        with redirect_stderr(captured):
+            interpreter = Interpreter(program, captured)
+            function = program.functions[key]
+            try:
+                value = interpreter.call(key, ())
+                failed = bool(interpreter.exit_status(value, function.result))
+                if expected is not None:
+                    token = function.name
+                    note = f"test did not panic as expected at {token.source_file}:{token.line}:{token.column}"
+                    failed = True
+            except RustPanic as error:
+                report_panic(interpreter, error, name)
+                failed = expected is None
+                message = str(error)
+                if expected and expected not in message:
+                    failed = True
+                    note = (f"panic did not contain expected string\n      panic message: {display(message, True)}"
+                            f"\n expected substring: {display(expected, True)}")
+            finally:
+                if interpreter.foreign_output:
+                    interpreter.drain_foreign_output(final=True)
+        if note is not None:
+            captured.write(f"note: {note}")
+        print(title + ("FAILED" if failed else "ok"), flush=True)
+        if failed:
+            failures.append((name, captured.getvalue()))
+        else:
+            passed += 1
+    if failures:
+        print("\nfailures:\n")
+        for name, output in failures:
+            if output:
+                print(f"---- {name} stdout ----\n{output}")
+        print("\nfailures:")
+        for name, _ in failures:
+            print(f"    {name}")
+    print(f"\ntest result: {'FAILED' if failures else 'ok'}. {passed} passed; {len(failures)} failed; {skipped} ignored; "
+          f"0 measured; {len(names) - len(selected)} filtered out; finished in 0.00s\n", flush=True)
+    return not failures
+
+
+def cargo_main(argv):
+    """Run, test, or check a Cargo project: python3 rust_in_python.py [run|test|check] [--manifest-path PATH]."""
+    command = argv.pop(0) if argv and argv[0] in CARGO_COMMANDS else "run"
+    rest = argv[argv.index("--") + 1:] if "--" in argv else []
+    argv = argv[:argv.index("--")] if "--" in argv else argv
+    parser = argparse.ArgumentParser(prog=f"rust_in_python.py {command}")
+    parser.add_argument("--manifest-path", type=Path)
+    parser.add_argument("-p", "--package")
+    parser.add_argument("--bin")
+    parser.add_argument("--lib", action="store_true")
+    parser.add_argument("--test", action="append", default=[])
+    parser.add_argument("-F", "--features", action="append", default=[])
+    parser.add_argument("--all-features", action="store_true")
+    parser.add_argument("--no-default-features", action="store_true")
+    parser.add_argument("--release", "-r", action="store_true")
+    parser.add_argument("-q", "--quiet", action="store_true")
+    if command == "test":
+        parser.add_argument("filters", nargs="*")
+    args = parser.parse_args(argv)
+    manifest = args.manifest_path
+    if manifest is None:
+        manifest = next((folder / "Cargo.toml" for folder in (Path.cwd(), *Path.cwd().parents)
+                         if (folder / "Cargo.toml").is_file()), None)
+        if manifest is None:
+            raise RustError(f"could not find Cargo.toml in {Path.cwd()} or any parent directory")
+    manifest = manifest.resolve()
+    if not manifest.is_file():
+        raise RustError(f"manifest path {manifest} does not exist")
+    workspace_manifest = next((folder / "Cargo.toml" for folder in (manifest.parent, *manifest.parent.parents)
+                               if (folder / "Cargo.toml").is_file()
+                               and "workspace" in toml_loads((folder / "Cargo.toml").read_text(encoding="utf-8"))),
+                              manifest)
+    workspace_root = workspace_manifest.parent
+    workspace_data = toml_loads(workspace_manifest.read_text(encoding="utf-8"))
+    workspace = workspace_data.get("workspace", {})
+    packages = {}
+    members = [cargo_package(path / "Cargo.toml", packages, workspace) for pattern in workspace.get("members", ())
+               for path in sorted(workspace_root.glob(pattern)) if (path / "Cargo.toml").is_file()]
+    if "package" in workspace_data:
+        members.insert(0, cargo_package(workspace_manifest, packages, workspace))
+    current = cargo_package(manifest, packages, workspace) if "package" in toml_loads(
+        manifest.read_text(encoding="utf-8")) else None
+    if args.package:
+        selected = [package for package in members or [current] if package.name == args.package]
+        if not selected:
+            raise RustError(f"package {args.package!r} is not a member of the workspace")
+    elif current is not None:
+        selected = [current]
+    else:
+        selected = sorted(members, key=lambda package: package.name)
+    features = [part for item in args.features for part in re.split(r"[ ,]+", item) if part]
+    for package in selected:
+        own = [part for part in features if "/" not in part or len(selected) == 1]
+        if args.all_features:
+            own += list(package.features)
+        cargo_activate(package, {"features": own, "default-features": not args.no_default_features})
+    compiled = {}
+    invocation = Path.cwd()
+    testing = command == "test"
+    if command == "run":
+        candidates = [(package, name, path) for package in selected for name, path in package.bins
+                      if args.bin in {None, name}]
+        if args.bin is None and len(candidates) > 1:
+            candidates = [entry for entry in candidates if entry[1] == entry[0].default_run] or candidates
+        if len(candidates) != 1:
+            names = ", ".join(sorted(name for _, name, _ in candidates)) or "none"
+            raise RustError(f"could not determine which binary to run; use --bin (available binaries: {names})")
+        package, name, path = candidates[0]
+        os.chdir(workspace_root)
+        try:
+            program = cargo_crate(package, path, name.replace("-", "_"), workspace_root,
+                                  with_lib=package.lib is not None and not package.proc_macro, compiled=compiled)
+        finally:
+            os.chdir(invocation)
+        PROGRAM_ARGUMENTS[:] = [os.fspath(workspace_root / "target" / "debug" / name), *rest]
+        return run_program(program) or 0
+    targets = []
+    for package in selected:
+        with_lib = package.lib is not None and not package.proc_macro
+        everything = not (args.lib or args.bin or args.test)
+        if package.lib is not None and (everything or args.lib):
+            if package.proc_macro and testing and re.search(r"#\[\s*test\s*\]", package.lib.read_text(encoding="utf-8")):
+                raise RustError(f"the tests of proc-macro crate {package.name!r} cannot run in the interpreter")
+            targets.append((package, "unittests", package.lib, package.lib_name, False, "--lib"))
+        for name, path in package.bins:
+            if everything or args.bin == name:
+                targets.append((package, "unittests", path, name.replace("-", "_"), with_lib, f"--bin {name}"))
+        for name, path in package.tests:
+            if everything and command == "test" or name in args.test:
+                targets.append((package, "tests", path, name.replace("-", "_"), with_lib, f"--test {name}"))
+    programs = []
+    os.chdir(workspace_root)
+    try:
+        for package, kind, path, crate, with_lib, flag in targets:
+            programs.append(cargo_rustc(package, workspace_root / "target" / "rust-in-python", compiled) and None
+                            if package.proc_macro and path == package.lib else
+                            cargo_crate(package, path, crate, workspace_root, test=testing, with_lib=with_lib,
+                                        compiled=compiled))
+    finally:
+        os.chdir(invocation)
+    if not testing:
+        return 0
+    filters = [*getattr(args, "filters", ()), *(part for part in rest if not part.startswith("-"))]
+    options = {part.split("=")[0] for part in rest if part.startswith("-")}
+    unknown = options - {"--exact", "--ignored", "--include-ignored", "--test-threads", "--quiet", "-q"}
+    if unknown:
+        raise RustError(f"unsupported test harness option {sorted(unknown)[0]}")
+    ignored = "only" if "--ignored" in options else "run" if "--include-ignored" in options else "skip"
+    for (package, kind, path, crate, with_lib, flag), program in zip(targets, programs):
+        label = cargo_label(path, package.manifest.parent)
+        print(f"     Running {'unittests ' if kind == 'unittests' else ''}{label} (rust-in-python)",
+              file=sys.stderr, flush=True)
+        os.chdir(package.manifest.parent)
+        try:
+            ok = cargo_tests(program, filters, exact="--exact" in options, ignored=ignored)
+        finally:
+            os.chdir(invocation)
+        if not ok:
+            print(f"error: test failed, to rerun pass `{flag}`", file=sys.stderr)
+            return 101
+    for package in selected:
+        if package.lib is not None and not (args.lib or args.bin or args.test):
+            print(f"   Doc-tests {package.lib_name}", file=sys.stderr, flush=True)
+            if re.search(r"^\s*//[/!].*```", package.lib.read_text(encoding="utf-8"), re.M):
+                print("note: documentation tests are not run", file=sys.stderr)
+            print("\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; "
+                  "finished in 0.00s\n", flush=True)
+    return 0
+
+
 def main():
+    command_line = sys.argv[1:sys.argv.index("--") if "--" in sys.argv else None]
+    if command_line[:1] and command_line[0] in CARGO_COMMANDS or any(
+            part == "--manifest-path" or part.startswith("--manifest-path=") for part in command_line):
+        try:
+            return cargo_main(sys.argv[1:])
+        except (RustError, OSError, UnicodeError) as error:
+            print(f"error: {error}".replace(MODULE_SEPARATOR, "::"), file=sys.stderr)
+            return 1
+        except RustPanic as error:
+            if error.reported or error.resumed:
+                return 101
+            location = error.location
+            if location is not None and not isinstance(location, str):
+                location = f"{location.source_file}:{location.line}:{location.column}"
+            print(f"\nthread 'main' panicked at {location}:\n{error}{backtrace_note()}", file=sys.stderr)
+            return 101
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", nargs="?", help="Rust source file, or - for stdin")
     parser.add_argument("--demo", action="store_true", help="run a built-in Rust program")

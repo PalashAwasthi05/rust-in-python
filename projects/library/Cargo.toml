@@ -1,0 +1,17 @@
+[package]
+name = "shapes-lib"
+version = "0.1.0"
+edition = "2021"
+default-run = "shapes-lib"
+
+[lib]
+name = "shapes"
+
+[features]
+default = ["names"]
+names = []
+metric = []
+
+[[bin]]
+name = "report"
+path = "src/report.rs"

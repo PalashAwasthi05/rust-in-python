@@ -97,6 +97,8 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - Generic associated types with specialized and higher-ranked equality constraints
 - Const expressions evaluated at specialization
 - Definition-site macro bindings and labels, plus a rustc host for compiled procedural macros
+- Cargo projects: `Cargo.toml` manifests with `src/main.rs`, `src/lib.rs`, `src/bin`, `[[bin]]`, path dependencies with their own editions, `[features]` driving `cfg(feature = "...")`, workspaces, and procedural macro crates with `#[proc_macro_derive]` (including helper attributes), `#[proc_macro]`, and `#[proc_macro_attribute]`
+- `#[test]` functions, `#[cfg(test)]` modules, `#[should_panic(expected = ...)]`, `#[ignore]`, tests returning `Result`, and integration tests in `tests/`, reported in libtest's format
 - Inline and file-backed modules, grouped and glob imports, re-exports, and module visibility
 - Unicode and raw identifiers, NFC normalization, and edition-aware raw lifetimes
 - Prelude `Option` and `Result`, `?` propagation, and selected assertion and matching macros
@@ -323,13 +325,28 @@ fn main() {
 }
 ```
 
+## Run a Cargo project
+
+```sh
+python3 rust_in_python.py run [--bin NAME] [-p PACKAGE] [--features F] [--no-default-features] [-- ARGS]
+python3 rust_in_python.py test [FILTER] [--lib | --bin NAME | --test NAME] [-- --exact --ignored --include-ignored]
+python3 rust_in_python.py check
+python3 rust_in_python.py --manifest-path path/to/Cargo.toml [--bin NAME] [-- ARGS]
+```
+
+The commands look for `Cargo.toml` in the current folder and its parents, or take `--manifest-path`; a bare `--manifest-path` means `run`. Manifests are read with `tomllib`, or on Python 3.10 with a small parser for the subset manifests use. Each package's library, binaries (`src/main.rs`, `src/bin/*.rs`, `src/bin/*/main.rs`, and `[[bin]]` entries, picked with `--bin` or `default-run`), and integration tests in `tests/` are crates with the package's edition, defaulting to 2015 as Cargo does. Binaries and tests import the package library by its `[lib]` name. `path` dependencies, in `[dependencies]` and, for tests, `[dev-dependencies]`, become extern crates with their own editions and their own enabled features; renamed dependencies, optional dependencies, `dep:` and `crate/feature` feature entries, `--features`, `--all-features`, and `--no-default-features` follow Cargo's rules. Workspaces load their `members` (globs included), inherit `[workspace.package]` and `[workspace.dependencies]` entries marked `workspace = true`, and pick a package with `-p`; `test` and `check` in a virtual workspace cover every member. A crates.io or git dependency is an error that names it, since nothing is downloaded.
+
+A dependency with `[lib] proc-macro = true` is compiled by `rustc` into `target/rust-in-python` (rebuilt when its sources change) and its derive, function-like, and attribute macros expand through the rustc macro host. Its users' other path dependencies get rustc metadata builds next to it so rustc can resolve their imports while it expands.
+
+`test` runs every `#[test]` function one at a time with `cfg(test)` set for the crate under test only, captures each test's output and panic message, and prints what `cargo test -- --test-threads=1` prints on standard output: `running N tests`, one line per test, the `failures:` sections with captured output, `should_panic` notes, and `test result:` totals, with the time shown as `0.00s` and no thread ids in panic messages. Targets run in Cargo's order (library, binaries, integration tests, then a documentation-test section), and the first failing target stops the run with exit status 101. The `projects` folder holds example projects; `python3 projects/bless.py` records Cargo's output for them in `projects/expected.json`, and the tests compare against Cargo itself when it is installed.
+
 ## Load a source dependency
 
 ```sh
 python3 rust_in_python.py --extern-source utility=../utility/src/lib.rs program.rs
 ```
 
-Source dependencies have separate crate roots, module trees, and visibility rules. Import supported types and values with paths such as `utility::Report` and `utility::make`. Source dependency loading and compiled macro expansion currently run in separate modes.
+Source dependencies have separate crate roots, module trees, and visibility rules. Import supported types and values with paths such as `utility::Report` and `utility::make`. On the command line, source dependency loading and compiled macro expansion run in separate modes; a Cargo project combines them.
 
 ## Load compiled macros
 
@@ -368,6 +385,8 @@ Trait objects support shared and mutable references, `Box`, and `Rc`. Generic as
 
 Declarative macros preserve definition-site local bindings and labels, caller-supplied tokens, and fragment opacity. Textual inheritance, `#[macro_use]` modules, `#[macro_export(local_inner_macros)]`, crate-root paths, and macro re-exports work within a crate. Python diagnostics for source files point to the original file and use the invocation location for generated macro tokens. The optional host supports compiled cross-crate macro expansion and generated local bindings.
 
-Threads are green threads that run one at a time. A spawned thread starts at once, and the scheduler switches threads when one blocks on a lock, channel, condition variable, barrier, or join, when one yields or sleeps, and after a time slice of loop iterations, so a thread spinning on an atomic another thread sets still finishes. Every run takes the same schedule, so programs whose output rustc fixes print the same output, while output that depends on timing shows one valid interleaving. `HashMap` and `HashSet` iterate in insertion order, which rustc never promises, so output that prints them unsorted can differ from a compiled run. An async body runs on its own Python thread that hands control back and forth with whoever polls it, so only one runs at a time. `Unpin`, `Send`, and `Sync` follow rustc's auto-trait rules, and an opaque `impl Trait` return leaks them from the type it hides, so `-> impl Future` over `std::future::ready` is `Unpin` while one over an `async` block is not. Procedural derive macros other than the built-in derives, Cargo integration, and native code generation are not implemented.
+Threads are green threads that run one at a time. A spawned thread starts at once, and the scheduler switches threads when one blocks on a lock, channel, condition variable, barrier, or join, when one yields or sleeps, and after a time slice of loop iterations, so a thread spinning on an atomic another thread sets still finishes. Every run takes the same schedule, so programs whose output rustc fixes print the same output, while output that depends on timing shows one valid interleaving. `HashMap` and `HashSet` iterate in insertion order, which rustc never promises, so output that prints them unsorted can differ from a compiled run. An async body runs on its own Python thread that hands control back and forth with whoever polls it, so only one runs at a time. `Unpin`, `Send`, and `Sync` follow rustc's auto-trait rules, and an opaque `impl Trait` return leaks them from the type it hides, so `-> impl Future` over `std::future::ready` is `Unpin` while one over an `async` block is not. Native code generation is not implemented.
+
+Cargo support covers self-contained projects. Build scripts (`build.rs`), target-specific dependencies, profiles, and `cargo bench` are not supported, `--release` is accepted and ignored, and procedural macro crates must not have dependencies of their own. Documentation tests are not run: the `Doc-tests` section always reports 0 tests, with a note on standard error when the library's doc comments contain code blocks. Tests run one at a time, libtest's `--nocapture`, `--show-output`, and quiet formats are not provided, and a procedural macro crate's own `#[test]` functions cannot run, since its code needs the compiler's `proc_macro` crate. A crate that itself uses procedural macros is expanded by rustc as a whole, which removes its `#[test]` functions, so its unit tests are not collected; put them in a crate or integration test that does not import the macros directly.
 
 File, process, and environment operations call the host operating system through Python, so their results are real. Paths, OS strings, and environment values are UTF-8, so non-UTF-8 file names are out of reach. `OsStr::from_bytes` and `OsString::from_vec` replace invalid UTF-8 with U+FFFD. `Vec::with_capacity` does not reserve, so `spare_capacity_mut` is not provided. `slice::Iter::as_slice` and `IterMut::into_slice` are missing because a slice iterator does not keep its position as a slice. `select_nth_unstable` sorts the whole slice, so the order inside each side can differ from rustc's. When the interpreter's standard output is captured in memory rather than being the real terminal, a child's inherited standard output is collected and written when the parent waits for it.

@@ -1,0 +1,3 @@
+0
+the non-test item with the same name
+cfg(test) is false
