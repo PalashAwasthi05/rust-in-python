@@ -10543,6 +10543,20 @@ class Checker:
             except RustError as error:
                 if not const_runtime_only(error) and "requires a const function" not in str(error):
                     raise
+                pending = [args[0]]
+                while pending:
+                    item = pending.pop()
+                    if isinstance(item, (tuple, list)):
+                        pending.extend(item)
+                    elif isinstance(item, Expr):
+                        if item.kind == "name":
+                            try:
+                                scope.find(item.token)
+                            except RustError:
+                                pass
+                            else:
+                                raise item.token.error("unsupported constant expression: a constant cannot read a runtime local")
+                        pending.extend(item.args if isinstance(item.args, (tuple, list)) else (item.args,))
                 # A block that builds a non-scalar value, like `const { MaybeUninit::uninit() }`, runs where it is.
                 expr.kind, expr.args = "group", (args[0],)
                 return self.type_of(expr, scope, expected)
