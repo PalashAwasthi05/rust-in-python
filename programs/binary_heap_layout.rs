@@ -23,5 +23,5 @@ fn main() {
         println!("{:?}", top);
     }
     println!("{:?}", big.into_vec());
-    c.push(1);
+    let mut c: BinaryHeap<i32> = BinaryHeap::with_capacity(10);
 }
