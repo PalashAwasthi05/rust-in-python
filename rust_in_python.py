@@ -15547,7 +15547,7 @@ class Interpreter:
         inner = Scope(scope)
         for source, condition in conditions:
             if source is None:
-                if not self.eval(condition, inner):
+                if not self.evaluators[condition.kind](condition, inner):
                     return None
                 continue
             bindings = next(self.match_bindings(source, self.address(condition, inner)), None)
@@ -15840,7 +15840,7 @@ class Interpreter:
             address = Address(Binding(value, True))
             inner = Scope(scope, next(self.match_bindings(source, address)))
             try:
-                self.eval(body, inner)
+                self.evaluators[body.kind](body, inner)
             except Continue as signal:
                 if not handles_jump(expr, signal):
                     raise
@@ -16377,7 +16377,7 @@ class Interpreter:
         self.type_arguments = {p: self.program.normalize(substitute(t, previous))
                                for p, t in (arguments or {}).items()}
         try:
-            return self.eval(function.body, Scope(bindings=bindings))
+            return self.evaluators[function.body.kind](function.body, Scope(bindings=bindings))
         except Return as signal:
             return signal.args[0]
         finally:
@@ -16543,8 +16543,8 @@ class Interpreter:
             stored = root.read()
             utf8 = stored.encode("utf-8") if isinstance(stored, str) else None
             length = len(utf8) if utf8 is not None else len(stored.items)
-            start = self.eval(first, scope) if first else 0
-            stop = self.eval(last, scope) + int(inclusive) if last else length
+            start = self.evaluators[first.kind](first, scope) if first else 0
+            stop = self.evaluators[last.kind](last, scope) + int(inclusive) if last else length
             if not 0 <= start <= stop <= length:
                 if utf8 is None and start > stop:
                     raise RustPanic(f"slice index starts at {start} but ends at {stop}")
@@ -16570,7 +16570,7 @@ class Interpreter:
             if isinstance(root, SliceAddress):
                 return SliceAddress(root.address, root.start + start, root.start + stop)
             return SliceAddress(root, start, stop)
-        binding = Binding(self.eval(expr, scope), True)
+        binding = Binding(self.evaluators[expr.kind](expr, scope), True)
         if self.track_drops:
             self.temporaries.append(binding)
         return Address(binding)
@@ -16579,17 +16579,17 @@ class Interpreter:
         """The expression kinds that run rarely, split from eval so the hot kinds below skip these tests."""
         kind, token, args = expr.kind, expr.token, expr.args
         if kind == "exit_code":
-            return ExitCodeValue(self.eval(args[0], scope))
+            return ExitCodeValue(self.evaluators[args[0].kind](args[0], scope))
         if kind == "pointer_cast":
-            pointer = raw_pointer(self.eval(args[0], scope))
+            pointer = raw_pointer(self.evaluators[args[0].kind](args[0], scope))
             source = self.program.normalize(substitute(self.program.expr_types[id(args[0])], self.type_arguments))
             source = source.inner if isinstance(source, ReferenceType) else source.arguments[0] if isinstance(
                 source, AppliedType) and source.name in RAW_POINTERS else None
             return cast_pointer(self, pointer, source, substitute(args[1], self.type_arguments))
         if kind == "pointer_address":
-            return self.eval(args[0], scope).address()
+            return self.evaluators[args[0].kind](args[0], scope).address()
         if kind == "raw_pointee":
-            pointer = self.eval(args[0], scope)
+            pointer = self.evaluators[args[0].kind](args[0], scope)
             if pointer.place is None and pointer.index and pointer.index not in INTERPRETER_ADDRESSES:
                 annotation = self.program.normalize(substitute(self.program.expr_types[id(args[0])], self.type_arguments))
                 return ForeignAddress(address=pointer.index, pointee=self.program.concrete_type(annotation.arguments[0]),
@@ -16605,7 +16605,7 @@ class Interpreter:
             except ValueError:
                 raise RustError(f"undefined foreign static {name!r}") from None
         if kind == "process_exit":
-            status = self.eval(args[0], scope)
+            status = self.evaluators[args[0].kind](args[0], scope)
             # process::exit ends the process at once: no destructors run while the exception unwinds.
             self.track_drops = False
             raise ProcessExit(status)
@@ -16613,7 +16613,7 @@ class Interpreter:
             self.track_drops = False
             raise ProcessAbort()
         if kind == "box":
-            value = self.eval(args[0], scope)
+            value = self.evaluators[args[0].kind](args[0], scope)
             concrete = self.program.normalize(substitute(self.program.expr_types[id(args[0])], self.type_arguments))
             return BoxValue(Address(Binding(value, True)), concrete)
         if kind == "box_deref":
@@ -16625,7 +16625,7 @@ class Interpreter:
         if kind == "iterator_terminal":
             source = args[0]
             annotation = self.program.expr_types[id(source)]
-            collection = self.address(source, scope) if ungroup(source).kind == "box_deref" else self.eval(source, scope)
+            collection = self.address(source, scope) if ungroup(source).kind == "box_deref" else self.evaluators[source.kind](source, scope)
             result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
             if token.text == "collect" and isinstance(result, AppliedType | str) and (
                     self.program.layout(result) is not None and FROM_ITERATOR in self.program.traits):
@@ -16684,19 +16684,19 @@ class Interpreter:
                     total = binary("*" if product else "+", total, element, token, result, runtime=True)
             return total
         if kind == "iterator":
-            return IteratorValue(self.eval(args[0], scope), borrowing_iterator(self.program.expr_types[id(expr)]))
+            return IteratorValue(self.evaluators[args[0].kind](args[0], scope), borrowing_iterator(self.program.expr_types[id(expr)]))
         if kind == "enum_cast":
-            value = map_of(self.eval(args[0], scope))
+            value = map_of(self.evaluators[args[0].kind](args[0], scope))
             return truncate_integer(self.program.discriminant(value.constructor), args[1])
         if kind == "iterator_len":
-            iterator = self.eval(args[0], scope)
+            iterator = self.evaluators[args[0].kind](args[0], scope)
             if iterator.cursor is None:
                 return sum(1 for _ in self.iteration_values(iterator, None, token))
             first, second = itertools.tee(iterator.cursor[0])
             iterator.cursor[0] = first
             return sum(1 for _ in second)
         if kind == "chars_as_str":
-            iterator = self.eval(args[0], scope)
+            iterator = self.evaluators[args[0].kind](args[0], scope)
             if iterator.cursor is None:
                 return shared("".join(map(str, self.iteration_values(iterator, None, token))))
             first, second = itertools.tee(iterator.cursor[0])
@@ -16706,12 +16706,12 @@ class Interpreter:
             start, end, inclusive = args
             annotation = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
             ctor = self.program.layout(annotation)[1][0]
-            fields = tuple(self.eval(item, scope) for item in (start, end) if item is not None)
+            fields = tuple(self.evaluators[item.kind](item, scope) for item in (start, end) if item is not None)
             return Value(ctor, (*fields, False) if inclusive and start is not None else fields)
         if kind == "lazy_adapter":
             source = args[0]
             annotation = self.program.normalize(substitute(self.program.expr_types[id(source)], self.type_arguments))
-            collection = self.address(source, scope) if ungroup(source).kind == "box_deref" else self.eval(source, scope)
+            collection = self.address(source, scope) if ungroup(source).kind == "box_deref" else self.evaluators[source.kind](source, scope)
             values = self.iteration_values(collection, annotation, source.token)
             if token.text == "flatten":
                 item = self.program.normalize(AssociatedType(self.program.concrete_type(annotation), "Item", ITERATOR))
@@ -16721,16 +16721,16 @@ class Interpreter:
                 values = (self.clone_value(value.read()) for value in values)
             return IteratorValue(None, False, cursor=[iter(values)])
         if kind == "string_iterator":
-            return IteratorValue(self.eval(args[0], scope), True, string_mode=token.text)
+            return IteratorValue(self.evaluators[args[0].kind](args[0], scope), True, string_mode=token.text)
         if kind == "reverse_iterator":
-            iterator = self.eval(args[0], scope)
+            iterator = self.evaluators[args[0].kind](args[0], scope)
             if iterator.cursor is not None:
                 # A started iterator reverses what it has left.
                 return replace(iterator, cursor=[BufferedCursor(reversed(tuple(iterator.cursor[0])))])
             return replace(iterator, reverse=not iterator.reverse)
         if kind == "map_iterator":
-            iterator = self.eval(args[0], scope)
-            mapper = self.eval(args[1], scope)
+            iterator = self.evaluators[args[0].kind](args[0], scope)
+            mapper = self.evaluators[args[1].kind](args[1], scope)
             if mapper.environment and self.program.is_copy(self.program.expr_types[id(args[1])]):
                 mapper = self.clone_value(mapper)
             if iterator.cursor is not None:
@@ -16759,11 +16759,11 @@ class Interpreter:
             return FunctionValue(name, {parameter: self.program.normalize(substitute(value, self.type_arguments))
                                         for parameter, value in arguments.items()}, environment)
         if kind == "indirect_call":
-            callee = owned = self.eval(args[0], scope)
+            callee = owned = self.evaluators[args[0].kind](args[0], scope)
             while isinstance(callee, (Address, BoxValue, DynAddress)) or (
                     isinstance(callee, Value) and callee.constructor.path == ASSERT_UNWIND_SAFE):
                 callee = callee.read() if not isinstance(callee, Value) else callee.fields[0]
-            values = tuple(self.eval(argument, scope) for argument in args[1:])
+            values = tuple(self.evaluators[argument.kind](argument, scope) for argument in args[1:])
             result = self.call(callee.name, values, callee.arguments, callee.environment)
             if self.track_drops and id(args[0]) in self.program.moves:
                 # Calling an FnOnce closure by value consumes it.
@@ -16771,7 +16771,7 @@ class Interpreter:
             return result
         if kind == "try":
             value, enclosing = args
-            value = self.eval(value, scope)
+            value = self.evaluators[value.kind](value, scope)
             variant = value.constructor.path.rsplit("::", 1)[-1]
             if variant in {"Some", "Ok"}:
                 return value.fields[0]
@@ -16786,9 +16786,9 @@ class Interpreter:
             raise Return(Value(ctor, value.fields))
         if kind == "enum_method":
             receiver, arguments, wanted, consuming = args
-            value = self.eval(receiver, scope)
+            value = self.evaluators[receiver.kind](receiver, scope)
             actual = value.constructor.path.rsplit("::", 1)[-1]
-            supplied = [self.eval(item, scope) for item in arguments]
+            supplied = [self.evaluators[item.kind](item, scope) for item in arguments]
             if not consuming:
                 if self.track_drops and ungroup(receiver).kind not in {"name", "field", "index", "deref"}:
                     self.drop_value(value)
@@ -16809,10 +16809,10 @@ class Interpreter:
             error.literal = actual == "None" and token.text != "expect"
             raise error
         if kind == "vector_method":
-            address = self.eval(args[0], scope)
+            address = self.evaluators[args[0].kind](args[0], scope)
             if token.text in {"as_slice", "as_mut_slice"}:
                 return address
-            arguments = tuple(self.eval(arg, scope) for arg in args[1:])
+            arguments = tuple(self.evaluators[arg.kind](arg, scope) for arg in args[1:])
             target = address.unique_array() if token.text in {"push", "pop"} and type(address) is Address else None
             if target is not None:
                 items = target.mutable_items()
@@ -16835,10 +16835,10 @@ class Interpreter:
                 return self.option_value(expr, items[-1:])
             return None
         if kind == "string_method":
-            address = self.eval(args[0], scope)
+            address = self.evaluators[args[0].kind](args[0], scope)
             if token.text in {"as_str", "as_mut_str"}:
                 return address
-            arguments = tuple(self.eval(arg, scope) for arg in args[1:])
+            arguments = tuple(self.evaluators[arg.kind](arg, scope) for arg in args[1:])
             value = address.read()
             if token.text in {"contains", "starts_with", "ends_with", "find", "rfind"}:
                 pattern = display(arguments[0], False)
@@ -16873,13 +16873,13 @@ class Interpreter:
             scope.remember(token)
             return None
         if kind == "dyn_reference":
-            value = self.eval(args[0], scope)
+            value = self.evaluators[args[0].kind](args[0], scope)
             if isinstance(value, DynAddress):
                 return value
             concrete = self.program.normalize(substitute(args[1], self.type_arguments))
             return DynAddress(value, self.program.concrete_type(concrete))
         if kind in {"slice_reference", "string_reference"}:
-            return self.eval(args[0], scope)
+            return self.evaluators[args[0].kind](args[0], scope)
         return self.eval(expr, scope, True)
 
     def eval(self, expr, scope, uncommon_done=False):
@@ -16929,15 +16929,15 @@ class Interpreter:
 
     def eval_string(self, expr, scope):
         args = expr.args
-        return display(self.eval(args[0], scope), False) if args else ""
+        return display(self.evaluators[args[0].kind](args[0], scope), False) if args else ""
 
     def eval_to_string(self, expr, scope):
         args = expr.args
-        return display(self.eval(args[0], scope), False)
+        return display(self.evaluators[args[0].kind](args[0], scope), False)
 
     def eval_float_method(self, expr, scope):
         token, args = expr.token, expr.args
-        value = self.eval(args[0], scope)
+        value = self.evaluators[args[0].kind](args[0], scope)
         if token.text in FLOAT_PREDICATES:
             return FLOAT_PREDICATES[token.text](value)
         result = abs(value) if token.text == "abs" else math.nan if value < 0 else math.sqrt(value)
@@ -16945,19 +16945,19 @@ class Interpreter:
 
     def eval_array(self, expr, scope):
         args = expr.args
-        return ArrayValue(tuple(self.eval(item, scope) for item in args))
+        return ArrayValue(tuple(self.evaluators[item.kind](item, scope) for item in args))
 
     def eval_tuple(self, expr, scope):
         kind, args = expr.kind, expr.args
-        fields = tuple(self.eval(item, scope) for item in args)
+        fields = tuple(self.evaluators[item.kind](item, scope) for item in args)
         kind = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
         return Value(self.program.layout(kind)[1][0], fields)
 
     def eval_array_repeat(self, expr, scope):
         kind, token, args = expr.kind, expr.token, expr.args
         value, length = args
-        item = self.eval(value, scope)
-        count = self.eval(length, scope) if kind == "vector_repeat" else substitute(length, self.type_arguments).value
+        item = self.evaluators[value.kind](value, scope)
+        count = self.evaluators[length.kind](length, scope) if kind == "vector_repeat" else substitute(length, self.type_arguments).value
         if count > 1_000_000:
             raise token.error("array exceeds interpreter allocation limit")
         return ArrayValue((item,) * count)
@@ -16985,7 +16985,7 @@ class Interpreter:
 
     def eval_group(self, expr, scope):
         args = expr.args
-        return self.eval(args[0], scope)
+        return self.evaluators[args[0].kind](args[0], scope)
 
     def eval_borrow(self, expr, scope):
         args = expr.args
@@ -16993,11 +16993,11 @@ class Interpreter:
 
     def eval_deref(self, expr, scope):
         args = expr.args
-        return self.eval(args[0], scope).read()
+        return self.evaluators[args[0].kind](args[0], scope).read()
 
     def eval_clone(self, expr, scope):
         args = expr.args
-        return self.clone_value(self.eval(args[0], scope))
+        return self.clone_value(self.evaluators[args[0].kind](args[0], scope))
 
     def eval_name(self, expr, scope):
         token = expr.token
@@ -17030,7 +17030,7 @@ class Interpreter:
             if root.kind not in PLACE_ROOTS:
                 # A field read from a temporary aggregate: the rest of it drops at the end of the statement.
                 path.reverse()
-                aggregate = item = self.eval(root, scope)
+                aggregate = item = self.evaluators[root.kind](root, scope)
                 for step in path:
                     item = item.fields[item.constructor.index(step)]
                 if self.has_drop_glue(aggregate):
@@ -17038,14 +17038,14 @@ class Interpreter:
                         aggregate = aggregate.replace(tuple(path), MOVED_OUT)
                     self.temporaries.append(Binding(aggregate, False))
                 return item
-        aggregate = self.eval(value, scope)
+        aggregate = self.evaluators[value.kind](value, scope)
         return aggregate.fields[aggregate.constructor.index(name)]
 
     def eval_record(self, expr, scope):
         token, args = expr.token, expr.args
         explicit, update = args
         ctor = self.runtime_constructor(expr, self.program.constructors[token.text])
-        supplied = [(ctor.index(name), self.eval(value, scope)) for name, value in explicit]
+        supplied = [(ctor.index(name), self.evaluators[value.kind](value, scope)) for name, value in explicit]
         fields = [None] * len(ctor.fields)
         if update:
             source = self.address(update, scope)
@@ -17069,9 +17069,9 @@ class Interpreter:
         for source, guard, body in arms:
             for bindings in self.match_bindings(source, address):
                 inner = Scope(scope, bindings)
-                if guard is None or self.eval(guard, inner):
+                if guard is None or self.evaluators[guard.kind](guard, inner):
                     try:
-                        return self.eval(body, inner)
+                        return self.evaluators[body.kind](body, inner)
                     finally:
                         if self.track_drops:
                             self.drop_scope(bindings)
@@ -17118,7 +17118,7 @@ class Interpreter:
         bindings = next(self.match_bindings(source, address), None)
         if bindings is None:
             if otherwise:
-                self.eval(otherwise, scope)
+                self.evaluators[otherwise.kind](otherwise, scope)
             raise AssertionError("type checker accepted a fall-through let pattern")
         if self.track_drops and not scope.bindings.keys().isdisjoint(bindings):
             # A shadowed binding still owns its value until the scope ends.
@@ -17131,7 +17131,7 @@ class Interpreter:
 
     def eval_discard(self, expr, scope):
         args = expr.args
-        value = self.eval(args[0], scope)
+        value = self.evaluators[args[0].kind](args[0], scope)
         if self.track_drops and not isinstance(value, (Address, SliceAddress, StringAddress, DynAddress)):
             self.drop_value(value)
         return None
@@ -17147,9 +17147,9 @@ class Interpreter:
         conditions, yes, no = args
         inner = self.eval_chain(conditions, scope)
         if inner is None:
-            return self.eval(no, scope) if no else None
+            return self.evaluators[no.kind](no, scope) if no else None
         try:
-            return self.eval(yes, inner)
+            return self.evaluators[yes.kind](yes, inner)
         finally:
             if self.track_drops:
                 self.drop_scope(inner.bindings)
@@ -17173,7 +17173,7 @@ class Interpreter:
                     if inner is None:
                         return None
                 try:
-                    self.eval(body, inner)
+                    self.evaluators[body.kind](body, inner)
                 finally:
                     if self.track_drops and inner is not scope:
                         self.drop_scope(inner.bindings)
@@ -17192,14 +17192,14 @@ class Interpreter:
         source, iterable, body = args
         if iterable.kind == "range":
             start, stop, inclusive = iterable.args
-            first, last = self.eval(start, scope), self.eval(stop, scope)
+            first, last = self.evaluators[start.kind](start, scope), self.evaluators[stop.kind](stop, scope)
             if isinstance(first, Character):
                 values = (Character(chr(code)) for code in range(ord(first), ord(last) + int(inclusive))
                           if code not in SURROGATES)
             else:
                 values = range(first, last + int(inclusive))
         else:
-            collection = self.eval(iterable, scope)
+            collection = self.evaluators[iterable.kind](iterable, scope)
             values = self.iteration_values(collection, self.program.expr_types[id(iterable)], iterable.token)
             if self.track_drops and (isinstance(collection, ArrayValue) or (
                     isinstance(collection, IteratorValue) and not collection.borrowed and not collection.mappers
@@ -17217,18 +17217,18 @@ class Interpreter:
 
     def eval_return(self, expr, scope):
         args = expr.args
-        raise Return(self.eval(args[0], scope) if args[0] else None)
+        raise Return(self.evaluators[args[0].kind](args[0], scope) if args[0] else None)
 
     def eval_break(self, expr, scope):
         args = expr.args
-        raise Break(expr.label, self.eval(args[0], scope) if args[0] else None)
+        raise Break(expr.label, self.evaluators[args[0].kind](args[0], scope) if args[0] else None)
 
     def eval_continue(self, expr, scope):
         raise Continue(expr.label)
 
     def eval_unary(self, expr, scope):
         token, args = expr.token, expr.args
-        value = self.eval(args[0], scope)
+        value = self.evaluators[args[0].kind](args[0], scope)
         annotation = self.program.expr_types[id(expr)]
         if token.text == "-":
             if annotation in FLOAT_TYPES:
@@ -17239,7 +17239,7 @@ class Interpreter:
     def eval_scalar_cast(self, expr, scope):
         args = expr.args
         value, target = args
-        return convert_scalar(self.eval(value, scope), target)
+        return convert_scalar(self.evaluators[value.kind](value, scope), target)
 
     def eval_assign(self, expr, scope):
         token, args = expr.token, expr.args
@@ -17289,7 +17289,7 @@ class Interpreter:
         if word == "||":
             return value or evaluators[right.kind](right, scope)
         if word in COMPARE and id(expr) in self.program.cross_compares:
-            other = self.eval(right, scope)
+            other = self.evaluators[right.kind](right, scope)
             left_type, right_type, trait = (self.program.normalize(substitute(kind, self.type_arguments))
                                             if not isinstance(kind, str) or kind not in {"PartialEq", "PartialOrd"}
                                             else kind for kind in self.program.cross_compares[id(expr)])
@@ -17327,7 +17327,7 @@ class Interpreter:
 
     def eval_call(self, expr, scope):
         token, args = expr.token, expr.args
-        values = tuple([self.eval(arg, scope) for arg in args])
+        values = tuple([self.evaluators[arg.kind](arg, scope) for arg in args])
         ctor = self.program.constructors.get(token.text)
         if ctor and ctor.style == "tuple":
             return Value(self.runtime_constructor(expr, ctor), values)
@@ -17424,7 +17424,7 @@ class Interpreter:
             print(file=sys.stderr if token.text == "eprintln" else self.stdout)
             return None
         template, *values = args
-        evaluated = tuple(self.eval(value, scope) for value in values)
+        evaluated = tuple(self.evaluators[value.kind](value, scope) for value in values)
         rendered = []
         for field in self.program.formats[id(expr)][1]:
             if isinstance(field, str):
