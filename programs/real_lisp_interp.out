@@ -1,0 +1,28 @@
+0
+(+ 1 2 (* 3 4))                          => 15
+(define sq (lambda (x) (* x x)))         => sq
+(sq 12)                                  => 144
+(define fact (lambda (n) (if (< n 2) 1 (* n (fact (- n 1)))))) => fact
+(fact 10)                                => 3628800
+(fact 20)                                => 2432902008176640000
+(define fib (lambda (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))) => fib
+(fib 12)                                 => 144
+'(a b (c d))                             => (a b (c d))
+(list 1 2 (+ 1 2))                       => (1 2 3)
+(len (list 1 2 3))                       => 3
+(- 5)                                    => -5
+(- 10 1 2)                               => 7
+(= 2 2 2)                                => #t
+(undefined 1)                            !! unbound symbol 'undefined'
+(sq 1 2)                                 !! arity mismatch: want 1, got 2
+(+ 1 #t)                                 !! not a number: #t
+(1 2)                                    !! not callable: 1
+(+ 1 2                                   !! missing )
+)                                        !! unexpected )
+1 2                                      !! trailing tokens: ["2"]
+(if #f 1)                                => nil
+()                                       => nil
+; comment only (+ 0.5 0.25)              => 0.75
+(define loop (lambda (n) (loop n)))      => loop
+(loop 1)                                 !! recursion too deep
+["(", "a", "'", "b", "\"c\"", ")"]

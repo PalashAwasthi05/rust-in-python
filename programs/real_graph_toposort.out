@@ -1,0 +1,12 @@
+0
+{"app": ["net", "ui", "log"], "bench": ["app", "math"], "crypto": ["math"], "gfx": ["math"], "log": [], "net": ["log", "tls"], "tls": ["crypto"], "ui": ["gfx", "log"]}
+build order: log math crypto gfx tls net ui app bench
+  level 0: ["log", "math"]
+  level 1: ["crypto", "gfx"]
+  level 2: ["tls", "ui"]
+  level 3: ["net"]
+  level 4: ["app"]
+  level 5: ["bench"]
+error: dependency cycle among: a, b, c, d
+Cycle(["a", "b", "c", "d"])
+courses: [0, 1, 2, 3, 4] can finish: true

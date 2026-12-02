@@ -1,0 +1,28 @@
+0
+read 212 bytes, 8 lines
+blank lines: 1
+words: 38
+       the 3
+      what 3
+        in 2
+        of 2
+        or 2
+len  2: ########     (8)
+len  3: #####        (5)
+len  4: #######      (7)
+len  5: ##########   (10)
+len  6: ##           (2)
+len  7: ####         (4)
+len  8: ##           (2)
+longest: immortal
+avg word len: 4.3421
+line  1 caps=2 first=Some("Tyger")
+line  2 caps=1 first=Some("In")
+line  3 caps=1 first=Some("What")
+line  4 caps=1 first=Some("Could")
+line  6 caps=1 first=Some("In")
+line  7 caps=1 first=Some("Burnt")
+line  8 caps=1 first=Some("On")
+total caps 8
+comma chunks: 4
+dir exists after cleanup: false

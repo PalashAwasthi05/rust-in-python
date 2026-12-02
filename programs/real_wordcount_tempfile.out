@@ -1,0 +1,16 @@
+0
+file size: 172 bytes
+     5     32    172 input
+Counts { lines: 5, words: 32, bytes: 172, chars: 172, longest_line: 49 }
+top words:
+ 1. the       |  6 ******
+ 2. fox       |  3 ***
+ 3. quick     |  3 ***
+ 4. dog       |  2 **
+ 5. a         |  1 *
+ 6. again     |  1 *
+unique=22 singletons=18 ratio=0.818
+report head: ["the\t6", "fox\t3", "quick\t3"]
+report lines: 22
+cleanup ok: true
+reopen error kind: NotFound

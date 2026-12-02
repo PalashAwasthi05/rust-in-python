@@ -1,0 +1,29 @@
+0
+"abracadabra": 23 bits vs 88 raw, ratio 0.261, ok=true
+   'a' => 0
+   'b' => 110
+   'c' => 100
+   'd' => 101
+   'r' => 111
+   bytes [6e, 8a, dc]
+"the rain in spain stays mainly in the plain": 149 bits vs 344 raw, ratio 0.433, ok=true
+   ' ' => 111
+   'a' => 011
+   'i' => 100
+   'n' => 101
+   'e' => 0000
+   bytes [d1, 0e, b7, 2f, 97, e1]
+"aaaa": 4 bits vs 32 raw, ratio 0.125, ok=true
+   'a' => 0
+   bytes [00]
+"héllo wörld ✓✓✓": 48 bits vs 184 raw, ratio 0.261, ok=true
+   '✓' => 00
+   ' ' => 011
+   'l' => 111
+   'ö' => 010
+   'd' => 1000
+   bytes [9d, fe, 9e, 2b, f0, c0]
+None
+Some(Node(Leaf('a'), Leaf('b')))
+Less true
+[Reverse(3), Reverse(2), Reverse(1), Reverse(0)]

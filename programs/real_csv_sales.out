@@ -1,0 +1,23 @@
+0
+columns: ["region", "product", "units", "price", "note"]
+ 2: ["North", "Widget, Large", "10", "2.50", "ok"]
+ 3: ["South", "Gadget", "3", "10.00", "said \"hi\""]
+ 4: ["North", "Gadget", "7", "9.75", ""]
+ 5: ["East", "Widget, Large", "1", "2.50", "refund?"]
+ 6: ["South", "Widget", "12", "1.25", "ok"]
+ 7: ["East", "Doohickey", "4", "99.99", "multi, comma"]
+ 8: ["North", "Widget", "0", "1.25", "none sold"]
+ 9: ["West", "Gadget", "x", "9.75", "bad units"]
+error: line 9: bad units "x"
+debug: BadNumber { line: 9, field: "units", value: "x" }
+region  |    n| units|   revenue|     avg
+-----------------------------------------
+East    |    2|     5|    402.46|   80.49
+North   |    3|    17|     93.25|    5.49
+South   |    2|    15|     45.00|    3.00
+total   |                  540.71
+DOOHICKEY       mean=99.99 max=99.990 n=1
+GADGET          mean=9.88 max=10.000 n=2
+WIDGET          mean=1.25 max=1.250 n=1
+WIDGET, LARGE   mean=2.50 max=2.500 n=2
+best sale: Sale { region: "East", product: "Doohickey", units: 4, price: 99.99 }
