@@ -689,6 +689,9 @@ pub mod iter {
         type Item = T;
         fn next(&mut self) -> Option<T> { crate::intrinsics::lazy_next(self) }
     }
+    impl<T: Clone> Clone for Lazy<T> {
+        fn clone(&self) -> Lazy<T>;
+    }
     impl<T> Lazy<T> {
         pub fn next_back(&mut self) -> Option<T> { crate::intrinsics::lazy_next_back(self) }
         pub fn nth_back(&mut self, n: usize) -> Option<T> {
@@ -1172,7 +1175,6 @@ pub mod vec {
         pub fn swap_remove(&mut self, index: usize) -> T;
         pub fn append(&mut self, other: &mut Vec<T>);
         pub fn extend_from_slice(&mut self, other: &[T]) where T: Clone;
-        pub fn extend<I: IntoIterator>(&mut self, iter: I);
         pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F);
         pub fn retain_mut<F: FnMut(&mut T) -> bool>(&mut self, f: F);
         pub fn dedup(&mut self) where T: PartialEq;
@@ -1192,7 +1194,7 @@ pub mod vec {
             crate::intrinsics::lazy_elements(removed)
         }
         pub fn from_elem(elem: T, n: usize) -> Vec<T> where T: Clone { vec![elem; n] }
-        pub fn from_iter<I: IntoIterator>(iter: I) -> Vec<T> {
+        pub fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Vec<T> {
             let mut items = Vec::new();
             items.extend(iter);
             items
@@ -2900,7 +2902,7 @@ pub mod collections {
         pub fn rotate_left(&mut self, n: usize) { self.items.rotate_left(n) }
         pub fn rotate_right(&mut self, n: usize) { self.items.rotate_right(n) }
         pub fn make_contiguous(&mut self) -> &mut [T] { &mut self.items[..] }
-        pub fn extend<I: IntoIterator>(&mut self, iter: I) { self.items.extend(iter) }
+        pub fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) { self.items.extend(iter) }
         pub fn iter(&self) -> Lazy<&T> { crate::intrinsics::lazy_elements(&self.items) }
         pub fn iter_mut(&mut self) -> Lazy<&mut T> { crate::intrinsics::lazy_elements(&mut self.items) }
         pub fn drain<R: RangeBounds>(&mut self, range: R) -> Lazy<T> { self.items.drain(range) }
@@ -4148,7 +4150,7 @@ pub mod future {
     }
     pub trait IntoFuture {
         type Output;
-        type IntoFuture: Future;
+        type IntoFuture: Future<Output = Self::Output>;
         fn into_future(self) -> Self::IntoFuture;
     }
     impl<F: Future> IntoFuture for F {
@@ -6291,9 +6293,9 @@ pub mod net {
         fn from(pair: (I, u16)) -> SocketAddr { SocketAddr::new(pair.0.into(), pair.1) }
     }
 
-    // Every implementation yields a vector iterator, so the trait names it instead of an Iter type.
     pub trait ToSocketAddrs {
-        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>>;
+        type Iter: Iterator<Item = SocketAddr>;
+        fn to_socket_addrs(&self) -> io::Result<Self::Iter>;
     }
     fn resolve(host: &str, port: u16) -> io::Result<crate::vec::IntoIter<SocketAddr>> {
         if let Ok(ip) = host.parse::<IpAddr>() {
@@ -6306,12 +6308,15 @@ pub mod net {
         Ok(found.into_iter())
     }
     impl ToSocketAddrs for SocketAddr {
+        type Iter = crate::vec::IntoIter<SocketAddr>;
         fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { Ok(vec![*self].into_iter()) }
     }
     impl ToSocketAddrs for SocketAddrV4 {
+        type Iter = crate::vec::IntoIter<SocketAddr>;
         fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { Ok(vec![SocketAddr::V4(*self)].into_iter()) }
     }
     impl ToSocketAddrs for str {
+        type Iter = crate::vec::IntoIter<SocketAddr>;
         fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> {
             if let Ok(address) = self.parse::<SocketAddr>() {
                 return Ok(vec![address].into_iter());
@@ -6326,27 +6331,34 @@ pub mod net {
         }
     }
     impl ToSocketAddrs for &str {
+        type Iter = crate::vec::IntoIter<SocketAddr>;
         fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { (**self).to_socket_addrs() }
     }
     impl ToSocketAddrs for String {
+        type Iter = crate::vec::IntoIter<SocketAddr>;
         fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { self.as_str().to_socket_addrs() }
     }
     impl ToSocketAddrs for (&str, u16) {
+        type Iter = crate::vec::IntoIter<SocketAddr>;
         fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { resolve(self.0, self.1) }
     }
     impl ToSocketAddrs for (String, u16) {
+        type Iter = crate::vec::IntoIter<SocketAddr>;
         fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { resolve(&self.0, self.1) }
     }
     impl ToSocketAddrs for (IpAddr, u16) {
+        type Iter = crate::vec::IntoIter<SocketAddr>;
         fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { Ok(vec![SocketAddr::new(self.0, self.1)].into_iter()) }
     }
     impl ToSocketAddrs for (Ipv4Addr, u16) {
+        type Iter = crate::vec::IntoIter<SocketAddr>;
         fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> {
             Ok(vec![SocketAddr::new(IpAddr::V4(self.0), self.1)].into_iter())
         }
     }
     impl<T: ToSocketAddrs + ?Sized> ToSocketAddrs for &T {
-        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { (**self).to_socket_addrs() }
+        type Iter = T::Iter;
+        fn to_socket_addrs(&self) -> io::Result<T::Iter> { (**self).to_socket_addrs() }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6923,6 +6935,8 @@ pub mod num_nonzero {
     macro_rules! nonzero {
         ($t:ty) => {
             impl NonZero<$t> {
+                pub const MAX: NonZero<$t> = NonZero(<$t>::MAX);
+                pub const BITS: u32 = <$t>::BITS;
                 pub fn leading_zeros(self) -> u32 { self.0.leading_zeros() }
                 pub fn trailing_zeros(self) -> u32 { self.0.trailing_zeros() }
                 pub fn count_ones(self) -> NonZero<u32> { NonZero(self.0.count_ones()) }
@@ -6949,6 +6963,7 @@ pub mod num_nonzero {
     macro_rules! nonzero_unsigned {
         ($t:ty) => {
             impl NonZero<$t> {
+                pub const MIN: NonZero<$t> = NonZero(1);
                 pub fn checked_add(self, other: $t) -> Option<NonZero<$t>> {
                     match self.0.checked_add(other) { Some(value) => Some(NonZero(value)), None => None }
                 }
@@ -6962,6 +6977,7 @@ pub mod num_nonzero {
     macro_rules! nonzero_signed {
         ($t:ty) => {
             impl NonZero<$t> {
+                pub const MIN: NonZero<$t> = NonZero(<$t>::MIN);
                 pub fn abs(self) -> NonZero<$t> { NonZero(self.0.abs()) }
                 pub fn checked_abs(self) -> Option<NonZero<$t>> {
                     match self.0.checked_abs() { Some(value) => Some(NonZero(value)), None => None }

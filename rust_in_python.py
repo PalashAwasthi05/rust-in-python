@@ -873,7 +873,7 @@ class MacroExpander:
                 word = parser.advance()
                 if not is_identifier(word.text):
                     return False
-                parser.expression_path(word)
+                parser.expression_path(word)[:2]
             elif fragment == "meta":
                 parser.expression_path(parser.identifier())
                 if parser.accept("="):
@@ -3344,6 +3344,8 @@ class LifetimeArgument:
 class AssociatedDeclaration:
     parameters: tuple
     bounds: set
+    bindings: dict = field(default_factory=dict)
+    where_bounds: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -3797,8 +3799,10 @@ class Program:
             matches = [self.traits[name] for name in self.trait_closure({annotation.trait})
                        if name in self.traits and annotation.item in self.traits[name].associated]
             return matches[0] if len(matches) == 1 else None
-        if isinstance(annotation.owner, (TypeParameter, OpaqueType)):
-            bounds = self.trait_closure(annotation.owner.bounds)
+        if isinstance(annotation.owner, (TypeParameter, OpaqueType)) or (
+                isinstance(annotation.owner, AssociatedType) and self.normalize(annotation.owner) == annotation.owner):
+            bounds = self.trait_closure(annotation.owner.bounds if not isinstance(annotation.owner, AssociatedType)
+                                        else self.projection_bounds(annotation.owner))
             matches = [trait for name, trait in self.traits.items()
                        if name in bounds and annotation.item in trait.associated]
             if len(matches) == 1:
@@ -3843,6 +3847,13 @@ class Program:
         if isinstance(annotation, SliceType):
             return SliceType(self.pin_projections(annotation.element))
         return annotation
+
+    def projection_bounds(self, annotation):
+        declared = set(PROJECTION_BOUNDS.get((id(annotation.owner), annotation.item), ()))
+        declaration = self.projection_trait(annotation)
+        if declaration is not None:
+            declared |= declaration.associated[annotation.item].bounds
+        return declared
 
     def associated_trait(self, bound, item):
         matches = [self.traits[name] for name in self.trait_closure({bound})
@@ -3916,6 +3927,12 @@ class Program:
                     bindings = owner.bindings
                 elif isinstance(owner, TypeParameter):
                     bindings = (*owner.associated_bindings.items(), *self.supertrait_bindings(owner))
+                elif isinstance(owner, AssociatedType) and (declaring := self.projection_trait(owner)) is not None:
+                    # A declaration like 'type Iter: Iterator<Item = SocketAddr>' binds its projections.
+                    arguments = {declaring.self_type: owner.owner,
+                                 **dict(zip(declaring.parameters, owner.trait_arguments))}
+                    bindings = tuple((binding, substitute(kind, arguments))
+                                     for binding, kind in declaring.associated[owner.item].bindings.items())
                 else:
                     bindings = ()
                 for binding, kind in bindings:
@@ -4261,13 +4278,7 @@ class Program:
             normalized = self.normalize(annotation)
             if not isinstance(normalized, AssociatedType):
                 return self.implements(normalized, trait, assumed, seen=seen)
-            declared = PROJECTION_BOUNDS.get((id(normalized.owner), normalized.item), ())
-            if trait in self.trait_closure(declared):
-                return True
-            declaration = self.projection_trait(normalized)
-            return bool(declaration and trait in self.trait_closure(
-                declaration.associated[normalized.item].bounds
-            ))
+            return trait in self.trait_closure(self.projection_bounds(normalized))
         if isinstance(annotation, (TypeParameter, OpaqueType)):
             if annotation in assumed or trait in self.trait_closure(annotation.bounds):
                 return True
@@ -5001,9 +5012,10 @@ class Parser:
                 self.type_parameters = outer | parameters
                 ordered = (*map(LifetimeArgument, lifetimes), *parameters.values())
                 if declaration:
-                    bounds = self.trait_bounds() if self.accept(":") else set()
-                    self.associated_where(lifetimes)
-                    associated[name.text] = AssociatedDeclaration(ordered, bounds)
+                    bindings = {}
+                    bounds = self.trait_bounds(bindings=bindings, signature=lifetimes) if self.accept(":") else set()
+                    associated[name.text] = AssociatedDeclaration(ordered, bounds, bindings,
+                                                                  self.associated_where(lifetimes))
                 else:
                     self.associated_where(lifetimes)
                     self.expect("=")
@@ -5078,9 +5090,18 @@ class Parser:
                 break
 
     def associated_where(self, lifetimes):
+        where_bounds = []
         if not self.accept("where"):
-            return
+            return ()
         while self.current.text not in {";", "="}:
+            if self.peek() == "::" or not is_lifetime(self.peek(1)):
+                # Trait bounds such as 'where Self::Key: Debug' must hold wherever the projection is named.
+                kind = self.type_name(signature=lifetimes)
+                self.expect(":")
+                where_bounds.append((kind, frozenset(self.trait_bounds(bindings={}, signature=lifetimes))))
+                if not self.accept(","):
+                    break
+                continue
             owner = self.advance()
             if owner.text != "Self" and owner.text not in self.type_parameters:
                 raise owner.error("associated lifetime bounds require Self or a type parameter")
@@ -5090,6 +5111,7 @@ class Parser:
                     raise bound.error(f"undeclared lifetime {bound.text}")
             if not self.accept(","):
                 break
+        return tuple(where_bounds)
 
     def generic_parameters(self):
         lifetimes = {}
@@ -5860,9 +5882,14 @@ class Parser:
                 return Expr("name", path, type_arguments=arguments)
             self.expect("::")
             member = self.identifier()
+            owner, trait = self.self_type, self.current_trait
+            while self.current.text == "::" and is_identifier(self.peek()):
+                # 'Self::Item::default()' calls through the projection 'Self::Item'.
+                self.advance()
+                owner, trait, member = AssociatedType(owner, member.text, trait), None, self.identifier()
             if self.current.text == "(":
-                return Expr("call", member, self.arguments(), qualified=(self.self_type, self.current_trait))
-            return Expr("name", member, qualified=(self.self_type, self.current_trait))
+                return Expr("call", member, self.arguments(), qualified=(owner, trait))
+            return Expr("name", member, qualified=(owner, trait))
         if is_lifetime(word):
             token = self.lifetime_token(token)
             if token.text in {"'static", "'_"}:
@@ -5999,7 +6026,12 @@ class Parser:
                 self.skip_group()
                 return Expr("literal", token, ("i32", 0))
             local = token if self.current.text != "::" else None
-            path, type_arguments = self.expression_path(token, allow_record=allow_record)
+            path, type_arguments, alias = self.expression_path(token, allow_record=allow_record)
+            if alias is not None and not (allow_record and self.current.text == "{"):
+                owner, member = alias
+                if self.current.text == "(":
+                    return Expr("call", member, self.arguments(), type_arguments=type_arguments, qualified=(owner, None))
+                return Expr("name", member, type_arguments=type_arguments, qualified=(owner, None))
             if path.text in SCALAR_CONSTANTS:
                 return Expr("literal", path, SCALAR_CONSTANTS[path.text])
             if path.text in {f"{EXIT_CODE}::SUCCESS", f"{EXIT_CODE}::FAILURE"}:
@@ -6019,10 +6051,20 @@ class Parser:
                 path, type_arguments = self.alias_record_path(path, type_arguments)
                 return Expr("record", path, self.record_fields(self.expression, "name"),
                             type_arguments=type_arguments)
+            owner, separator, member = path.text.partition("::")
+            if separator and owner in self.type_parameters and "::" in member:
+                # 'T::Item::default()' calls through the projection 'T::Item'.
+                *items, member = member.split("::")
+                owner = self.type_parameters[owner]
+                for item in items:
+                    owner = AssociatedType(owner, item)
+                if self.current.text == "(":
+                    return Expr("call", replace(path, text=member), self.arguments(), type_arguments=type_arguments,
+                                qualified=(owner, None))
+                return Expr("name", replace(path, text=member), qualified=(owner, None))
             if self.current.text == "(":
                 return Expr("call", path, self.arguments(), type_arguments=type_arguments,
                             local_callee=local)
-            owner, separator, member = path.text.partition("::")
             if separator and owner in self.type_parameters:
                 return Expr("name", replace(path, text=member), qualified=(self.type_parameters[owner], None))
             return Expr("name", path, type_arguments=type_arguments)
@@ -6109,10 +6151,27 @@ class Parser:
                 member = self.advance() if self.current.text == "super" else self.identifier()
                 parts.append(member.text)
         if parts[0] in self.type_parameters and len(parts) > 1:
-            return replace(token, text="::".join(parts)), arguments
+            return replace(token, text="::".join(parts)), arguments, None
         starts_constructor = self.current.text == "(" or (allow_record and self.current.text == "{")
         path = self.qualified_token(token, parts, bare=not starts_constructor and arguments is None)
-        return path, arguments
+        alias = None
+        if len(parts) > 1 and self.modules:
+            # 'type IntW = Wrapper<i32>; IntW::new()' calls on the aliased type with its arguments.
+            name = self.qualified_token(token, parts[:-1], type_name=True).text
+            target = self.modules.type_aliases.get(name) if name in self.modules.alias_names else None
+            head = type_head(target.target) if target is not None else None
+            variants = self.modules.enum_variants.get(head) or {OPTION: ("Some", "None"), RESULT: ("Ok", "Err")}.get(head, ())
+            if target is not None and parts[-1] in variants and (
+                    arguments is None or len(arguments) == len(target.parameters)):
+                specialized = target.specialize(arguments or (None,) * len(target.parameters), token)
+                arguments = specialized.arguments if isinstance(specialized, AppliedType) else arguments
+            elif target is not None and not (isinstance(target.target, str) and not target.parameters) and (
+                    parts[-1] not in variants):
+                given = arguments if arguments is not None and len(arguments) == len(target.parameters) else None
+                owner = target.specialize(given or (None,) * len(target.parameters), token)
+                alias = owner, replace(token, text=parts[-1])
+                arguments = None if given else arguments
+        return path, arguments, alias
 
     def type_arguments(self, *, lifetimes=False):
         arguments = []
@@ -6529,7 +6588,7 @@ class Parser:
         ) and not (self.fragment and token.text == "Self" and self.current.text == "::"):
             raise token.error("expected a pattern")
         else:
-            path, type_arguments = self.expression_path(token)
+            path, type_arguments, _ = self.expression_path(token)
         if path.text in SCALAR_CONSTANTS:
             return Expr("literal", path, SCALAR_CONSTANTS[path.text])
         if path.text in self.constants:
@@ -8073,6 +8132,16 @@ class Checker:
                     raise impl.token.error("associated reference types require a lifetime parameter")
                 for bound in sorted(declaration.bounds):
                     self.obligation(kind, bound, impl.token)
+                for binding, expected in declaration.bindings.items():
+                    if binding.item in {CALL_ITEM, ARGS_ITEM}:
+                        continue
+                    expected = substitute(expected, {trait.self_type: impl.target, **dict(zip(
+                        trait.parameters, self.program.trait_arguments(impl.trait, impl.trait_arguments, impl.target)))})
+                    if (isinstance(expected, AssociatedType) and expected.owner == impl.target
+                            and expected.trait in {None, impl.trait} and expected.item in impl.associated):
+                        expected = impl.associated[expected.item].body
+                    self.require(self.resolve(AssociatedType(kind, binding.item, binding.bound, binding.arguments)),
+                                 self.resolve(expected), impl.token)
             for name in impl.methods.keys() - trait.methods.keys():
                 raise impl.methods[name].name.error(f"{name!r} is not a method of {impl.trait}")
             for name, required in trait.methods.items():
@@ -8451,17 +8520,22 @@ class Checker:
                     pass
         remaining_equalities = self.solve_associated_equalities(self.associated_equalities)
         for annotation, trait, token in self.obligations:
-            # (host, 80) meeting a (&str, u16) impl: a literal settles on the one impl that fits.
+            # (host, 80) meeting a (&str, u16) impl: a literal settles on the one impl that fits, and
+            # 'Vec<_>: Write' settles on 'impl Write for Vec<u8>' as rustc's impl selection does.
             annotation = self.resolve(annotation)
-            if not any(isinstance(part, TypeVariable) and part.integer_literal for part in type_leaves(annotation)):
+            literal = any(isinstance(part, TypeVariable) and part.integer_literal for part in type_leaves(annotation))
+            if not literal and (isinstance(annotation, TypeVariable) or trait in TRAIT_MODULES or not any(
+                    isinstance(part, TypeVariable) for part in type_leaves(annotation))):
                 continue
-            targets = [impl.target for impl in self.program.impls if impl.trait == trait
-                       and may_match_types(impl.target, annotation, impl.parameters)]
-            if len(targets) == 1 and not any(isinstance(part, TypeParameter) for part in type_leaves(targets[0])):
-                try:
-                    self.require(annotation, targets[0], token)
-                except RustError:
-                    pass
+            impls = [impl for impl in self.program.impls if impl.trait == trait
+                     and may_match_types(impl.target, annotation, impl.parameters)]
+            if len(impls) != 1 or literal and any(isinstance(part, TypeParameter) for part in type_leaves(impls[0].target)):
+                continue
+            arguments = self.specialize(impls[0].parameters, None, token, callables=False, requirements=False)
+            try:
+                self.require(annotation, substitute(impls[0].target, arguments), token)
+            except RustError:
+                pass
         for annotation, value, token in self.integer_literals:
             resolved = self.resolve(annotation)
             if isinstance(resolved, TypeVariable):
@@ -8796,6 +8870,9 @@ class Checker:
                 raise token.error(f"unknown or ambiguous associated type {annotation}")
             self.obligation(annotation.owner, trait.name.text, token)
             self.check_associated_arguments(trait, annotation.item, annotation.arguments, token)
+            for kind, bounds in trait.associated[annotation.item].where_bounds:
+                for bound in sorted(bounds):
+                    self.obligation(substitute(kind, {trait.self_type: annotation.owner}), bound, token)
             return
         if isinstance(annotation, ReferenceType):
             if annotation.inner == "str":
@@ -10570,6 +10647,7 @@ class Checker:
                 return self.indirect_type(expr, scope, expected, local.value)
         if expr.qualified:
             owner, trait = expr.qualified
+            owner = self.fill_holes(owner, token)
             if owner == "str" or isinstance(owner, (SliceType, DynType)):
                 self.check_type(ReferenceType(owner, False), token)
             else:
@@ -10995,6 +11073,18 @@ class Checker:
                 for parameter, argument in zip(self.program.type_parameters[base.name], base.arguments):
                     if not parameter.const_type:
                         self.obligation(argument, trait.name.text, expr.token)
+        if not candidates and isinstance(base, AppliedType) and any(
+                isinstance(self.resolve(part), TypeVariable) for part in type_leaves(base)):
+            # 'Cursor::new(Vec::new())' used as a writer: the only impl that can match fixes the open arguments.
+            fitting = [impl for impl in self.program.impls
+                       if impl.trait in self.program.traits and name in self.program.traits[impl.trait].methods
+                       and self.has_receiver(self.program.traits[impl.trait].methods[name])
+                       and may_match_types(impl.target, base, impl.parameters)
+                       and self.trait_available(base, impl.trait, expr.token)]
+            if len(fitting) == 1:
+                arguments = self.specialize(fitting[0].parameters, None, expr.token, callables=False)
+                self.require(base, substitute(fitting[0].target, arguments), expr.token)
+                return self.method_type(expr, scope, expected)
         receiver = base
         if not candidates and is_box(base):
             pointee = base.arguments[0]
@@ -11623,9 +11713,16 @@ class Checker:
                     return result
                 except RustError:
                     pass
+            parameters = self.program.type_parameters.get(owner, ())
+            if candidates and parameters and expr.type_arguments is not None and (
+                    len(expr.type_arguments) == len(parameters)):
+                # 'NonZero::<u16>::MAX' picks the impl for the named arguments.
+                named = self.fill_holes(AppliedType(owner, tuple(expr.type_arguments)), expr.token)
+                expr.type_arguments = None
+                return self.call_on_type(expr, scope, expected, named, name)
             if not candidates and owner in self.program.type_parameters:
                 arguments = []
-                for parameter in self.program.type_parameters[owner]:
+                for parameter in parameters:
                     variable = TypeVariable(parameter.name, expr.token, parameter.const_type)
                     self.variables.append(variable)
                     arguments.append(variable)
@@ -11675,6 +11772,14 @@ class Checker:
             if trait and name in trait.methods:
                 method = trait.methods[name]
                 return None if method.associated_const else len(method.params)
+            if isinstance(owner_type, AssociatedType):
+                owner_type = self.resolve(owner_type)
+            if isinstance(owner_type, AssociatedType):
+                for bound in self.program.trait_closure(self.program.projection_bounds(owner_type)):
+                    trait = self.program.traits.get(bound)
+                    if trait and name in trait.methods:
+                        method = trait.methods[name]
+                        return None if method.associated_const else len(method.params)
             owner = owner_type.name if isinstance(owner_type, (AppliedType, TypeParameter)) else owner_type
         trait = self.program.traits.get(owner)
         if trait and name in trait.methods:
@@ -11703,6 +11808,7 @@ class Checker:
     def constant_type(self, expr, scope, expected):
         if expr.qualified:
             owner, trait = expr.qualified
+            owner = self.fill_holes(owner, expr.token)
             self.check_type(owner, expr.token)
             if trait:
                 return self.trait_call(expr, scope, expected, owner, trait, expr.token.text)
@@ -17061,6 +17167,11 @@ INTRINSICS["collect_exact"] = rust_iter_collect
 @intrinsic
 def rust_lazy_next(interpreter, result, address):
     return interpreter.iterator_next(address, result)
+
+
+@intrinsic
+def Lazy__clone(interpreter, result, address):
+    return interpreter.clone_value(address.read())
 
 
 @intrinsic
