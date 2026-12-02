@@ -48,6 +48,9 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - Same-block reference reassignment and deferred initialization of reference bindings
 - Reassigned references, `Option<&T>` locals, and `split_at_mut` halves tracked flow by flow, so each holds only the borrow it was last given
 - Borrows stored in containers, like `refs.push(&mut x)` or a `HashMap<&str, _>` key, held for as long as the container is used
+- Borrows stored in tuples, arrays, `Some(&mut x)`, and the program's own structs and enums with reference fields, held for as long as the local holding them is used, including when it is passed on or returned
+- Calls like `Option<&T>::copied` and `cloned` that strip a borrowed reference end that borrow, so `peekable.peek().copied()` leaves the iterator free
+- `'static` bounds on type parameters, so `thread::spawn` rejects closures that borrow or move references to locals while `thread::scope` accepts them
 - Calls to `unsafe fn` checked for an enclosing `unsafe` block or function
 - Immutable `'static` references in records, tuples, arrays, and supported generic values
 - Reference returns, lifetime elision, named lifetime bounds, and immutable `'static` references
@@ -74,7 +77,8 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - Inline and file-backed modules, grouped and glob imports, re-exports, and module visibility
 - Unicode and raw identifiers, NFC normalization, and edition-aware raw lifetimes
 - Prelude `Option` and `Result`, `?` propagation, and selected assertion and matching macros
-- Program termination with `Result`, `ExitCode`, custom `Termination` implementations, and `process::exit`
+- Program termination with `Result`, `ExitCode`, custom `Termination` implementations, `process::exit`, and `process::abort`
+- Panics caught with `panic::catch_unwind`, rethrown with `resume_unwind` or raised with `panic_any`, whose `Box<dyn Any + Send>` payload downcasts to `&str`, `String`, or the value given, and custom panic hooks
 - Function pointers, indirect calls, and closures with shared, mutable, and explicit move captures, including references
 - Signed and unsigned integer widths, inferred numeric bindings, casts and ranges, Unicode `char`, raw strings, byte strings, `bool`, and `()`
 - Owned `String` values with concatenation and UTF-8-aware lengths and mutation
@@ -104,9 +108,11 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - Slice and `Vec` methods including sorting, binary search, `windows`, `chunks`, `dedup`, `retain`, `drain`, `split_at_mut`, and `join`
 - `str`, `String`, and `char` methods with Rust's UTF-8 byte offsets and patterns that can be a char, a string, a char set, or a closure
 - Integer and float methods with Rust's overflow, wrapping, saturating, and rounding rules
-- `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `VecDeque`, and `BinaryHeap`, with the entry API
-- `Rc`, `Weak`, `RefCell`, `Cell`, `Mutex`, `RwLock`, and atomics
-- `thread::spawn` and `mpsc` channels, `std::io` for stdin and stdout, `std::env`, and `std::time`
+- `std::num` with `NonZero<T>` and its `NonZeroU8` to `NonZeroIsize` aliases, `Wrapping`, `Saturating`, and the parse and conversion errors with `IntErrorKind`
+- `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `VecDeque`, `LinkedList`, and `BinaryHeap`, with the entry API
+- `Rc`, `Weak`, `RefCell`, `Cell`, `Mutex`, `RwLock`, `Condvar`, `Barrier`, `Once`, `OnceLock`, `LazyLock`, and atomics
+- `thread::spawn`, `thread::scope`, and `mpsc` channels, `std::io` for stdin and stdout, `std::env`, and `std::time`
+- `std::panic` with `catch_unwind`, `resume_unwind`, `panic_any`, `set_hook`, `take_hook`, `PanicHookInfo`, `Location`, and `AssertUnwindSafe`
 
 ## Match something
 
@@ -299,7 +305,7 @@ This is a tree-walking interpreter, so it is slow. A program that does a few mil
 
 The move checker tracks record and tuple-struct fields separately and treats enum payloads as a single storage location. Function signatures can tie reference returns, including string slices, to input lifetimes, and at calls the borrow checker uses those declared input regions, including bounds between lifetimes.
 
-The borrow checker is strict where it can trace a reference and permissive where it cannot. References stored inside tuples, vectors, structs, and maps, references returned without a traceable input, references produced by closures, and the results of interior mutability like `RefCell::borrow_mut` are not tracked. Programs that rustc accepts run. Some programs that rustc rejects for those reasons also run.
+The borrow checker is strict where it can trace a reference and permissive where it cannot. References stored in tuples, arrays, vectors, maps, and the program's own structs and enums are held by the local that stores them. References destructured out of a tuple built in the same `let`, a struct result tied to a named lifetime the struct type no longer shows, references returned without a traceable input, references produced by closures, and borrows held by standard library types such as iterators and lock guards are not tracked. `RefCell` checks its borrows at runtime and panics on a conflict, as in Rust. Programs that rustc accepts run. Some programs that rustc rejects for those reasons also run.
 
 Generic bodies are checked against their declared trait bounds. Const parameters support integer widths, `bool`, and `char`. Dependent const expressions cover checked arithmetic and comparisons with structural matching, plus Rust's unit-array bound syntax. Recursion and mutation in constant evaluation remain open.
 
@@ -307,4 +313,4 @@ Trait objects support shared and mutable references, `Box`, and `Rc`. Generic as
 
 Declarative macros preserve definition-site local bindings and labels, caller-supplied tokens, and fragment opacity. Textual inheritance, `#[macro_use]` modules, `#[macro_export(local_inner_macros)]`, crate-root paths, and macro re-exports work within a crate. Python diagnostics for source files point to the original file and use the invocation location for generated macro tokens. The optional host supports compiled cross-crate macro expansion and generated local bindings.
 
-Threads run one at a time: `thread::spawn` runs its closure to completion before returning, which is one valid schedule but deadlocks on programs that need two threads to make progress together. `HashMap` and `HashSet` iterate in insertion order, which rustc never promises, so output that prints them unsorted can differ from a compiled run. `RefCell` does not panic on conflicting borrows. File and network IO, processes, `async`, procedural derive macros other than the built-in derives, Cargo integration, and native code generation are not implemented.
+Threads are green threads that run one at a time. A spawned thread starts at once, and the scheduler switches threads when one blocks on a lock, channel, condition variable, barrier, or join, when one yields or sleeps, and after a time slice of loop iterations, so a thread spinning on an atomic another thread sets still finishes. Every run takes the same schedule, so programs whose output rustc fixes print the same output, while output that depends on timing shows one valid interleaving. `HashMap` and `HashSet` iterate in insertion order, which rustc never promises, so output that prints them unsorted can differ from a compiled run. Associated constants on `NonZero` types, such as `NonZeroU8::MAX`, are not available. File and network IO, processes other than `exit` and `abort`, `async`, procedural derive macros other than the built-in derives, Cargo integration, and native code generation are not implemented.

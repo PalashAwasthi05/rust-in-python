@@ -3762,20 +3762,13 @@ pub mod thread {
 
     pub type Result<T> = crate::result::Result<T, Box<dyn crate::any::Any + Send + 'static>>;
 
-    struct Panicked;
-    impl crate::any::Any for Panicked {}
     impl fmt::Debug for Box<dyn crate::any::Any> {
         fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("Any { .. }") }
     }
 
     pub struct JoinHandle<T> { id: usize, name: Option<String>, marker: PhantomData<T> }
     impl<T> JoinHandle<T> {
-        pub fn join(self) -> Result<T> {
-            match crate::green::green_join::<T>(self.id) {
-                Some(value) => Ok(value),
-                None => Err(Box::new(Panicked)),
-            }
-        }
+        pub fn join(self) -> Result<T> { crate::green::green_join::<T>(self.id) }
         pub fn is_finished(&self) -> bool { crate::green::green_finished(self.id) }
         pub fn thread(&self) -> Thread { Thread { id: self.id as u64, name: self.name.clone() } }
     }
@@ -3833,12 +3826,7 @@ pub mod thread {
     pub struct Scope { threads: RefCell<Vec<usize>> }
     pub struct ScopedJoinHandle<T> { id: usize, marker: PhantomData<T> }
     impl<T> ScopedJoinHandle<T> {
-        pub fn join(self) -> Result<T> {
-            match crate::green::green_join::<T>(self.id) {
-                Some(value) => Ok(value),
-                None => Err(Box::new(Panicked)),
-            }
-        }
+        pub fn join(self) -> Result<T> { crate::green::green_join::<T>(self.id) }
         pub fn is_finished(&self) -> bool { crate::green::green_finished(self.id) }
         pub fn thread(&self) -> Thread { Thread { id: self.id as u64, name: None } }
     }
@@ -3924,6 +3912,107 @@ pub mod any {
         pub fn is<T>(&self) -> bool { any_downcast::<T>(self).is_some() }
         pub fn downcast_ref<T>(&self) -> Option<&T> { any_downcast::<T>(self) }
         pub fn downcast_mut<T>(&mut self) -> Option<&mut T> { any_downcast_mut::<T>(self) }
+    }
+}
+
+pub mod panic {
+    use crate::any::Any;
+    use crate::fmt;
+
+    pub trait UnwindSafe {}
+    impl<T: ?Sized> UnwindSafe for T {}
+    pub trait RefUnwindSafe {}
+    impl<T: ?Sized> RefUnwindSafe for T {}
+
+    pub struct AssertUnwindSafe<T>(pub T);
+    impl<T> crate::ops::Deref for AssertUnwindSafe<T> {
+        type Target = T;
+        fn deref(&self) -> &T { &self.0 }
+    }
+    impl<T> crate::ops::DerefMut for AssertUnwindSafe<T> {
+        fn deref_mut(&mut self) -> &mut T { &mut self.0 }
+    }
+    impl<T: fmt::Debug> fmt::Debug for AssertUnwindSafe<T> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.debug_tuple("AssertUnwindSafe").field(&self.0).finish() }
+    }
+
+    // What catch_unwind runs: a closure, or one wrapped in AssertUnwindSafe.
+    pub trait UnwindCall {
+        type Output;
+        fn call_unwind(self) -> Self::Output;
+    }
+    impl<R, F: FnOnce() -> R> UnwindCall for F {
+        type Output = R;
+        fn call_unwind(self) -> R { self() }
+    }
+    impl<R, F: FnOnce() -> R> UnwindCall for AssertUnwindSafe<F> {
+        type Output = R;
+        fn call_unwind(self) -> R { (self.0)() }
+    }
+
+    pub fn catch_unwind<F: UnwindCall>(f: F) -> Result<F::Output, Box<dyn Any + Send + 'static>> {
+        crate::green::panic_catch(move || f.call_unwind())
+    }
+    pub fn resume_unwind(payload: Box<dyn Any + Send>) -> ! { crate::green::panic_raise(payload, true) }
+    pub fn panic_any<M: 'static + Any + Send>(msg: M) -> ! { crate::green::panic_raise(Box::new(msg), false) }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub struct Location<'a> { file: &'a str, line: u32, col: u32 }
+    impl<'a> Location<'a> {
+        pub fn file(&self) -> &'a str { self.file }
+        pub fn line(&self) -> u32 { self.line }
+        pub fn column(&self) -> u32 { self.col }
+    }
+    impl<'a> fmt::Display for Location<'a> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "{}:{}:{}", self.file, self.line, self.col) }
+    }
+
+    pub struct PanicHookInfo<'a> { payload: &'a (dyn Any + Send), location: Location<'a> }
+    pub type PanicInfo<'a> = PanicHookInfo<'a>;
+    impl<'a> PanicHookInfo<'a> {
+        pub fn payload(&self) -> &(dyn Any + Send) { self.payload }
+        pub fn location(&self) -> Option<&Location<'_>> { Some(&self.location) }
+        pub fn payload_as_str(&self) -> Option<&str> {
+            if let Some(text) = self.payload.downcast_ref::<&str>() {
+                Some(*text)
+            } else if let Some(text) = self.payload.downcast_ref::<String>() {
+                Some(text.as_str())
+            } else {
+                None
+            }
+        }
+    }
+    impl<'a> fmt::Display for PanicHookInfo<'a> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "panicked at {}", self.location)?;
+            match self.payload_as_str() {
+                Some(message) => write!(f, ":\n{}", message),
+                None => Ok(()),
+            }
+        }
+    }
+    impl<'a> fmt::Debug for PanicHookInfo<'a> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.debug_struct("PanicHookInfo").field("payload", &self.payload).field("location", &self.location).finish()
+        }
+    }
+
+    pub fn set_hook(hook: Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>) {
+        crate::green::panic_swap_hook(Some(hook));
+    }
+    pub fn take_hook() -> Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static> {
+        match crate::green::panic_swap_hook(None) {
+            Some(hook) => hook,
+            None => Box::new(default_hook),
+        }
+    }
+    fn default_hook(info: &PanicHookInfo<'_>) {
+        let name = crate::thread::current().name().unwrap_or("<unnamed>").to_string();
+        eprintln!("\nthread '{}' {}", name, info);
+    }
+    // The interpreter calls this on a panic while a hook is set.
+    fn call_hook(hook: &Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>, payload: Box<dyn Any + Send>, file: &str, line: u32, col: u32) {
+        hook(&PanicHookInfo { payload: &*payload, location: Location { file: file, line: line, col: col } });
     }
 }
 
@@ -4390,7 +4479,7 @@ pub mod hint {
 // Scheduler hooks behind std::thread and std::sync, implemented in rust_in_python.py.
 pub mod green {
     pub fn green_spawn<F, T>(f: F, name: String, named: bool) -> usize;
-    pub fn green_join<T>(id: usize) -> Option<T>;
+    pub fn green_join<T>(id: usize) -> Result<T, Box<dyn crate::any::Any + Send + 'static>>;
     pub fn green_wait(id: usize) -> bool;
     pub fn green_finished(id: usize) -> bool;
     pub fn green_block() -> bool;
@@ -4400,4 +4489,7 @@ pub mod green {
     pub fn green_current_name() -> Option<String>;
     pub fn green_sleep(nanos: u128);
     pub fn green_local<T>(key: &crate::thread::LocalKey<T>) -> &T;
+    pub fn panic_catch<R, F: FnOnce() -> R>(f: F) -> Result<R, Box<dyn crate::any::Any + Send + 'static>>;
+    pub fn panic_raise(payload: Box<dyn crate::any::Any + Send>, resumed: bool) -> !;
+    pub fn panic_swap_hook<H>(hook: Option<H>) -> Option<H>;
 }

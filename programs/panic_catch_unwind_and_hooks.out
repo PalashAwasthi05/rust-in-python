@@ -1,0 +1,14 @@
+-6
+Ok(5)
+str: division by zero
+str: bad value 42
+custom: 7
+counter=1 String: counter is 1
+str: inner
+hooked err=true
+["index out of bounds: the len is 0 but the index is 3 (line true)", "second (line true)"]
+str: worker failed
+str: code 3
+Ok(5)
+unwrap err=true
+done

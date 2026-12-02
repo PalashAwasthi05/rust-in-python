@@ -27,6 +27,7 @@ import operator
 import os
 from pathlib import Path
 import re
+import signal
 import string
 import struct
 import subprocess
@@ -56,6 +57,12 @@ def const_runtime_only(error):
 
 class RustPanic(Exception):
     location = None
+    # A Box<dyn Any + Send> from panic_any or resume_unwind; other panics carry their message.
+    payload = None
+    # panic!("text") without arguments carries a &'static str instead of a String.
+    literal = False
+    resumed = False
+    reported = False
 
 
 PANIC_PREFIXES = {"panic": "explicit panic", "unreachable": "internal error: entered unreachable code",
@@ -71,19 +78,28 @@ def located_panic(message, token):
     return error
 
 
-def macro_panic(token, rendered=None):
+def macro_panic(token, rendered=None, *, literal=True):
     """The panic a panic-family macro raises, worded and located as rustc reports it."""
     prefix = PANIC_PREFIXES.get(token.text, "explicit panic")
     if rendered is None:
         message = prefix
     else:
         message = rendered if token.text == "panic" else f"{prefix}: {rendered}"
-    return located_panic(message, token)
+    error = located_panic(message, token)
+    error.literal = literal
+    return error
 
 
 class ProcessExit(Exception):
     def __init__(self, status):
         self.status = status
+
+
+class ProcessAbort(ProcessExit):
+    """std::process::abort: the process ends on SIGABRT, which a parent sees as a negative status."""
+
+    def __init__(self):
+        super().__init__(-signal.SIGABRT)
 
 
 @dataclass(frozen=True)
@@ -945,6 +961,7 @@ STRING = MODULE_SEPARATOR.join(("alloc", "string", "String"))
 EXIT_CODE = MODULE_SEPARATOR.join(("std", "process", "ExitCode"))
 TERMINATION = MODULE_SEPARATOR.join(("std", "process", "Termination"))
 PROCESS_EXIT = MODULE_SEPARATOR.join(("std", "process", "exit"))
+PROCESS_ABORT = MODULE_SEPARATOR.join(("std", "process", "abort"))
 TRAIT_MODULE_NAMES = {"Display": "fmt", "Debug": "fmt", "PartialEq": "cmp", "Eq": "cmp", "PartialOrd": "cmp",
                       "Ord": "cmp", "Clone": "clone", "Default": "default", "Copy": "marker", "Hash": "hash"}
 STD_ROOT = ("std",)
@@ -2096,7 +2113,7 @@ class Modules:
         head, *tail = path
         if tuple(path[:2]) == ("std", "process") and len(path) in {3, 4}:
             name = path[2]
-            if name == "exit" and len(path) == 3:
+            if name in {"exit", "abort"} and len(path) == 3:
                 return ModuleSymbol(tuple(path), "fn", (), token)
             if name in {"ExitCode", "Termination"}:
                 if len(path) == 4:
@@ -9733,6 +9750,11 @@ class Checker:
             self.require(value, "i32", token)
             expr.kind = "process_exit"
             return NEVER
+        if token.text == PROCESS_ABORT:
+            if args or expr.type_arguments is not None:
+                raise token.error("process::abort takes no arguments")
+            expr.kind = "process_abort"
+            return NEVER
         if token.text in {f"{STRING}::new", f"{STRING}::from"}:
             return self.string_constructor(expr, scope, token.text.rsplit("::", 1)[-1])
         ctor = self.program.constructors.get(token.text)
@@ -12199,6 +12221,8 @@ class Ownership:
         if kind == "process_exit":
             self.lower(args[0], scope, cursor)
             return None
+        if kind == "process_abort":
+            return None
         if kind == "clone":
             return self.lower(args[0], scope, cursor, consume=False)
         if kind in {"length", "is_empty", "to_string", "float_method", "chars_as_str", "enum_cast", "iterator_len"}:
@@ -14449,6 +14473,9 @@ class Interpreter:
             # process::exit ends the process at once: no destructors run while the exception unwinds.
             self.track_drops = False
             raise ProcessExit(status)
+        if kind == "process_abort":
+            self.track_drops = False
+            raise ProcessAbort()
         if kind == "box":
             value = self.eval(args[0], scope)
             concrete = self.program.normalize(substitute(self.program.expr_types[id(args[0])], self.type_arguments))
@@ -15162,7 +15189,9 @@ class Interpreter:
                     if ungroup(value_expr).kind not in {"name", "field", "index", "deref", "literal", "borrow"}:
                         self.drop_value(value)
             if kind == "panic":
-                raise macro_panic(token, rendered)
+                # Literal arguments are inlined into the format string, so the payload stays a &'static str.
+                raise macro_panic(token, rendered, literal=token.text == "panic" and all(
+                    ungroup(value).kind == "literal" for value in values))
             if kind == "format":
                 return rendered
             destination = sys.stderr if token.text in {"eprint", "eprintln"} else self.stdout
@@ -15190,8 +15219,8 @@ class Interpreter:
 
 # The kinds eval_uncommon handles (a kind missing here still works, after eval's own tests fail).
 UNCOMMON_EVAL_KINDS = frozenset({
-    "exit_code", "process_exit", "box", "box_deref", "iterator_terminal", "iterator", "enum_cast", "chars_as_str",
-    "range_value", "lazy_adapter", "string_iterator", "reverse_iterator", "map_iterator", "function_pointer",
+    "exit_code", "process_exit", "process_abort", "box", "box_deref", "iterator_terminal", "iterator", "enum_cast",
+    "chars_as_str", "range_value", "lazy_adapter", "string_iterator", "reverse_iterator", "map_iterator", "function_pointer",
     "closure_value", "indirect_call", "try", "enum_method", "vector_method", "string_method", "macro_definition",
     "dyn_reference", "slice_reference", "string_reference",
 })
@@ -18241,7 +18270,8 @@ class GreenScheduler:
                 interpreter.drop_value(closure)
         except RustPanic as error:
             thread.panicked = True
-            print(f"thread '{thread.name or '<unnamed>'}' panicked:\n{error}", file=sys.stderr)
+            thread.result = panic_payload(interpreter, error)
+            report_panic(interpreter, error, thread.name or "<unnamed>")
         except BaseException as error:
             # Errors that end the process (exit, interpreter limits) surface on the main thread.
             thread.finished = True
@@ -18293,10 +18323,8 @@ def rust_green_spawn(interpreter, result, closure, name, named):
 @intrinsic
 def rust_green_join(interpreter, result, ident):
     thread = GreenScheduler.of(interpreter).wait(ident)
-    if thread.panicked:
-        return option(interpreter, result)
     value, thread.result = thread.result, None
-    return option(interpreter, result, value)
+    return interpreter.variant(result, "Err" if thread.panicked else "Ok", value)
 
 
 @intrinsic
@@ -18344,6 +18372,67 @@ def rust_green_sleep(interpreter, result, nanos):
     interpreter.clock_offset = getattr(interpreter, "clock_offset", 0) + nanos
     if getattr(interpreter, "green_scheduler", None) is not None:
         interpreter.green_scheduler.yield_now()
+
+
+def panic_payload(interpreter, error):
+    """The Box<dyn Any + Send> a panic unwinds with: a &'static str or String message unless it carries its own."""
+    if error.payload is not None:
+        return error.payload
+    message = str(error)
+    if error.literal:
+        return BoxValue(Address(Binding(Address(Binding(message, False)), True)), STATIC_STR)
+    return BoxValue(Address(Binding(message, True)), STRING)
+
+
+def report_panic(interpreter, error, thread):
+    """Run the hook std::panic::set_hook installed for a panic, or print rustc's default message to stderr."""
+    if error.resumed or error.reported:
+        return
+    error.reported = True
+    location = error.location
+    if isinstance(location, Token):
+        file, line, column = location.source_file or "<unknown>", location.line, location.column
+    else:
+        file, line, column = location or "<unknown>", 0, 0
+    hook = getattr(interpreter, "panic_hook", None)
+    if hook is None or not map_of(hook).fields:
+        place = f"{file}:{line}:{column}" if isinstance(location, Token) else file
+        print(f"\nthread '{thread}' panicked at {place}:\n{error}\n"
+              "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace", file=sys.stderr)
+        return
+    interpreter.call(MODULE_SEPARATOR.join(("std", "panic", "call_hook")),
+                     (Address(Binding(map_of(hook).fields[0], False)), panic_payload(interpreter, error),
+                      Address(Binding(file, False)), line, column))
+
+
+def current_thread_name(interpreter):
+    scheduler = interpreter.green_scheduler
+    return "main" if scheduler is None else scheduler.current.name or "<unnamed>"
+
+
+@intrinsic
+def rust_panic_catch(interpreter, result, closure):
+    try:
+        value = interpreter.call_value(closure)
+    except RustPanic as error:
+        report_panic(interpreter, error, current_thread_name(interpreter))
+        return interpreter.variant(result, "Err", panic_payload(interpreter, error))
+    return interpreter.variant(result, "Ok", value)
+
+
+@intrinsic
+def rust_panic_raise(interpreter, result, payload, resumed):
+    message = map_of(payload.read())
+    error = RustPanic(message if isinstance(message, str) else "Box<dyn Any>")
+    error.payload, error.resumed = payload, resumed
+    raise error
+
+
+@intrinsic
+def rust_panic_swap_hook(interpreter, result, hook):
+    previous = getattr(interpreter, "panic_hook", None)
+    interpreter.panic_hook = hook
+    return previous if previous is not None else interpreter.variant(result, "None")
 
 
 @intrinsic
@@ -18417,6 +18506,12 @@ def run(source, stdout=None, *, proc_extern=(), extern_source=(), source_path=No
     try:
         value = interpreter.call("main", ())
         status = interpreter.exit_status(value, program.functions["main"].result)
+    except RustPanic as error:
+        if getattr(interpreter, "panic_hook", None) is not None:
+            report_panic(interpreter, error, "main")
+        raise
+    except ProcessAbort as stop:
+        status = stop.status
     except ProcessExit as stop:
         status = stop.status & 255 if os.name == "posix" else stop.status
     return status or None
@@ -18454,6 +18549,8 @@ def main():
         print(prefix + str(error).replace(MODULE_SEPARATOR, "::"), file=sys.stderr)
         return 1
     except RustPanic as error:
+        if error.reported or error.resumed:
+            return 101
         location = error.location
         if location is not None and not isinstance(location, str):
             location = f"{location.source_file or label}:{location.line}:{location.column}"
@@ -18476,6 +18573,9 @@ def main_on_deep_stack():
     thread = threading.Thread(target=lambda: status.append(main()))
     thread.start()
     thread.join()
+    if status and status[0] < 0:
+        sys.stdout.flush()
+        os.kill(os.getpid(), -status[0])
     return status[0] if status else 1
 
 
