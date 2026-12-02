@@ -60,10 +60,13 @@ class RustPanic(Exception):
     location = None
     # A Box<dyn Any + Send> from panic_any or resume_unwind; other panics carry their message.
     payload = None
-    # panic!("text") without arguments carries a &'static str instead of a String.
-    literal = False
     resumed = False
     reported = False
+
+    def __init__(self, *args, literal=False):
+        super().__init__(*args)
+        # panic!("text") without arguments, and std's fixed messages such as overflow, carry a &'static str.
+        self.literal = literal
 
 
 PANIC_PREFIXES = {"panic": "explicit panic", "unreachable": "internal error: entered unreachable code",
@@ -976,6 +979,7 @@ OPTION = MODULE_SEPARATOR.join(("core", "option", "Option"))
 RESULT = MODULE_SEPARATOR.join(("core", "result", "Result"))
 VEC = MODULE_SEPARATOR.join(("alloc", "vec", "Vec"))
 BOX = MODULE_SEPARATOR.join(("alloc", "boxed", "Box"))
+ASSERT_UNWIND_SAFE = MODULE_SEPARATOR.join(("std", "panic", "AssertUnwindSafe"))
 CONST_POINTER = MODULE_SEPARATOR.join(("std", "ptr", "ConstPtr"))
 MUT_POINTER = MODULE_SEPARATOR.join(("std", "ptr", "MutPtr"))
 RAW_POINTERS = {CONST_POINTER, MUT_POINTER}
@@ -1218,7 +1222,7 @@ SCALAR_STD = "pub mod num {\n    pub use crate::num_wrapping::{Saturating, Wrapp
     pub struct TryFromIntError(pub(crate) IntErrorKind);
     impl crate::fmt::Display for TryFromIntError {
         fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
-            write!(f, "out of range integral type conversion attempted")
+            write!(f, "{}", ParseIntError { kind: self.0 })
         }
     }
     impl crate::str::FromStr for bool {
@@ -1667,7 +1671,7 @@ class Modules:
                         raise attribute.items[2].error("module path must be a string literal")
                     custom_path = decode_string(attribute.items[2])
                 else:
-                    kept_attributes.extend(items[index:position + 1])
+                    (output if inner else kept_attributes).extend(items[index:position + 1])
                 index = position + 1
             if index >= len(items):
                 output.extend(kept_attributes)
@@ -3924,6 +3928,17 @@ class Program:
                         arguments = binding.match_arguments(annotation.arguments)
                         if arguments is not None:
                             return self.normalize(substitute(kind, arguments), (*seen, annotation))
+                signature = callable_signature(owner) if isinstance(owner, TypeParameter) else None
+                if signature is not None:
+                    # impl<R, F: FnOnce() -> R> Trait for F { type Output = R; } projects through F's own signature.
+                    for impl in self.impls:
+                        template = callable_signature(impl.target) if impl.target in impl.parameters else None
+                        arguments = {impl.target: owner}
+                        if (impl.trait == trait.name.text and template is not None and annotation.item in impl.associated
+                                and not impl.associated[annotation.item].parameters
+                                and match_types(template, signature, impl.parameters, arguments)):
+                            return self.normalize(substitute(impl.associated[annotation.item].body, arguments),
+                                                  (*seen, annotation))
                 if not isinstance(owner, (TypeParameter, TypeVariable)):
                     wanted = annotation.trait_arguments
                     implementation = self.implementation(
@@ -4220,7 +4235,12 @@ class Program:
             if annotation.name in WEAK_TYPES:
                 return trait == "Debug"
             return self.implements(annotation.arguments[0], trait, assumed, seen=seen)
+        if isinstance(annotation, AppliedType) and annotation.name == ASSERT_UNWIND_SAFE and trait in CALLABLE_TRAITS:
+            return trait == "FnOnce" and self.implements(annotation.arguments[0], trait, assumed, seen=seen)
         if is_box(annotation):
+            if trait == "Clone" and (annotation.arguments[0] == "str" or isinstance(annotation.arguments[0], SliceType)):
+                return annotation.arguments[0] == "str" or self.implements(annotation.arguments[0].element, trait,
+                                                                            assumed, seen=seen)
             if trait in {"Clone", "Debug", "Display", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", *CALLABLE_TRAITS}:
                 return self.implements(annotation.arguments[0], trait, assumed, seen=seen)
             if trait in {"Copy", "Default"}:
@@ -8287,6 +8307,11 @@ class Checker:
                 for left, right in zip(actual.arguments, expected.arguments):
                     self.require(left, right, token)
                 return
+        for projection, other in ((actual, expected), (expected, actual)):
+            if isinstance(projection, AssociatedType) and isinstance(self.resolve(projection.owner), TypeVariable):
+                # s.parse().map_err(|e| ..) meets F::Err before F is known, so settle it once F is.
+                self.associated_equalities.append((projection, other, token))
+                return
         raise token.error(f"expected {expected}, found {actual}")
 
     def require_argument(self, actual, expected, token):
@@ -8359,12 +8384,13 @@ class Checker:
     def require_callable(self, owner, signature, token):
         """Tie a value's call signature to an Fn-family bound, now or once it is known."""
         resolved = self.resolve(owner)
+        while (isinstance(resolved, ReferenceType) or is_box(resolved)
+               or isinstance(resolved, AppliedType) and resolved.name == ASSERT_UNWIND_SAFE):
+            resolved = self.resolve(resolved.inner if isinstance(resolved, ReferenceType) else resolved.arguments[0])
         if isinstance(resolved, TypeVariable):
             self.callable_hints[resolved] = signature
             self.callable_requirements.append((resolved, signature, token))
             return
-        while isinstance(resolved, ReferenceType) or is_box(resolved):
-            resolved = self.resolve(resolved.inner if isinstance(resolved, ReferenceType) else resolved.arguments[0])
         actual = callable_signature(resolved)
         if actual is None:
             if resolved == NEVER:
@@ -9855,8 +9881,9 @@ class Checker:
             annotation = self.type_of(base, scope)
             if kind == "index" and isinstance(annotation, ArrayType) and token.source_file != "<std>":
                 self.constant_lints.append((expr, annotation.length))
-            while isinstance(annotation, ReferenceType):
-                base = Expr("deref", base.token, (base, False))
+            while isinstance(annotation, ReferenceType) or is_box(annotation):
+                base = (Expr("box_deref", base.token, (base,)) if is_box(annotation)
+                        else Expr("deref", base.token, (base, False)))
                 expr.args = (base, *bounds)
                 annotation = self.type_of(base, scope)
             string_range = kind == "range_index" and annotation in {"str", STRING}
@@ -10737,7 +10764,8 @@ class Checker:
         elif (isinstance(callee, (TypeParameter, OpaqueType)) and self.implements(callee, "FnMut")
               and not self.implements(callee, "Fn")):
             CaptureContext.mark_mutable(scope, expr.args[0])
-        while isinstance(callee, ReferenceType) or is_box(callee):
+        while (isinstance(callee, ReferenceType) or is_box(callee)
+               or isinstance(callee, AppliedType) and callee.name == ASSERT_UNWIND_SAFE):
             callee = self.resolve(callee.inner if isinstance(callee, ReferenceType) else callee.arguments[0])
         if not isinstance(callee, FunctionType) and callable_signature(callee) is not None:
             callee = self.resolve(callable_signature(callee))
@@ -11299,6 +11327,11 @@ class Checker:
             resolved = self.resolve(result)
             if name == "collect" and is_vector(resolved):
                 self.require(iterator.item, resolved.arguments[0], token)
+            elif (name == "collect" and isinstance(resolved, AppliedType) and resolved.name in {OPTION, RESULT}
+                  and is_vector(self.resolve(resolved.arguments[0]))):
+                # Result<Vec<_>, _> and Option<Vec<_>> collect Results or Options of the element type.
+                element = self.resolve(resolved.arguments[0]).arguments[0]
+                self.require(iterator.item, AppliedType(resolved.name, (element, *resolved.arguments[1:])), token)
             elif name in {"sum", "product"} and resolved in NUMBER_TYPES:
                 item = iterator.item.inner if isinstance(iterator.item, ReferenceType) else iterator.item
                 pending = self.resolve(item)
@@ -13791,7 +13824,7 @@ def checked(value, token, integer="i32", *, runtime=False, operation=None):
         message = f"{integer} arithmetic overflow"
         if runtime and operation in OVERFLOW_OPERATIONS:
             message = f"attempt to {OVERFLOW_OPERATIONS[operation]} with overflow"
-        raise RustPanic(message) if runtime else token.error(message)
+        raise RustPanic(message, literal=True) if runtime else token.error(message)
     return value
 
 
@@ -13879,7 +13912,7 @@ def binary(word, left, right, token, integer="i32", *, runtime=False):
     if word in SHIFTS:
         if not 0 <= right < INTEGER_WIDTHS[integer]:
             if runtime:
-                raise RustPanic(f"attempt to shift {'left' if word == '<<' else 'right'} with overflow")
+                raise RustPanic(f"attempt to shift {'left' if word == '<<' else 'right'} with overflow", literal=True)
             raise token.error("shift amount is outside the integer width")
         if not runtime:
             checked(left, token, integer)
@@ -13890,19 +13923,19 @@ def binary(word, left, right, token, integer="i32", *, runtime=False):
     if word in ARITHMETIC:
         value = ARITHMETIC[word](left, right)
         if runtime and integer in INTEGER_BOUNDS and not INTEGER_BOUNDS[integer][0] <= value < INTEGER_BOUNDS[integer][1]:
-            raise RustPanic(f"attempt to {RUNTIME_OPERATIONS.get(word, 'compute')} with overflow")
+            raise RustPanic(f"attempt to {RUNTIME_OPERATIONS.get(word, 'compute')} with overflow", literal=True)
         return checked(value, token, integer, runtime=runtime)
     if right == 0:
         if runtime:
             raise RustPanic("attempt to divide by zero" if word == "/" else
-                            "attempt to calculate the remainder with a divisor of zero")
+                            "attempt to calculate the remainder with a divisor of zero", literal=True)
         raise token.error("division by zero")
     quotient = abs(left) // abs(right)
     if (left < 0) != (right < 0):
         quotient = -quotient
     if runtime and integer in INTEGER_BOUNDS and quotient >= INTEGER_BOUNDS[integer][1]:
         raise RustPanic("attempt to divide with overflow" if word == "/" else
-                        "attempt to calculate the remainder with overflow")
+                        "attempt to calculate the remainder with overflow", literal=True)
     checked(quotient, token, integer, runtime=runtime)
     return quotient if word == "/" else left - quotient * right
 
@@ -13913,7 +13946,7 @@ RUNTIME_OPERATIONS = {"+": "add", "-": "subtract", "*": "multiply"}
 def negated(value, integer):
     lower, upper = INTEGER_BOUNDS[integer]
     if not lower <= -value < upper:
-        raise RustPanic("attempt to negate with overflow")
+        raise RustPanic("attempt to negate with overflow", literal=True)
     return -value
 
 
@@ -14108,8 +14141,10 @@ def debug_format(value, annotation, spec):
     """Debug formatting: like the std impls, every leaf sees the formatter's width, fill, and flags."""
     while isinstance(value, (Address, DynAddress, SliceAddress, StringAddress, BoxValue, RcValue)):
         value = value.read()
-    while isinstance(annotation, ReferenceType):
-        annotation = annotation.inner
+    while isinstance(annotation, ReferenceType) or is_box(annotation):
+        annotation = annotation.inner if isinstance(annotation, ReferenceType) else annotation.arguments[0]
+    if isinstance(annotation, DynType) and annotation.trait == MODULE_SEPARATOR.join(("std", "any", "Any")):
+        return "Any { .. }"
     if isinstance(value, WeakValue):
         return "(Weak)"
     if USER_FORMAT is not None and isinstance(value, Value):
@@ -14155,7 +14190,7 @@ def debug_format(value, annotation, spec):
             if len(parts) == 1 and not spec.alternate:
                 return f"({parts[0]},)"
             return debug_join("(", parts, ")", spec.alternate)
-        kinds = [kind if kind in NUMBER_TYPES else None for _, kind in ctor.fields]
+        kinds = [kind if kind in NUMBER_TYPES or is_box(kind) else None for _, kind in ctor.fields]
         parts = [debug_format(item, kind, spec) for item, kind in zip(value.fields, kinds)]
         if ctor.style == "tuple":
             return debug_join(f"{name}(", parts, ")", spec.alternate)
@@ -14762,8 +14797,9 @@ class Interpreter:
 
     def call_value(self, callee, *arguments):
         """Call a closure, function pointer, or reference to one from Python."""
-        while isinstance(callee, (Address, BoxValue, DynAddress)):
-            callee = callee.read()
+        while isinstance(callee, (Address, BoxValue, DynAddress)) or (
+                isinstance(callee, Value) and callee.constructor.path == ASSERT_UNWIND_SAFE):
+            callee = callee.read() if not isinstance(callee, Value) else callee.fields[0]
         return self.call(callee.name, arguments, callee.arguments, callee.environment)
 
     def equal(self, left, right):
@@ -15542,8 +15578,9 @@ class Interpreter:
                                         for parameter, value in arguments.items()}, environment)
         if kind == "indirect_call":
             callee = owned = self.eval(args[0], scope)
-            while isinstance(callee, (Address, BoxValue, DynAddress)):
-                callee = callee.read()
+            while isinstance(callee, (Address, BoxValue, DynAddress)) or (
+                    isinstance(callee, Value) and callee.constructor.path == ASSERT_UNWIND_SAFE):
+                callee = callee.read() if not isinstance(callee, Value) else callee.fields[0]
             values = tuple(self.eval(argument, scope) for argument in args[1:])
             result = self.call(callee.name, values, callee.arguments, callee.environment)
             if self.track_drops and id(args[0]) in self.program.moves:
@@ -15586,7 +15623,9 @@ class Interpreter:
                 message = f"called `Result::{token.text}()` on an `{actual}` value"
             if actual == "Err":
                 message += f": {display(value.fields[0], True)}"
-            raise located_panic(message, token)
+            error = located_panic(message, token)
+            error.literal = actual == "None" and token.text != "expect"
+            raise error
         if kind == "vector_method":
             address = self.eval(args[0], scope)
             if token.text in {"as_slice", "as_mut_slice"}:
@@ -16051,7 +16090,8 @@ class Interpreter:
                     result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
                     return self.builtin_operator(symbol, values, receiver, result, token)
                 if implementation is None and trait == "Clone" and name == "clone":
-                    return self.clone_value(map_of(values[0]))
+                    return self.clone_value(values[0].read() if isinstance(values[0], (Address, DynAddress))
+                                            else map_of(values[0]))
                 if implementation is None and trait == "Default" and name == "default":
                     return self.default_value(receiver)
                 if implementation is None and trait in {"PartialEq", "PartialOrd", "Ord"} and name in {
@@ -16122,8 +16162,7 @@ class Interpreter:
                         self.drop_value(value)
             if kind == "panic":
                 # Literal arguments are inlined into the format string, so the payload stays a &'static str.
-                raise macro_panic(token, rendered, literal=token.text == "panic" and all(
-                    ungroup(value).kind == "literal" for value in values))
+                raise macro_panic(token, rendered, literal=all(ungroup(value).kind == "literal" for value in values))
             if kind == "format":
                 return rendered
             destination = sys.stderr if token.text in {"eprint", "eprintln"} else self.stdout
@@ -16521,7 +16560,7 @@ def method_split_at(interpreter, result, items, middle):
     else:
         values = items_of(items)
         if middle > len(values):
-            raise RustPanic("mid > len")
+            raise RustPanic("mid > len", literal=True)
         parts = (shared(ArrayValue(values[:middle])), shared(ArrayValue(values[middle:])))
     return Value(interpreter.program.layout(result)[1][0], parts)
 
@@ -16708,7 +16747,7 @@ def method_windows(interpreter, result, items, size):
 @intrinsic
 def method_chunks(interpreter, result, items, size):
     if size == 0:
-        raise RustPanic("chunk size must be non-zero")
+        raise RustPanic("chunk size must be non-zero", literal=True)
     count = len(items_of(items))
     return views(items, ((start, min(start + size, count)) for start in range(0, count, size)))
 
@@ -16716,7 +16755,7 @@ def method_chunks(interpreter, result, items, size):
 @intrinsic
 def method_chunks_exact(interpreter, result, items, size):
     if size == 0:
-        raise RustPanic("chunk size must be non-zero")
+        raise RustPanic("chunk size must be non-zero", literal=True)
     count = len(items_of(items)) // size * size
     return views(items, ((start, start + size) for start in range(0, count, size)))
 
@@ -16724,7 +16763,7 @@ def method_chunks_exact(interpreter, result, items, size):
 @intrinsic
 def method_rchunks(interpreter, result, items, size):
     if size == 0:
-        raise RustPanic("chunk size must be non-zero")
+        raise RustPanic("chunk size must be non-zero", literal=True)
     count = len(items_of(items))
     return views(items, ((max(stop - size, 0), stop) for stop in range(count, 0, -size)))
 
@@ -17614,7 +17653,7 @@ def method_from_u32(interpreter, result, code):
 @intrinsic
 def method_from_digit(interpreter, result, number, radix):
     if radix > 36:
-        raise RustPanic("from_digit: radix is too high (maximum 36)")
+        raise RustPanic("from_digit: radix is too high (maximum 36)", literal=True)
     if number >= radix:
         return option(interpreter, result)
     return option(interpreter, result, Character("0123456789abcdefghijklmnopqrstuvwxyz"[number]))
@@ -17623,7 +17662,7 @@ def method_from_digit(interpreter, result, number, radix):
 def integer_result(value, annotation, operation="multiply"):
     low, high = INTEGER_BOUNDS[annotation]
     if not low <= value < high:
-        raise RustPanic(f"attempt to {operation} with overflow")
+        raise RustPanic(f"attempt to {operation} with overflow", literal=True)
     return value
 
 
@@ -17633,7 +17672,7 @@ def wrap(value, annotation):
 
 @intrinsic
 def method_pow(interpreter, result, base, exponent):
-    return integer_result(base ** exponent, result)
+    return integer_result(base ** exponent, result, "exponentiate")
 
 
 @intrinsic
@@ -19194,7 +19233,7 @@ def rust_iter_chunks(interpreter, result, iterator, size):
 def method_split_at_mut(interpreter, result, items, middle):
     count = len(items_of(items))
     if middle > count:
-        raise RustPanic("mid > len")
+        raise RustPanic("mid > len", literal=True)
     root, offset = interpreter.slice_parts(items)
     return make_tuple(interpreter, result, SliceAddress(root, offset, offset + middle),
                       SliceAddress(root, offset + middle, offset + count))
@@ -19844,6 +19883,12 @@ def rust_green_current_name(interpreter, result):
 
 
 @intrinsic
+def rust_panic_unwinding(interpreter, result):
+    # Drops during unwinding run in Python finally blocks, where the panic in flight is the handled exception.
+    return isinstance(sys.exc_info()[1], RustPanic)
+
+
+@intrinsic
 def rust_green_sleep(interpreter, result, nanos):
     interpreter.clock_offset = getattr(interpreter, "clock_offset", 0) + nanos
     if getattr(interpreter, "green_scheduler", None) is not None:
@@ -19860,6 +19905,17 @@ def panic_payload(interpreter, error):
     return BoxValue(Address(Binding(message, True)), STRING)
 
 
+BACKTRACE_NOTED = [False]
+
+
+def backtrace_note():
+    """The default panic hook mentions RUST_BACKTRACE only for the first panic of the process."""
+    if BACKTRACE_NOTED[0]:
+        return ""
+    BACKTRACE_NOTED[0] = True
+    return "\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+
+
 def report_panic(interpreter, error, thread):
     """Run the hook std::panic::set_hook installed for a panic, or print rustc's default message to stderr."""
     if error.resumed or error.reported:
@@ -19873,8 +19929,7 @@ def report_panic(interpreter, error, thread):
     hook = getattr(interpreter, "panic_hook", None)
     if hook is None or not map_of(hook).fields:
         place = f"{file}:{line}:{column}" if isinstance(location, Token) else file
-        print(f"\nthread '{thread}' panicked at {place}:\n{error}\n"
-              "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace", file=sys.stderr)
+        print(f"\nthread '{thread}' panicked at {place}:\n{error}{backtrace_note()}", file=sys.stderr)
         return
     interpreter.call(MODULE_SEPARATOR.join(("std", "panic", "call_hook")),
                      (Address(Binding(map_of(hook).fields[0], False)), panic_payload(interpreter, error),
@@ -20257,6 +20312,7 @@ def compile_program(source, *, proc_extern=(), extern_source=(), source_path=Non
     TYPE_BOUNDS.clear()
     STATIC_PARAMETERS.clear()
     OVERFLOWING_LITERALS[0] = False
+    BACKTRACE_NOTED[0] = False
     ALLOWED_LINTS.clear()
     UNSAFE_FUNCTIONS.clear()
     UNSAFE_TOKENS.clear()
@@ -20363,8 +20419,7 @@ def main():
         location = error.location
         if location is not None and not isinstance(location, str):
             location = f"{location.source_file or label}:{location.line}:{location.column}"
-        print(f"\nthread 'main' panicked at {location or label}:\n{error}\n"
-              "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace", file=sys.stderr)
+        print(f"\nthread 'main' panicked at {location or label}:\n{error}{backtrace_note()}", file=sys.stderr)
         return 101
     except RecursionError:
         print(f"{label}: Python recursion limit reached", file=sys.stderr)

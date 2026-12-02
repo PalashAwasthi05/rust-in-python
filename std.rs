@@ -1165,6 +1165,8 @@ pub mod vec {
 
     pub type IntoIter<T> = Lazy<T>;
 
+    pub fn from_elem<T: Clone>(elem: T, n: usize) -> Vec<T> { vec![elem; n] }
+
     impl<T> Vec<T> {
         pub fn with_capacity(capacity: usize) -> Vec<T> { Vec::new() }
         pub fn capacity(&self) -> usize { self.len() }
@@ -1185,7 +1187,7 @@ pub mod vec {
         pub fn resize(&mut self, new_len: usize, value: T) where T: Clone;
         pub fn resize_with<F: FnMut() -> T>(&mut self, new_len: usize, f: F);
         pub fn drain<R: crate::ops::RangeBounds>(&mut self, range: R) -> Lazy<T>;
-        pub fn into_boxed_slice(self) -> Vec<T> { self }
+        pub fn into_boxed_slice(self) -> Box<[T]> { crate::intrinsics::box_unsized(self) }
         pub fn splice<R: crate::ops::RangeBounds, I: IntoIterator<Item = T>>(&mut self, range: R, replace_with: I) -> Lazy<T> {
             let (start, end) = crate::intrinsics::range_resolve(range, self.len());
             let tail = self.split_off(end);
@@ -2296,6 +2298,7 @@ pub mod str {
         pub fn to_ascii_uppercase(&self) -> String;
         pub fn to_ascii_lowercase(&self) -> String;
         pub fn repeat(&self, n: usize) -> String;
+        pub fn into_string(&self) -> String { String::from(self) }
         pub fn get<R: crate::ops::RangeBounds>(&self, range: R) -> Option<&str>;
         pub fn is_char_boundary(&self, index: usize) -> bool;
         pub fn as_bytes(&self) -> &[u8];
@@ -2347,7 +2350,7 @@ pub mod string {
         pub fn from_utf8(vec: Vec<u8>) -> Result<String, FromUtf8Error>;
         pub fn from_utf8_lossy(v: &[u8]) -> String;
         pub fn replace_range<R: crate::ops::RangeBounds>(&mut self, range: R, replace_with: &str);
-        pub fn into_boxed_str(self) -> String { self }
+        pub fn into_boxed_str(self) -> Box<str> { crate::intrinsics::box_unsized(self) }
         pub fn from_iter<I: IntoIterator>(iter: I) -> String {
             let mut text = String::new();
             text.extend(iter);
@@ -2588,6 +2591,9 @@ pub mod error {
             crate::intrinsics::downcast_mut::<T>(self)
         }
     }
+    impl Box<dyn Error> {
+        pub fn downcast<T: Error + 'static>(self) -> Result<Box<T>, Box<dyn Error>>;
+    }
 
     impl<E: Error> From<E> for Box<dyn Error> {
         fn from(err: E) -> Box<dyn Error> { Box::new(err) }
@@ -2780,7 +2786,8 @@ pub mod collections {
             impl<K, Q: ?Sized, V> Index<&Q> for $map<K, V> {
                 type Output = V;
                 fn index(&self, key: &Q) -> &V {
-                    match crate::intrinsics::map_get(self, key) { Some(value) => value, None => panic!("no entry found for key") }
+                    let found: Option<&V> = crate::intrinsics::map_get(self, key);
+                    found.expect("no entry found for key")
                 }
             }
             impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for $map<K, V> {
@@ -3496,27 +3503,38 @@ pub mod sync {
     }
     pub type TryLockResult<T> = Result<T, TryLockError<T>>;
 
-    pub struct Mutex<T> { value: RefCell<T>, locked: Cell<bool> }
-    pub struct MutexGuard<'a, T> { lock: &'a Mutex<T> }
+    // A guard taken before a panic and dropped while its thread unwinds poisons the lock, as in std.
+    pub struct Mutex<T> { value: RefCell<T>, locked: Cell<bool>, poisoned: Cell<bool> }
+    pub struct MutexGuard<'a, T> { lock: &'a Mutex<T>, panicking: bool }
 
     impl<T> Mutex<T> {
-        pub fn new(value: T) -> Mutex<T> { Mutex { value: RefCell::new(value), locked: Cell::new(false) } }
+        pub fn new(value: T) -> Mutex<T> {
+            Mutex { value: RefCell::new(value), locked: Cell::new(false), poisoned: Cell::new(false) }
+        }
         pub fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
             while self.locked.get() {
                 if !green_block() { panic!("deadlock: Mutex::lock can never acquire the lock"); }
             }
             self.locked.set(true);
-            Ok(MutexGuard { lock: self })
+            let guard = MutexGuard { lock: self, panicking: crate::thread::panicking() };
+            if self.poisoned.get() { Err(PoisonError::new(guard)) } else { Ok(guard) }
         }
         pub fn try_lock(&self) -> TryLockResult<MutexGuard<'_, T>> {
             if self.locked.get() { return Err(TryLockError::WouldBlock); }
             self.locked.set(true);
-            Ok(MutexGuard { lock: self })
+            let guard = MutexGuard { lock: self, panicking: crate::thread::panicking() };
+            if self.poisoned.get() { Err(TryLockError::Poisoned(PoisonError::new(guard))) } else { Ok(guard) }
         }
-        pub fn is_poisoned(&self) -> bool { false }
-        pub fn clear_poison(&self) {}
-        pub fn into_inner(self) -> LockResult<T> { Ok(self.value.into_inner()) }
-        pub fn get_mut(&mut self) -> LockResult<&mut T> { Ok(self.value.get_mut()) }
+        pub fn is_poisoned(&self) -> bool { self.poisoned.get() }
+        pub fn clear_poison(&self) { self.poisoned.set(false) }
+        pub fn into_inner(self) -> LockResult<T> {
+            let poisoned = self.poisoned.get();
+            let value = self.value.into_inner();
+            if poisoned { Err(PoisonError::new(value)) } else { Ok(value) }
+        }
+        pub fn get_mut(&mut self) -> LockResult<&mut T> {
+            if self.poisoned.get() { Err(PoisonError::new(self.value.get_mut())) } else { Ok(self.value.get_mut()) }
+        }
     }
     impl<T: Default> Default for Mutex<T> {
         fn default() -> Mutex<T> { Mutex::new(T::default()) }
@@ -3532,7 +3550,7 @@ pub mod sync {
             } else {
                 d.field("data", &*crate::intrinsics::refcell_value(&self.value));
             }
-            d.field("poisoned", &false);
+            d.field("poisoned", &self.poisoned.get());
             d.finish_non_exhaustive()
         }
     }
@@ -3545,6 +3563,7 @@ pub mod sync {
     }
     impl<'a, T> Drop for MutexGuard<'a, T> {
         fn drop(&mut self) {
+            if !self.panicking && crate::thread::panicking() { self.lock.poisoned.set(true); }
             self.lock.locked.set(false);
             green_progress();
         }
@@ -3557,25 +3576,29 @@ pub mod sync {
     }
 
     // `state` counts readers above zero and marks a writer with -1.
-    pub struct RwLock<T> { value: RefCell<T>, state: Cell<isize> }
+    pub struct RwLock<T> { value: RefCell<T>, state: Cell<isize>, poisoned: Cell<bool> }
     pub struct RwLockReadGuard<'a, T> { lock: &'a RwLock<T> }
-    pub struct RwLockWriteGuard<'a, T> { lock: &'a RwLock<T> }
+    pub struct RwLockWriteGuard<'a, T> { lock: &'a RwLock<T>, panicking: bool }
 
     impl<T> RwLock<T> {
-        pub fn new(value: T) -> RwLock<T> { RwLock { value: RefCell::new(value), state: Cell::new(0) } }
+        pub fn new(value: T) -> RwLock<T> {
+            RwLock { value: RefCell::new(value), state: Cell::new(0), poisoned: Cell::new(false) }
+        }
         pub fn read(&self) -> LockResult<RwLockReadGuard<'_, T>> {
             while self.state.get() < 0 {
                 if !green_block() { panic!("deadlock: RwLock::read can never acquire the lock"); }
             }
             self.state.set(self.state.get() + 1);
-            Ok(RwLockReadGuard { lock: self })
+            let guard = RwLockReadGuard { lock: self };
+            if self.poisoned.get() { Err(PoisonError::new(guard)) } else { Ok(guard) }
         }
         pub fn write(&self) -> LockResult<RwLockWriteGuard<'_, T>> {
             while self.state.get() != 0 {
                 if !green_block() { panic!("deadlock: RwLock::write can never acquire the lock"); }
             }
             self.state.set(-1);
-            Ok(RwLockWriteGuard { lock: self })
+            let guard = RwLockWriteGuard { lock: self, panicking: crate::thread::panicking() };
+            if self.poisoned.get() { Err(PoisonError::new(guard)) } else { Ok(guard) }
         }
         pub fn try_read(&self) -> TryLockResult<RwLockReadGuard<'_, T>> {
             if self.state.get() < 0 { return Err(TryLockError::WouldBlock); }
@@ -3585,11 +3608,18 @@ pub mod sync {
         pub fn try_write(&self) -> TryLockResult<RwLockWriteGuard<'_, T>> {
             if self.state.get() != 0 { return Err(TryLockError::WouldBlock); }
             self.state.set(-1);
-            Ok(RwLockWriteGuard { lock: self })
+            Ok(RwLockWriteGuard { lock: self, panicking: crate::thread::panicking() })
         }
-        pub fn is_poisoned(&self) -> bool { false }
-        pub fn into_inner(self) -> LockResult<T> { Ok(self.value.into_inner()) }
-        pub fn get_mut(&mut self) -> LockResult<&mut T> { Ok(self.value.get_mut()) }
+        pub fn is_poisoned(&self) -> bool { self.poisoned.get() }
+        pub fn clear_poison(&self) { self.poisoned.set(false) }
+        pub fn into_inner(self) -> LockResult<T> {
+            let poisoned = self.poisoned.get();
+            let value = self.value.into_inner();
+            if poisoned { Err(PoisonError::new(value)) } else { Ok(value) }
+        }
+        pub fn get_mut(&mut self) -> LockResult<&mut T> {
+            if self.poisoned.get() { Err(PoisonError::new(self.value.get_mut())) } else { Ok(self.value.get_mut()) }
+        }
     }
     impl<T: Default> Default for RwLock<T> {
         fn default() -> RwLock<T> { RwLock::new(T::default()) }
@@ -3602,7 +3632,7 @@ pub mod sync {
             } else {
                 d.field("data", &*crate::intrinsics::refcell_value(&self.value));
             }
-            d.field("poisoned", &false);
+            d.field("poisoned", &self.poisoned.get());
             d.finish_non_exhaustive()
         }
     }
@@ -3625,6 +3655,7 @@ pub mod sync {
     }
     impl<'a, T> Drop for RwLockWriteGuard<'a, T> {
         fn drop(&mut self) {
+            if !self.panicking && crate::thread::panicking() { self.lock.poisoned.set(true); }
             self.lock.state.set(0);
             green_progress();
         }
@@ -3890,13 +3921,13 @@ pub mod cell {
         pub fn borrow(&self) -> Ref<'_, T> {
             match self.try_borrow() {
                 Ok(guard) => guard,
-                Err(_) => panic!("RefCell already mutably borrowed"),
+                Err(err) => panic!("{}", err),
             }
         }
         pub fn borrow_mut(&self) -> RefMut<'_, T> {
             match self.try_borrow_mut() {
                 Ok(guard) => guard,
-                Err(_) => panic!("RefCell already borrowed"),
+                Err(err) => panic!("{}", err),
             }
         }
         pub fn try_borrow(&self) -> Result<Ref<'_, T>, BorrowError> {
@@ -3952,8 +3983,16 @@ pub mod cell {
 
     #[derive(Debug)]
     pub struct BorrowError;
+    impl fmt::Display for BorrowError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("RefCell already mutably borrowed") }
+    }
+    impl crate::error::Error for BorrowError {}
     #[derive(Debug)]
     pub struct BorrowMutError;
+    impl fmt::Display for BorrowMutError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("RefCell already borrowed") }
+    }
+    impl crate::error::Error for BorrowMutError {}
 }
 
 pub mod thread {
@@ -3986,7 +4025,7 @@ pub mod thread {
     pub fn sleep_ms(ms: u32) { crate::green::green_sleep(ms as u128 * 1_000_000) }
     pub fn yield_now() { crate::green::green_yield() }
     pub fn park() { crate::green::green_yield() }
-    pub fn panicking() -> bool { false }
+    pub fn panicking() -> bool { crate::green::panic_unwinding() }
 
     #[derive(Clone)]
     pub struct Thread { id: u64, name: Option<String> }
@@ -7485,4 +7524,5 @@ pub mod green {
     pub fn panic_catch<R, F: FnOnce() -> R>(f: F) -> Result<R, Box<dyn crate::any::Any + Send + 'static>>;
     pub fn panic_raise(payload: Box<dyn crate::any::Any + Send>, resumed: bool) -> !;
     pub fn panic_swap_hook<H>(hook: Option<H>) -> Option<H>;
+    pub fn panic_unwinding() -> bool;
 }
