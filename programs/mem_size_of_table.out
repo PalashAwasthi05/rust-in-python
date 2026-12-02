@@ -1,0 +1,21 @@
+0
+u8 1 1
+i16 2 2
+u32 4 4
+i64 8 8
+u128 16 16
+usize 8 isize 8
+f32 4 f64 8
+bool 1 char 4 unit 0
+arrays 10 8
+tuples 8 2
+structs 8 12 2
+enums 1 1 4 8 8
+pointers 8 8 16 16
+options 8 8 8
+niches 1 4
+raw 8 16
+other 0 16 8
+owned 24 24
+values 28 12
+discriminants 2 1

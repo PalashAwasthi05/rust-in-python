@@ -1087,6 +1087,9 @@ pub mod slice {
     pub type Windows<'a, T> = Lazy<&'a [T]>;
     pub type Chunks<'a, T> = Lazy<&'a [T]>;
 
+    pub unsafe fn from_raw_parts<'a, T>(data: *const T, len: usize) -> &'a [T];
+    pub unsafe fn from_raw_parts_mut<'a, T>(data: *mut T, len: usize) -> &'a mut [T];
+
     pub struct ChunksExact<'a, T> { chunks: Lazy<&'a [T]>, rem: &'a [T] }
     impl<'a, T> Iterator for ChunksExact<'a, T> {
         type Item = &'a [T];
@@ -1145,6 +1148,8 @@ pub mod slice {
         pub fn concat(&self) -> <T as crate::intrinsics::Join>::Output where T: crate::intrinsics::Join;
         pub fn join<S: crate::intrinsics::Separator>(&self, separator: S) -> <T as crate::intrinsics::Join>::Output where T: crate::intrinsics::Join;
         pub fn max_len(&self) -> usize { self.len() }
+        pub fn as_ptr(&self) -> *const T;
+        pub fn as_mut_ptr(&mut self) -> *mut T;
     }
 
     impl<T> [T] {
@@ -1208,6 +1213,148 @@ pub mod mem {
     pub fn take<T: Default>(dest: &mut T) -> T { replace(dest, T::default()) }
     pub fn drop<T>(_value: T) {}
     pub fn forget<T>(value: T);
+    pub unsafe fn transmute<Src, Dst>(src: Src) -> Dst;
+    pub unsafe fn transmute_copy<Src, Dst>(src: &Src) -> Dst;
+    pub unsafe fn zeroed<T>() -> T;
+    pub fn align_of_val<T: ?Sized>(value: &T) -> usize { align_of::<T>() }
+
+    // Values in a ManuallyDrop are never dropped by the interpreter's drop glue.
+    pub struct ManuallyDrop<T> { value: T }
+    impl<T> ManuallyDrop<T> {
+        pub const fn new(value: T) -> ManuallyDrop<T> { ManuallyDrop { value: value } }
+        pub fn into_inner(slot: ManuallyDrop<T>) -> T { slot.value }
+        pub unsafe fn take(slot: &mut ManuallyDrop<T>) -> T { unsafe { crate::ptr::read(&slot.value as *const T) } }
+        pub unsafe fn drop(slot: &mut ManuallyDrop<T>) { unsafe { crate::ptr::drop_in_place(&mut slot.value as *mut T) } }
+    }
+    impl<T> crate::ops::Deref for ManuallyDrop<T> {
+        type Target = T;
+        fn deref(&self) -> &T { &self.value }
+    }
+    impl<T> crate::ops::DerefMut for ManuallyDrop<T> {
+        fn deref_mut(&mut self) -> &mut T { &mut self.value }
+    }
+    impl<T: Clone> Clone for ManuallyDrop<T> {
+        fn clone(&self) -> ManuallyDrop<T> { ManuallyDrop { value: self.value.clone() } }
+    }
+    impl<T: Copy> Copy for ManuallyDrop<T> {}
+
+    pub struct MaybeUninit<T> { value: ManuallyDrop<T> }
+    impl<T> MaybeUninit<T> {
+        pub const fn new(value: T) -> MaybeUninit<T> { MaybeUninit { value: ManuallyDrop::new(value) } }
+        pub fn uninit() -> MaybeUninit<T> { MaybeUninit { value: ManuallyDrop::new(unsafe { zeroed::<T>() }) } }
+        pub fn zeroed() -> MaybeUninit<T> { MaybeUninit { value: ManuallyDrop::new(unsafe { zeroed::<T>() }) } }
+        pub fn write(&mut self, value: T) -> &mut T {
+            self.value = ManuallyDrop::new(value);
+            &mut self.value.value
+        }
+        pub unsafe fn assume_init(self) -> T { ManuallyDrop::into_inner(self.value) }
+        pub unsafe fn assume_init_read(&self) -> T { unsafe { crate::ptr::read(&self.value.value as *const T) } }
+        pub unsafe fn assume_init_ref(&self) -> &T { &self.value.value }
+        pub unsafe fn assume_init_mut(&mut self) -> &mut T { &mut self.value.value }
+        pub unsafe fn assume_init_drop(&mut self) { unsafe { ManuallyDrop::drop(&mut self.value) } }
+        pub fn as_ptr(&self) -> *const T { &self.value.value as *const T }
+        pub fn as_mut_ptr(&mut self) -> *mut T { &mut self.value.value as *mut T }
+    }
+    impl<T: Copy> Clone for MaybeUninit<T> {
+        fn clone(&self) -> MaybeUninit<T> { MaybeUninit { value: self.value } }
+    }
+    impl<T: Copy> Copy for MaybeUninit<T> {}
+}
+
+pub mod ptr {
+    use crate::fmt;
+    use crate::marker::PhantomData;
+
+    // At runtime a raw pointer is a place in the interpreter plus an element offset.
+    pub struct ConstPtr<T: ?Sized> { marker: PhantomData<T> }
+    pub struct MutPtr<T: ?Sized> { marker: PhantomData<T> }
+
+    macro_rules! raw_pointer {
+        ($p:ident) => {
+            impl<T: ?Sized> $p<T> {
+                pub fn is_null(self) -> bool;
+                pub fn addr(self) -> usize;
+                pub fn cast<U>(self) -> $p<U>;
+            }
+            impl<T> $p<T> {
+                pub unsafe fn add(self, count: usize) -> $p<T>;
+                pub unsafe fn sub(self, count: usize) -> $p<T>;
+                pub unsafe fn offset(self, count: isize) -> $p<T>;
+                pub fn wrapping_add(self, count: usize) -> $p<T>;
+                pub fn wrapping_sub(self, count: usize) -> $p<T>;
+                pub fn wrapping_offset(self, count: isize) -> $p<T>;
+                pub unsafe fn offset_from(self, origin: *const T) -> isize;
+                pub unsafe fn read(self) -> T;
+                pub unsafe fn as_ref<'a>(self) -> Option<&'a T>;
+            }
+            impl<T: ?Sized> Clone for $p<T> {
+                fn clone(&self) -> $p<T>;
+            }
+            impl<T: ?Sized> Copy for $p<T> {}
+            impl<T: ?Sized> PartialEq for $p<T> {
+                fn eq(&self, other: &$p<T>) -> bool;
+            }
+            impl<T: ?Sized> Eq for $p<T> {}
+            impl<T: ?Sized> fmt::Debug for $p<T> {
+                fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "{:p}", *self) }
+            }
+            impl<T: ?Sized> fmt::Pointer for $p<T> {
+                fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "{:p}", *self) }
+            }
+        };
+    }
+    raw_pointer!(ConstPtr);
+    raw_pointer!(MutPtr);
+
+    impl<T> MutPtr<T> {
+        pub unsafe fn write(self, value: T);
+        pub unsafe fn as_mut<'a>(self) -> Option<&'a mut T>;
+        pub unsafe fn replace(self, value: T) -> T { unsafe { replace(self, value) } }
+        pub unsafe fn swap(self, other: *mut T) { unsafe { swap(self, other) } }
+        pub fn cast_const(self) -> *const T { self as *const T }
+    }
+    impl<T> ConstPtr<T> {
+        pub fn cast_mut(self) -> *mut T { self as *mut T }
+    }
+
+    pub fn null<T>() -> *const T { 0 as *const T }
+    pub fn null_mut<T>() -> *mut T { 0 as *mut T }
+    pub unsafe fn read<T>(src: *const T) -> T { unsafe { src.read() } }
+    pub unsafe fn read_volatile<T>(src: *const T) -> T { unsafe { src.read() } }
+    pub unsafe fn read_unaligned<T>(src: *const T) -> T { unsafe { src.read() } }
+    pub unsafe fn write<T>(dst: *mut T, value: T) { unsafe { dst.write(value) } }
+    pub unsafe fn write_volatile<T>(dst: *mut T, value: T) { unsafe { dst.write(value) } }
+    pub unsafe fn write_unaligned<T>(dst: *mut T, value: T) { unsafe { dst.write(value) } }
+    pub unsafe fn replace<T>(dst: *mut T, value: T) -> T {
+        unsafe {
+            let old = dst.read();
+            dst.write(value);
+            old
+        }
+    }
+    pub unsafe fn swap<T>(x: *mut T, y: *mut T) {
+        unsafe {
+            let first = x.read();
+            let second = y.read();
+            x.write(second);
+            y.write(first);
+        }
+    }
+    pub unsafe fn copy<T>(src: *const T, dst: *mut T, count: usize);
+    pub unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) { unsafe { copy(src, dst, count) } }
+    pub unsafe fn drop_in_place<T>(to_drop: *mut T) { unsafe { crate::mem::drop(to_drop.read()) } }
+    pub fn eq<T: ?Sized>(a: *const T, b: *const T) -> bool { a == b }
+    pub fn from_ref<T: ?Sized>(r: &T) -> *const T { r as *const T }
+    pub fn from_mut<T: ?Sized>(r: &mut T) -> *mut T { r as *mut T }
+    // addr_of! and addr_of_mut! expand to &raw borrows; these names let `use std::ptr::addr_of;` resolve.
+    pub fn addr_of() {}
+    pub fn addr_of_mut() {}
+
+    impl<T> Box<T> {
+        pub fn into_raw(b: Box<T>) -> *mut T;
+        pub unsafe fn from_raw(raw: *mut T) -> Box<T>;
+        pub fn leak<'a>(b: Box<T>) -> &'a mut T;
+    }
 }
 
 pub mod option {
@@ -1682,6 +1829,7 @@ pub mod fmt {
     pub trait Binary { fn fmt(&self, f: &mut Formatter) -> Result; }
     pub trait LowerExp { fn fmt(&self, f: &mut Formatter) -> Result; }
     pub trait UpperExp { fn fmt(&self, f: &mut Formatter) -> Result; }
+    pub trait Pointer { fn fmt(&self, f: &mut Formatter) -> Result; }
 
     macro_rules! integer_format_impls {
         ($($t:ident)*) => { $(
@@ -3899,6 +4047,7 @@ pub mod time {
 pub mod io {
     use crate::iter::Lazy;
 
+    fn last_errno() -> i32;
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum ErrorKind {
         NotFound, PermissionDenied, ConnectionRefused, ConnectionReset, HostUnreachable, NetworkUnreachable,
@@ -3976,6 +4125,7 @@ pub mod io {
         pub fn other<E: Into<Box<dyn crate::error::Error>>>(error: E) -> Error {
             Error { repr: Repr::Custom(ErrorKind::Other, error.into()) }
         }
+        pub fn last_os_error() -> Error { Error::from_raw_os_error(last_errno()) }
         pub fn from_raw_os_error(code: i32) -> Error { Error { repr: Repr::Os(code) } }
         pub fn raw_os_error(&self) -> Option<i32> {
             match self.repr { Repr::Os(code) => Some(code), _ => None }
@@ -4479,6 +4629,187 @@ pub mod io {
 
 pub mod ffi {
     use crate::borrow::Cow;
+    use crate::fmt;
+
+    pub type c_char = i8;
+    pub type c_schar = i8;
+    pub type c_uchar = u8;
+    pub type c_short = i16;
+    pub type c_ushort = u16;
+    pub type c_int = i32;
+    pub type c_uint = u32;
+    pub type c_long = i64;
+    pub type c_ulong = u64;
+    pub type c_longlong = i64;
+    pub type c_ulonglong = u64;
+    pub type c_float = f32;
+    pub type c_double = f64;
+    pub type c_size_t = usize;
+    pub type c_ssize_t = isize;
+    pub enum c_void {}
+
+    // The bytes of a C string up to and including its nul terminator, read through a pointer.
+    pub unsafe fn c_string_bytes(ptr: *const c_char) -> Vec<u8>;
+
+    fn escape_c_bytes(bytes: &[u8], f: &mut fmt::Formatter) -> fmt::Result {
+        let mut text = String::from("\"");
+        for byte in bytes {
+            match *byte {
+                b'"' => text.push_str("\\\""),
+                b'\\' => text.push_str("\\\\"),
+                b'\n' => text.push_str("\\n"),
+                b'\r' => text.push_str("\\r"),
+                b'\t' => text.push_str("\\t"),
+                b'\'' => text.push_str("\\'"),
+                0x20..=0x7e => text.push(*byte as char),
+                other => text.push_str(&format!("\\x{:02x}", other)),
+            }
+        }
+        text.push('"');
+        f.write_str(&text)
+    }
+
+    #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct CStr { bytes: Vec<u8> }
+
+    impl CStr {
+        pub fn from_literal(bytes: &[u8]) -> &'static CStr { Box::leak(Box::new(CStr { bytes: bytes.to_vec() })) }
+        pub unsafe fn from_ptr<'a>(ptr: *const c_char) -> &'a CStr {
+            Box::leak(Box::new(CStr { bytes: unsafe { c_string_bytes(ptr) } }))
+        }
+        pub fn from_bytes_with_nul(bytes: &[u8]) -> Result<&CStr, FromBytesWithNulError> {
+            match bytes.iter().position(|byte| *byte == 0) {
+                Some(position) if position + 1 == bytes.len() => Ok(CStr::from_literal(bytes)),
+                Some(position) => Err(FromBytesWithNulError::InteriorNul { position: position }),
+                None => Err(FromBytesWithNulError::NotNulTerminated),
+            }
+        }
+        pub fn from_bytes_until_nul(bytes: &[u8]) -> Result<&CStr, FromBytesUntilNulError> {
+            match bytes.iter().position(|byte| *byte == 0) {
+                Some(position) => Ok(CStr::from_literal(&bytes[..position + 1])),
+                None => Err(FromBytesUntilNulError(())),
+            }
+        }
+        pub fn as_ptr(&self) -> *const c_char { self.bytes.as_ptr() as *const c_char }
+        pub fn to_bytes(&self) -> &[u8] { &self.bytes[..self.bytes.len() - 1] }
+        pub fn to_bytes_with_nul(&self) -> &[u8] { &self.bytes }
+        pub fn count_bytes(&self) -> usize { self.bytes.len() - 1 }
+        pub fn is_empty(&self) -> bool { self.bytes.len() == 1 }
+        pub fn to_str(&self) -> Result<&str, crate::str::Utf8Error> { crate::str::from_utf8(self.to_bytes()) }
+        pub fn to_string_lossy(&self) -> Cow<'_, str> { Cow::Owned(String::from_utf8_lossy(self.to_bytes())) }
+        pub fn to_owned(&self) -> CString { CString { inner: CStr { bytes: self.bytes.clone() } } }
+    }
+    impl fmt::Debug for CStr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { escape_c_bytes(self.to_bytes(), f) }
+    }
+    impl AsRef<CStr> for CStr {
+        fn as_ref(&self) -> &CStr { self }
+    }
+
+    #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct CString { inner: CStr }
+
+    impl CString {
+        pub fn new<T: Into<Vec<u8>>>(t: T) -> Result<CString, NulError> {
+            let mut bytes: Vec<u8> = t.into();
+            if let Some(position) = bytes.iter().position(|byte| *byte == 0) {
+                return Err(NulError(position, bytes));
+            }
+            bytes.push(0);
+            Ok(CString { inner: CStr { bytes: bytes } })
+        }
+        pub unsafe fn from_vec_unchecked(mut bytes: Vec<u8>) -> CString {
+            bytes.push(0);
+            CString { inner: CStr { bytes: bytes } }
+        }
+        pub fn as_c_str(&self) -> &CStr { &self.inner }
+        pub fn as_bytes(&self) -> &[u8] { self.inner.to_bytes() }
+        pub fn as_bytes_with_nul(&self) -> &[u8] { &self.inner.bytes }
+        pub fn into_bytes(self) -> Vec<u8> {
+            let mut bytes = self.inner.bytes;
+            bytes.pop();
+            bytes
+        }
+        pub fn into_bytes_with_nul(self) -> Vec<u8> { self.inner.bytes }
+        pub fn into_string(self) -> Result<String, IntoStringError> {
+            let bytes = self.into_bytes();
+            match String::from_utf8(bytes.clone()) {
+                Ok(text) => Ok(text),
+                Err(error) => Err(IntoStringError { inner: CString::new(bytes).unwrap(), error: error.utf8_error() }),
+            }
+        }
+        pub fn into_raw(self) -> *mut c_char {
+            let leaked = Box::leak(Box::new(self.inner.bytes));
+            leaked.as_mut_ptr() as *mut c_char
+        }
+        pub unsafe fn from_raw(ptr: *mut c_char) -> CString {
+            CString { inner: CStr { bytes: unsafe { c_string_bytes(ptr as *const c_char) } } }
+        }
+        pub fn into_boxed_c_str(self) -> Box<CStr> { Box::new(self.inner) }
+    }
+    impl Clone for CString {
+        fn clone(&self) -> CString { self.inner.to_owned() }
+    }
+    impl crate::ops::Deref for CString {
+        type Target = CStr;
+        fn deref(&self) -> &CStr { &self.inner }
+    }
+    impl AsRef<CStr> for CString {
+        fn as_ref(&self) -> &CStr { &self.inner }
+    }
+    impl fmt::Debug for CString {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { escape_c_bytes(self.as_bytes(), f) }
+    }
+    impl Default for CString {
+        fn default() -> CString { CString { inner: CStr { bytes: vec![0] } } }
+    }
+    impl From<&CStr> for CString {
+        fn from(value: &CStr) -> CString { value.to_owned() }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct NulError(usize, Vec<u8>);
+    impl NulError {
+        pub fn nul_position(&self) -> usize { self.0 }
+        pub fn into_vec(self) -> Vec<u8> { self.1 }
+    }
+    impl fmt::Display for NulError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "nul byte found in provided data at position: {}", self.0)
+        }
+    }
+    impl crate::error::Error for NulError {}
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum FromBytesWithNulError { InteriorNul { position: usize }, NotNulTerminated }
+    impl fmt::Display for FromBytesWithNulError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            match self {
+                FromBytesWithNulError::InteriorNul { position } => {
+                    write!(f, "data provided contains an interior nul byte at byte pos {}", position)
+                }
+                FromBytesWithNulError::NotNulTerminated => write!(f, "data provided is not nul terminated"),
+            }
+        }
+    }
+    impl crate::error::Error for FromBytesWithNulError {}
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct FromBytesUntilNulError(());
+    impl fmt::Display for FromBytesUntilNulError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "data provided does not contain a nul") }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct IntoStringError { inner: CString, error: crate::str::Utf8Error }
+    impl IntoStringError {
+        pub fn into_cstring(self) -> CString { self.inner }
+        pub fn utf8_error(&self) -> crate::str::Utf8Error { self.error }
+    }
+    impl fmt::Display for IntoStringError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "C string contained non-utf8 bytes") }
+    }
+
 
     #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
     pub struct OsString { inner: String }
@@ -5126,6 +5457,504 @@ pub mod fs {
     }
 }
 
+pub mod net {
+    use crate::fmt;
+    use crate::io::{self, Read, Write};
+    use crate::str::FromStr;
+
+    // Sockets are Python sockets the interpreter keeps by handle; a negative result sets the last OS error.
+    fn net_listen(host: &str, port: u16) -> isize;
+    fn net_connect(host: &str, port: u16) -> isize;
+    fn net_udp_bind(host: &str, port: u16) -> isize;
+    fn net_accept(handle: usize) -> isize;
+    fn net_read(handle: usize, buf: &mut [u8]) -> isize;
+    fn net_write(handle: usize, data: &[u8]) -> isize;
+    fn net_send_to(handle: usize, data: &[u8], host: &str, port: u16) -> isize;
+    fn net_recv_from(handle: usize, buf: &mut [u8], from: &mut String) -> isize;
+    fn net_address(handle: usize, peer: bool, out: &mut String) -> isize;
+    fn net_shutdown(handle: usize, how: u8) -> isize;
+    fn net_clone(handle: usize) -> isize;
+    fn net_close(handle: usize);
+    fn net_resolve(host: &str) -> Vec<String>;
+    fn net_parse_ipv4(text: &str) -> Option<[u8; 4]>;
+    fn net_parse_ipv6(text: &str) -> Option<[u16; 8]>;
+
+    fn checked(result: isize) -> io::Result<usize> {
+        if result < 0 { Err(io::Error::last_os_error()) } else { Ok(result as usize) }
+    }
+    fn address_of(handle: usize, peer: bool) -> io::Result<SocketAddr> {
+        let mut text = String::new();
+        checked(net_address(handle, peer, &mut text))?;
+        Ok(text.parse().unwrap())
+    }
+    fn first_address<A: ToSocketAddrs>(addr: A) -> io::Result<SocketAddr> {
+        match addr.to_socket_addrs()?.next() {
+            Some(address) => Ok(address),
+            None => Err(io::Error::new(io::ErrorKind::InvalidInput, "could not resolve to any addresses")),
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum AddrKind { Ip, Ipv4, Ipv6, Socket, SocketV4, SocketV6 }
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AddrParseError(AddrKind);
+    impl fmt::Display for AddrParseError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str(match self.0 {
+                AddrKind::Ip => "invalid IP address syntax",
+                AddrKind::Ipv4 => "invalid IPv4 address syntax",
+                AddrKind::Ipv6 => "invalid IPv6 address syntax",
+                AddrKind::Socket => "invalid socket address syntax",
+                AddrKind::SocketV4 => "invalid IPv4 socket address syntax",
+                AddrKind::SocketV6 => "invalid IPv6 socket address syntax",
+            })
+        }
+    }
+    impl crate::error::Error for AddrParseError {}
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub struct Ipv4Addr { octets: [u8; 4] }
+    impl Ipv4Addr {
+        pub const LOCALHOST: Ipv4Addr = Ipv4Addr { octets: [127, 0, 0, 1] };
+        pub const UNSPECIFIED: Ipv4Addr = Ipv4Addr { octets: [0, 0, 0, 0] };
+        pub const BROADCAST: Ipv4Addr = Ipv4Addr { octets: [255, 255, 255, 255] };
+        pub const fn new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr { Ipv4Addr { octets: [a, b, c, d] } }
+        pub fn octets(&self) -> [u8; 4] { self.octets }
+        pub fn to_bits(self) -> u32 { u32::from_be_bytes(self.octets) }
+        pub fn from_bits(bits: u32) -> Ipv4Addr { Ipv4Addr { octets: bits.to_be_bytes() } }
+        pub fn is_unspecified(&self) -> bool { self.octets == [0, 0, 0, 0] }
+        pub fn is_loopback(&self) -> bool { self.octets[0] == 127 }
+        pub fn is_private(&self) -> bool {
+            match self.octets {
+                [10, ..] => true,
+                [172, b, ..] => b >= 16 && b <= 31,
+                [192, 168, ..] => true,
+                _ => false,
+            }
+        }
+        pub fn is_link_local(&self) -> bool { self.octets[0] == 169 && self.octets[1] == 254 }
+        pub fn is_multicast(&self) -> bool { self.octets[0] >= 224 && self.octets[0] <= 239 }
+        pub fn is_broadcast(&self) -> bool { self.octets == [255, 255, 255, 255] }
+        pub fn is_documentation(&self) -> bool {
+            match self.octets {
+                [192, 0, 2, _] | [198, 51, 100, _] | [203, 0, 113, _] => true,
+                _ => false,
+            }
+        }
+        pub fn to_ipv6_mapped(&self) -> Ipv6Addr {
+            let [a, b, c, d] = self.octets;
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, ((a as u16) << 8) | b as u16, ((c as u16) << 8) | d as u16)
+        }
+    }
+    impl fmt::Display for Ipv4Addr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            let text = format!("{}.{}.{}.{}", self.octets[0], self.octets[1], self.octets[2], self.octets[3]);
+            f.pad(&text)
+        }
+    }
+    impl fmt::Debug for Ipv4Addr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(self, f) }
+    }
+    impl FromStr for Ipv4Addr {
+        type Err = AddrParseError;
+        fn from_str(s: &str) -> Result<Ipv4Addr, AddrParseError> {
+            match net_parse_ipv4(s) { Some(octets) => Ok(Ipv4Addr { octets: octets }), None => Err(AddrParseError(AddrKind::Ipv4)) }
+        }
+    }
+    impl From<[u8; 4]> for Ipv4Addr {
+        fn from(octets: [u8; 4]) -> Ipv4Addr { Ipv4Addr { octets: octets } }
+    }
+    impl From<u32> for Ipv4Addr {
+        fn from(bits: u32) -> Ipv4Addr { Ipv4Addr::from_bits(bits) }
+    }
+    impl From<Ipv4Addr> for u32 {
+        fn from(ip: Ipv4Addr) -> u32 { ip.to_bits() }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub struct Ipv6Addr { segments: [u16; 8] }
+    impl Ipv6Addr {
+        pub const LOCALHOST: Ipv6Addr = Ipv6Addr { segments: [0, 0, 0, 0, 0, 0, 0, 1] };
+        pub const UNSPECIFIED: Ipv6Addr = Ipv6Addr { segments: [0, 0, 0, 0, 0, 0, 0, 0] };
+        pub const fn new(a: u16, b: u16, c: u16, d: u16, e: u16, f: u16, g: u16, h: u16) -> Ipv6Addr {
+            Ipv6Addr { segments: [a, b, c, d, e, f, g, h] }
+        }
+        pub fn segments(&self) -> [u16; 8] { self.segments }
+        pub fn octets(&self) -> [u8; 16] {
+            let mut octets = [0u8; 16];
+            for index in 0..8 {
+                octets[index * 2] = (self.segments[index] >> 8) as u8;
+                octets[index * 2 + 1] = self.segments[index] as u8;
+            }
+            octets
+        }
+        pub fn is_unspecified(&self) -> bool { self.segments == [0; 8] }
+        pub fn is_loopback(&self) -> bool { self.segments == [0, 0, 0, 0, 0, 0, 0, 1] }
+        pub fn is_multicast(&self) -> bool { (self.segments[0] & 0xff00) == 0xff00 }
+        pub fn to_ipv4_mapped(&self) -> Option<Ipv4Addr> {
+            let s = self.segments;
+            if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff {
+                Some(Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8))
+            } else {
+                None
+            }
+        }
+    }
+    impl fmt::Display for Ipv6Addr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            if let Some(v4) = self.to_ipv4_mapped() {
+                return f.pad(&format!("::ffff:{}", v4));
+            }
+            let s = self.segments;
+            let mut best_start = 8;
+            let mut best_len = 0;
+            let mut index = 0;
+            while index < 8 {
+                if s[index] == 0 {
+                    let start = index;
+                    while index < 8 && s[index] == 0 {
+                        index += 1;
+                    }
+                    if index - start > best_len {
+                        best_start = start;
+                        best_len = index - start;
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+            let join = |parts: &[u16]| parts.iter().map(|part| format!("{:x}", part)).collect::<Vec<String>>().join(":");
+            let text = if best_len < 2 {
+                join(&s)
+            } else {
+                format!("{}::{}", join(&s[..best_start]), join(&s[best_start + best_len..]))
+            };
+            f.pad(&text)
+        }
+    }
+    impl fmt::Debug for Ipv6Addr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(self, f) }
+    }
+    impl FromStr for Ipv6Addr {
+        type Err = AddrParseError;
+        fn from_str(s: &str) -> Result<Ipv6Addr, AddrParseError> {
+            match net_parse_ipv6(s) { Some(segments) => Ok(Ipv6Addr { segments: segments }), None => Err(AddrParseError(AddrKind::Ipv6)) }
+        }
+    }
+    impl From<[u16; 8]> for Ipv6Addr {
+        fn from(segments: [u16; 8]) -> Ipv6Addr { Ipv6Addr { segments: segments } }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub enum IpAddr { V4(Ipv4Addr), V6(Ipv6Addr) }
+    impl IpAddr {
+        pub fn is_ipv4(&self) -> bool { match self { IpAddr::V4(_) => true, IpAddr::V6(_) => false } }
+        pub fn is_ipv6(&self) -> bool { !self.is_ipv4() }
+        pub fn is_loopback(&self) -> bool { match self { IpAddr::V4(ip) => ip.is_loopback(), IpAddr::V6(ip) => ip.is_loopback() } }
+        pub fn is_unspecified(&self) -> bool {
+            match self { IpAddr::V4(ip) => ip.is_unspecified(), IpAddr::V6(ip) => ip.is_unspecified() }
+        }
+        pub fn is_multicast(&self) -> bool { match self { IpAddr::V4(ip) => ip.is_multicast(), IpAddr::V6(ip) => ip.is_multicast() } }
+    }
+    impl fmt::Display for IpAddr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            match self { IpAddr::V4(ip) => fmt::Display::fmt(ip, f), IpAddr::V6(ip) => fmt::Display::fmt(ip, f) }
+        }
+    }
+    impl fmt::Debug for IpAddr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(self, f) }
+    }
+    impl FromStr for IpAddr {
+        type Err = AddrParseError;
+        fn from_str(s: &str) -> Result<IpAddr, AddrParseError> {
+            if let Some(octets) = net_parse_ipv4(s) {
+                return Ok(IpAddr::V4(Ipv4Addr { octets: octets }));
+            }
+            match net_parse_ipv6(s) { Some(segments) => Ok(IpAddr::V6(Ipv6Addr { segments: segments })), None => Err(AddrParseError(AddrKind::Ip)) }
+        }
+    }
+    impl From<Ipv4Addr> for IpAddr {
+        fn from(ip: Ipv4Addr) -> IpAddr { IpAddr::V4(ip) }
+    }
+    impl From<Ipv6Addr> for IpAddr {
+        fn from(ip: Ipv6Addr) -> IpAddr { IpAddr::V6(ip) }
+    }
+    impl From<[u8; 4]> for IpAddr {
+        fn from(octets: [u8; 4]) -> IpAddr { IpAddr::V4(Ipv4Addr { octets: octets }) }
+    }
+    impl From<[u16; 8]> for IpAddr {
+        fn from(segments: [u16; 8]) -> IpAddr { IpAddr::V6(Ipv6Addr { segments: segments }) }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub struct SocketAddrV4 { ip: Ipv4Addr, port: u16 }
+    impl SocketAddrV4 {
+        pub const fn new(ip: Ipv4Addr, port: u16) -> SocketAddrV4 { SocketAddrV4 { ip: ip, port: port } }
+        pub fn ip(&self) -> &Ipv4Addr { &self.ip }
+        pub fn port(&self) -> u16 { self.port }
+        pub fn set_ip(&mut self, ip: Ipv4Addr) { self.ip = ip }
+        pub fn set_port(&mut self, port: u16) { self.port = port }
+    }
+    impl fmt::Display for SocketAddrV4 {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.pad(&format!("{}:{}", self.ip, self.port)) }
+    }
+    impl fmt::Debug for SocketAddrV4 {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(self, f) }
+    }
+    impl FromStr for SocketAddrV4 {
+        type Err = AddrParseError;
+        fn from_str(s: &str) -> Result<SocketAddrV4, AddrParseError> {
+            match s.parse::<SocketAddr>() {
+                Ok(SocketAddr::V4(address)) => Ok(address),
+                _ => Err(AddrParseError(AddrKind::SocketV4)),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub struct SocketAddrV6 { ip: Ipv6Addr, port: u16, flowinfo: u32, scope_id: u32 }
+    impl SocketAddrV6 {
+        pub const fn new(ip: Ipv6Addr, port: u16, flowinfo: u32, scope_id: u32) -> SocketAddrV6 {
+            SocketAddrV6 { ip: ip, port: port, flowinfo: flowinfo, scope_id: scope_id }
+        }
+        pub fn ip(&self) -> &Ipv6Addr { &self.ip }
+        pub fn port(&self) -> u16 { self.port }
+        pub fn flowinfo(&self) -> u32 { self.flowinfo }
+        pub fn scope_id(&self) -> u32 { self.scope_id }
+        pub fn set_ip(&mut self, ip: Ipv6Addr) { self.ip = ip }
+        pub fn set_port(&mut self, port: u16) { self.port = port }
+    }
+    impl fmt::Display for SocketAddrV6 {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            if self.scope_id == 0 {
+                f.pad(&format!("[{}]:{}", self.ip, self.port))
+            } else {
+                f.pad(&format!("[{}%{}]:{}", self.ip, self.scope_id, self.port))
+            }
+        }
+    }
+    impl fmt::Debug for SocketAddrV6 {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(self, f) }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub enum SocketAddr { V4(SocketAddrV4), V6(SocketAddrV6) }
+    impl SocketAddr {
+        pub fn new(ip: IpAddr, port: u16) -> SocketAddr {
+            match ip {
+                IpAddr::V4(ip) => SocketAddr::V4(SocketAddrV4::new(ip, port)),
+                IpAddr::V6(ip) => SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0)),
+            }
+        }
+        pub fn ip(&self) -> IpAddr {
+            match self { SocketAddr::V4(address) => IpAddr::V4(address.ip), SocketAddr::V6(address) => IpAddr::V6(address.ip) }
+        }
+        pub fn port(&self) -> u16 { match self { SocketAddr::V4(address) => address.port, SocketAddr::V6(address) => address.port } }
+        pub fn set_port(&mut self, port: u16) {
+            match self { SocketAddr::V4(address) => address.port = port, SocketAddr::V6(address) => address.port = port }
+        }
+        pub fn set_ip(&mut self, ip: IpAddr) { *self = SocketAddr::new(ip, self.port()) }
+        pub fn is_ipv4(&self) -> bool { match self { SocketAddr::V4(_) => true, SocketAddr::V6(_) => false } }
+        pub fn is_ipv6(&self) -> bool { !self.is_ipv4() }
+    }
+    impl fmt::Display for SocketAddr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            match self { SocketAddr::V4(address) => fmt::Display::fmt(address, f), SocketAddr::V6(address) => fmt::Display::fmt(address, f) }
+        }
+    }
+    impl fmt::Debug for SocketAddr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(self, f) }
+    }
+    impl FromStr for SocketAddr {
+        type Err = AddrParseError;
+        fn from_str(s: &str) -> Result<SocketAddr, AddrParseError> {
+            let error = AddrParseError(AddrKind::Socket);
+            if let Some(rest) = s.strip_prefix('[') {
+                let (ip, port) = match rest.split_once("]:") { Some(parts) => parts, None => return Err(error) };
+                let segments = match net_parse_ipv6(ip) { Some(segments) => segments, None => return Err(error) };
+                let port = match port.parse::<u16>() { Ok(port) => port, Err(_) => return Err(error) };
+                return Ok(SocketAddr::V6(SocketAddrV6::new(Ipv6Addr { segments: segments }, port, 0, 0)));
+            }
+            let (ip, port) = match s.rsplit_once(':') { Some(parts) => parts, None => return Err(error) };
+            let octets = match net_parse_ipv4(ip) { Some(octets) => octets, None => return Err(error) };
+            match port.parse::<u16>() {
+                Ok(port) => Ok(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr { octets: octets }, port))),
+                Err(_) => Err(error),
+            }
+        }
+    }
+    impl From<SocketAddrV4> for SocketAddr {
+        fn from(address: SocketAddrV4) -> SocketAddr { SocketAddr::V4(address) }
+    }
+    impl From<SocketAddrV6> for SocketAddr {
+        fn from(address: SocketAddrV6) -> SocketAddr { SocketAddr::V6(address) }
+    }
+    impl<I: Into<IpAddr>> From<(I, u16)> for SocketAddr {
+        fn from(pair: (I, u16)) -> SocketAddr { SocketAddr::new(pair.0.into(), pair.1) }
+    }
+
+    // Every implementation yields a vector iterator, so the trait names it instead of an Iter type.
+    pub trait ToSocketAddrs {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>>;
+    }
+    fn resolve(host: &str, port: u16) -> io::Result<crate::vec::IntoIter<SocketAddr>> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, port)].into_iter());
+        }
+        let found: Vec<SocketAddr> = net_resolve(host).iter().map(|ip| SocketAddr::new(ip.parse().unwrap(), port)).collect();
+        if found.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::Other, "failed to lookup address information: Name or service not known"));
+        }
+        Ok(found.into_iter())
+    }
+    impl ToSocketAddrs for SocketAddr {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { Ok(vec![*self].into_iter()) }
+    }
+    impl ToSocketAddrs for SocketAddrV4 {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { Ok(vec![SocketAddr::V4(*self)].into_iter()) }
+    }
+    impl ToSocketAddrs for str {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> {
+            if let Ok(address) = self.parse::<SocketAddr>() {
+                return Ok(vec![address].into_iter());
+            }
+            match self.rsplit_once(':') {
+                Some((host, port)) => match port.parse::<u16>() {
+                    Ok(port) => resolve(host, port),
+                    Err(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid port value")),
+                },
+                None => Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid socket address")),
+            }
+        }
+    }
+    impl ToSocketAddrs for &str {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { (**self).to_socket_addrs() }
+    }
+    impl ToSocketAddrs for String {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { self.as_str().to_socket_addrs() }
+    }
+    impl ToSocketAddrs for (&str, u16) {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { resolve(self.0, self.1) }
+    }
+    impl ToSocketAddrs for (String, u16) {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { resolve(&self.0, self.1) }
+    }
+    impl ToSocketAddrs for (IpAddr, u16) {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { Ok(vec![SocketAddr::new(self.0, self.1)].into_iter()) }
+    }
+    impl ToSocketAddrs for (Ipv4Addr, u16) {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> {
+            Ok(vec![SocketAddr::new(IpAddr::V4(self.0), self.1)].into_iter())
+        }
+    }
+    impl<T: ToSocketAddrs + ?Sized> ToSocketAddrs for &T {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { (**self).to_socket_addrs() }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Shutdown { Read, Write, Both }
+
+    #[derive(Debug)]
+    pub struct TcpListener { handle: usize }
+    impl TcpListener {
+        pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListener> {
+            let address = first_address(addr)?;
+            crate::intrinsics::track_drops();
+            Ok(TcpListener { handle: checked(net_listen(&address.ip().to_string(), address.port()))? })
+        }
+        pub fn local_addr(&self) -> io::Result<SocketAddr> { address_of(self.handle, false) }
+        pub fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
+            let stream = TcpStream { handle: checked(net_accept(self.handle))? };
+            let peer = stream.peer_addr()?;
+            Ok((stream, peer))
+        }
+        pub fn incoming(&self) -> Incoming<'_> { Incoming { listener: self } }
+        pub fn try_clone(&self) -> io::Result<TcpListener> { Ok(TcpListener { handle: checked(net_clone(self.handle))? }) }
+        pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> { Ok(()) }
+    }
+    impl Drop for TcpListener {
+        fn drop(&mut self) { net_close(self.handle) }
+    }
+    pub struct Incoming<'a> { listener: &'a TcpListener }
+    impl<'a> Iterator for Incoming<'a> {
+        type Item = io::Result<TcpStream>;
+        fn next(&mut self) -> Option<io::Result<TcpStream>> { Some(self.listener.accept().map(|pair| pair.0)) }
+    }
+
+    #[derive(Debug)]
+    pub struct TcpStream { handle: usize }
+    impl TcpStream {
+        pub fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<TcpStream> {
+            let address = first_address(addr)?;
+            crate::intrinsics::track_drops();
+            Ok(TcpStream { handle: checked(net_connect(&address.ip().to_string(), address.port()))? })
+        }
+        pub fn peer_addr(&self) -> io::Result<SocketAddr> { address_of(self.handle, true) }
+        pub fn local_addr(&self) -> io::Result<SocketAddr> { address_of(self.handle, false) }
+        pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+            let code = match how { Shutdown::Read => 0, Shutdown::Write => 1, Shutdown::Both => 2 };
+            checked(net_shutdown(self.handle, code))?;
+            Ok(())
+        }
+        pub fn try_clone(&self) -> io::Result<TcpStream> { Ok(TcpStream { handle: checked(net_clone(self.handle))? }) }
+        pub fn set_nodelay(&self, nodelay: bool) -> io::Result<()> { Ok(()) }
+        pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> { Ok(()) }
+    }
+    impl Drop for TcpStream {
+        fn drop(&mut self) { net_close(self.handle) }
+    }
+    impl Read for TcpStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { checked(net_read(self.handle, buf)) }
+        fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
+            let mut bytes = Vec::new();
+            let count = self.read_to_end(&mut bytes)?;
+            match String::from_utf8(bytes) {
+                Ok(text) => {
+                    buf.push_str(&text);
+                    Ok(count)
+                }
+                Err(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "stream did not contain valid UTF-8")),
+            }
+        }
+    }
+    impl Write for TcpStream {
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> { checked(net_write(self.handle, data)) }
+        fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+            let mut sent = 0;
+            while sent < data.len() {
+                sent += checked(net_write(self.handle, &data[sent..]))?;
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct UdpSocket { handle: usize }
+    impl UdpSocket {
+        pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<UdpSocket> {
+            let address = first_address(addr)?;
+            crate::intrinsics::track_drops();
+            Ok(UdpSocket { handle: checked(net_udp_bind(&address.ip().to_string(), address.port()))? })
+        }
+        pub fn local_addr(&self) -> io::Result<SocketAddr> { address_of(self.handle, false) }
+        pub fn peer_addr(&self) -> io::Result<SocketAddr> { address_of(self.handle, true) }
+        pub fn send_to<A: ToSocketAddrs>(&self, buf: &[u8], addr: A) -> io::Result<usize> {
+            let address = first_address(addr)?;
+            checked(net_send_to(self.handle, buf, &address.ip().to_string(), address.port()))
+        }
+        pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            let mut from = String::new();
+            let count = checked(net_recv_from(self.handle, buf, &mut from))?;
+            Ok((count, from.parse().unwrap()))
+        }
+        pub fn try_clone(&self) -> io::Result<UdpSocket> { Ok(UdpSocket { handle: checked(net_clone(self.handle))? }) }
+    }
+    impl Drop for UdpSocket {
+        fn drop(&mut self) { net_close(self.handle) }
+    }
+}
+
 pub mod env {
     use crate::ffi::{OsStr, OsString};
     use crate::iter::Lazy;
@@ -5410,6 +6239,13 @@ pub mod process {
     }
 
     pub fn id() -> u32 { crate::intrinsics::process_id() }
+}
+
+pub mod os {
+    pub mod raw {
+        pub use crate::ffi::{c_char, c_double, c_float, c_int, c_long, c_longlong, c_schar, c_short, c_uchar, c_uint,
+                             c_ulong, c_ulonglong, c_ushort, c_void};
+    }
 }
 pub mod borrow {
     pub trait Borrow<Borrowed: ?Sized> {
