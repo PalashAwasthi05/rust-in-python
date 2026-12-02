@@ -1505,6 +1505,7 @@ VALUE_KINDS = {"fn", "const", "static"}
 CFG_FLAGS = {"debug_assertions", "unix"}
 CFG_VALUES = {"target_family": {"unix"}, "target_pointer_width": {"64"}, "target_endian": {"little"},
               "panic": {"unwind"}, "target_os": {sys.platform.replace("darwin", "macos")},
+              "target_arch": {os.uname().machine.replace("arm64", "aarch64")},
               "target_has_atomic": {"8", "16", "32", "64", "ptr"}}
 
 
@@ -18679,18 +18680,11 @@ INTRINSICS["refcell_value"] = rust_cell_value
 
 
 @intrinsic
-def rust_duration_debug(interpreter, result, nanos, formatter):
-    if nanos >= 1_000_000_000:
-        text = f"{format_float(nanos / 1e9, False)}s"
-    elif nanos >= 1_000_000:
-        text = f"{format_float(nanos / 1e6, False)}ms"
-    elif nanos >= 1_000:
-        text = f"{format_float(nanos / 1e3, False)}µs"
-    else:
-        text = f"{nanos}ns"
-    stored = formatter.read()
-    formatter.write(Value(stored.constructor, (stored.fields[0] + text, stored.fields[1])))
-    return interpreter.variant(result, "Ok", None)
+def rust_float_seconds_nanos(interpreter, result, secs):
+    from fractions import Fraction
+    if math.isnan(secs) or math.isinf(secs):
+        return -1
+    return round(Fraction(secs) * 1_000_000_000)
 
 
 @intrinsic
@@ -18702,7 +18696,7 @@ def rust_clock_nanos(interpreter, result):
 @intrinsic
 def rust_wall_nanos(interpreter, result):
     import time
-    return time.time_ns()
+    return time.time_ns() + getattr(interpreter, "clock_offset", 0)
 
 
 @intrinsic
@@ -18769,6 +18763,18 @@ def rust_detached_ref(interpreter, result, value):
     return shared(value)
 
 
+def claim_fd(interpreter, fd):
+    """Number a newly opened descriptor as a fresh rustc binary would see it: the lowest number from 3 not in use."""
+    numbers = interpreter.__dict__.setdefault("virtual_fds", {})
+    taken = set(numbers.values())
+    numbers[fd] = next(number for number in itertools.count(3) if number not in taken)
+    return fd
+
+
+def release_fd(interpreter, fd):
+    interpreter.__dict__.setdefault("virtual_fds", {}).pop(fd, None)
+
+
 def os_call(interpreter, result, action):
     """Ok(action()) for an OS operation, or Err(errno) when it raises, as std's raw OS results."""
     try:
@@ -18785,7 +18791,7 @@ def rust_fs_open(interpreter, result, path, read, write, append, truncate, creat
         flags |= os.O_CREAT | os.O_EXCL
     else:
         flags |= (os.O_CREAT if create else 0) | (os.O_TRUNC if truncate else 0)
-    return os_call(interpreter, result, lambda: os.open(text_of(path), flags, 0o666))
+    return os_call(interpreter, result, lambda: claim_fd(interpreter, os.open(text_of(path), flags, 0o666)))
 
 
 @intrinsic
@@ -18821,6 +18827,7 @@ def rust_fs_seek(interpreter, result, fd, offset, whence):
 
 @intrinsic
 def rust_fs_close(interpreter, result, fd):
+    release_fd(interpreter, fd)
     try:
         os.close(fd)
     except OSError:
@@ -18829,7 +18836,7 @@ def rust_fs_close(interpreter, result, fd):
 
 @intrinsic
 def rust_fs_dup(interpreter, result, fd):
-    return os_call(interpreter, result, lambda: os.dup(fd))
+    return os_call(interpreter, result, lambda: claim_fd(interpreter, os.dup(fd)))
 
 
 @intrinsic
@@ -18846,19 +18853,39 @@ def rust_fs_set_len(interpreter, result, fd, size):
 def rust_fs_describe(interpreter, result, fd):
     import fcntl
     access = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
-    return make_tuple(interpreter, result, os.readlink(f"/proc/self/fd/{fd}"), access != os.O_WRONLY,
-                      access != os.O_RDONLY)
+    return make_tuple(interpreter, result, rust_fs_raw_fd(interpreter, None, fd), os.readlink(f"/proc/self/fd/{fd}"),
+                      access != os.O_WRONLY, access != os.O_RDONLY)
+
+
+@intrinsic
+def rust_fs_raw_fd(interpreter, result, fd):
+    return interpreter.__dict__.setdefault("virtual_fds", {}).get(fd, fd)
+
+
+@intrinsic
+def rust_fs_real_fd(interpreter, result, number):
+    numbers = interpreter.__dict__.setdefault("virtual_fds", {})
+    return next((fd for fd, virtual in numbers.items() if virtual == number), number)
 
 
 @intrinsic
 def rust_fs_stat(interpreter, result, path, follow, fd):
-    import stat
+    import ctypes
 
     def status():
         info = os.stat(fd) if fd >= 0 else os.stat(text_of(path), follow_symlinks=follow)
-        kind = 1 if stat.S_ISDIR(info.st_mode) else 2 if stat.S_ISLNK(info.st_mode) else 0 if stat.S_ISREG(
-            info.st_mode) else 3
-        return make_tuple(interpreter, element_type(result), info.st_size, kind, info.st_mode & 0o7777)
+        birth, buffer = None, ctypes.create_string_buffer(256)
+        libc = ctypes.CDLL(None, use_errno=True)
+        if hasattr(libc, "statx"):
+            location = b"" if fd >= 0 else text_of(path).encode()
+            flags = 0x1000 if fd >= 0 else 0 if follow else 0x100
+            if libc.statx(fd if fd >= 0 else -100, location, flags, 0x800, buffer) == 0 and int.from_bytes(
+                    buffer.raw[:4], "little") & 0x800:
+                birth = int.from_bytes(buffer.raw[80:88], "little", signed=True) * 1_000_000_000 + int.from_bytes(
+                    buffer.raw[88:92], "little")
+        return ArrayValue((info.st_mode, info.st_size, info.st_ino, info.st_dev, info.st_nlink, info.st_uid, info.st_gid,
+                           info.st_rdev, info.st_blksize, info.st_blocks, info.st_atime_ns, info.st_mtime_ns,
+                           info.st_ctime_ns, birth or 0, int(birth is not None)))
     return os_call(interpreter, result, status)
 
 
@@ -18885,6 +18912,7 @@ def rust_fs_path_op(interpreter, result, operation, path, other):
         "rename": lambda: os.rename(path, other),
         "copy": copy,
         "hard_link": lambda: os.link(path, other),
+        "symlink": lambda: os.symlink(path, other),
         "set_current_dir": lambda: os.chdir(path),
     }
     return os_call(interpreter, result, lambda: actions[text_of(operation)]() or 0)
@@ -18947,16 +18975,24 @@ def rust_process_spawn(interpreter, result, program, arguments, variables, clear
         else:
             environment.pop(key, None)
     capture = interpreter.stdout is not sys.stdout and stdout.fields[0] == 0
-    opened, parents, streams = [], [], []
+    opened, parents, streams, temporary = [], [], [], []
     for (mode, fd), child_reads in zip((stdin.fields, stdout.fields, stderr.fields), (True, False, False)):
         if mode == 1 or (capture and not child_reads and not streams[1:]):
             read, write = os.pipe()
             opened.extend((read, write))
+            if mode == 1:
+                claim_fd(interpreter, read)
+                claim_fd(interpreter, write)
+                temporary.append(read if child_reads else write)
             streams.append(read if child_reads else write)
             parents.append(write if child_reads else read)
         else:
             streams.append(None if mode == 0 else subprocess.DEVNULL if mode == 2 else fd)
             parents.append(-1)
+            if mode == 2:
+                temporary.append(claim_fd(interpreter, ("null", len(streams))))
+    for fd in temporary:
+        release_fd(interpreter, fd)
     interpreter.stdout.flush()
     sys.stderr.flush()
     try:
@@ -18965,6 +19001,7 @@ def rust_process_spawn(interpreter, result, program, arguments, variables, clear
                                  stderr=streams[2])
     except OSError as failure:
         for fd in opened:
+            release_fd(interpreter, fd)
             os.close(fd)
         return interpreter.variant(result, "Err", failure.errno or 0)
     for fd in streams:
@@ -18995,6 +19032,30 @@ def rust_process_wait(interpreter, result, pid, block):
         print(b"".join(copier[1]).decode("utf-8", errors="replace"), end="", file=interpreter.stdout)
         CHILDREN[pid] = (child, None)
     return interpreter.variant(result, "Ok", status << 8 if status >= 0 else -status)
+
+
+@intrinsic
+def rust_process_exec(interpreter, result, program, arguments, variables, clear, directory):
+    import shutil
+    environment = {} if clear else dict(os.environ)
+    for pair in items_of(variables):
+        key, value = text_of(pair.fields[0]), pair.fields[1].fields
+        if value:
+            environment[key] = text_of(value[0])
+        else:
+            environment.pop(key, None)
+    interpreter.stdout.flush()
+    sys.stderr.flush()
+    try:
+        if text_of(directory):
+            os.chdir(text_of(directory))
+        program = text_of(program)
+        found = program if "/" in program else shutil.which(program, path=environment.get("PATH", os.defpath))
+        if found is None:
+            return 2
+        os.execve(found, [text_of(item) for item in items_of(arguments)], environment)
+    except OSError as failure:
+        return failure.errno or 0
 
 
 @intrinsic
@@ -19888,6 +19949,7 @@ def socket_handle(interpreter, sock):
     sock.setblocking(False)
     handle = max(sockets, default=-1) + 1
     sockets[handle] = sock
+    claim_fd(interpreter, sock.fileno())
     return handle
 
 
@@ -20011,7 +20073,9 @@ def rust_net_clone(interpreter, result, handle):
 
 @intrinsic
 def rust_net_close(interpreter, result, handle):
-    interpreter.sockets.pop(handle).close()
+    sock = interpreter.sockets.pop(handle)
+    release_fd(interpreter, sock.fileno())
+    sock.close()
 
 
 @intrinsic

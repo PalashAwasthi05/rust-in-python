@@ -1,0 +1,17 @@
+0
+Permissions(FilePermissions { mode: 0o100644 (-rw-r--r--) })
+100644
+FileType { is_file: true, is_dir: false, is_symlink: false, .. }
+420 5
+true
+true
+600
+Permissions(FilePermissions { mode: 0o000755 }) false
+"a.txt"
+true
+true
+true
+true
+true
+true
+true

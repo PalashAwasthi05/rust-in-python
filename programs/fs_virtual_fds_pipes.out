@@ -1,0 +1,5 @@
+0
+File { fd: 3
+abc
+File { fd: 4
+File { fd: 5 exit status: 0
