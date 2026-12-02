@@ -1101,6 +1101,20 @@ impl {T} {
     pub fn checked_sub_unsigned(self, rhs: {U}) -> Option<{T}>;
     pub fn checked_add_unsigned(self, rhs: {U}) -> Option<{T}>;
     pub fn is_multiple_of(self, rhs: {T}) -> bool;
+    pub fn to_be(self) -> {T} { self.swap_bytes() }
+    pub fn to_le(self) -> {T} { self }
+    pub fn from_be(x: {T}) -> {T} { x.swap_bytes() }
+    pub fn from_le(x: {T}) -> {T} { x }
+    pub fn cast_unsigned(self) -> {U} { self as {U} }
+    pub fn cast_signed(self) -> {S} { self as {S} }
+    pub fn unbounded_shl(self, rhs: u32) -> {T} { if rhs < {T}::BITS { self << rhs } else { 0 } }
+    pub fn unbounded_shr(self, rhs: u32) -> {T} { if rhs < {T}::BITS { self >> rhs } else { self >> ({T}::BITS - 1) >> 1 } }
+    pub fn strict_add(self, rhs: {T}) -> {T} { self + rhs }
+    pub fn strict_sub(self, rhs: {T}) -> {T} { self - rhs }
+    pub fn strict_mul(self, rhs: {T}) -> {T} { self * rhs }
+    pub fn strict_div(self, rhs: {T}) -> {T} { self / rhs }
+    pub fn strict_rem(self, rhs: {T}) -> {T} { self % rhs }
+    pub fn strict_pow(self, exp: u32) -> {T} { self.pow(exp) }
 }
 impl crate::str::FromStr for {T} {
     type Err = crate::num::ParseIntError;
@@ -1124,6 +1138,10 @@ impl {T} {
     pub fn div_ceil(self, rhs: {T}) -> {T} {
         let quotient = self / rhs;
         if self % rhs > 0 { quotient + 1 } else { quotient }
+    }
+    pub fn checked_next_multiple_of(self, rhs: {T}) -> Option<{T}> {
+        if rhs == 0 { return None; }
+        match self % rhs { 0 => Some(self), remainder => self.checked_add(rhs - remainder) }
     }
 }
 """
@@ -1173,6 +1191,22 @@ impl {T} {
     pub fn is_sign_positive(self) -> bool;
     pub fn is_sign_negative(self) -> bool;
     pub fn is_normal(self) -> bool;
+    pub fn is_subnormal(self) -> bool { self.classify() == crate::num::FpCategory::Subnormal }
+    pub fn classify(self) -> crate::num::FpCategory {
+        if self.is_nan() { crate::num::FpCategory::Nan }
+        else if self.is_infinite() { crate::num::FpCategory::Infinite }
+        else if self == 0.0 { crate::num::FpCategory::Zero }
+        else if self.is_normal() { crate::num::FpCategory::Normal }
+        else { crate::num::FpCategory::Subnormal }
+    }
+    pub fn midpoint(self, other: {T}) -> {T};
+    pub fn next_up(self) -> {T} {
+        if self.is_nan() || self == {T}::INFINITY { return self; }
+        if self == 0.0 { return {T}::from_bits(1); }
+        let bits = self.to_bits();
+        {T}::from_bits(if self > 0.0 { bits + 1 } else { bits - 1 })
+    }
+    pub fn next_down(self) -> {T} { -(-self).next_up() }
     pub fn total_cmp(&self, other: &{T}) -> crate::cmp::Ordering;
     pub fn to_bits(self) -> {B};
     pub fn from_bits(bits: {B}) -> {T};
@@ -1194,6 +1228,8 @@ SCALAR_STD = "pub mod num {\n    pub use crate::num_wrapping::{Saturating, Wrapp
     pub struct ParseIntError { kind: IntErrorKind }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum IntErrorKind { Empty, InvalidDigit, PosOverflow, NegOverflow, Zero }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FpCategory { Nan, Infinite, Zero, Subnormal, Normal }
     impl ParseIntError {
         pub fn kind(&self) -> &IntErrorKind { &self.kind }
     }
@@ -4946,8 +4982,6 @@ class Parser:
                 return STATIC_STR
             if static_string and not lifetime:
                 raise token.error("missing lifetime specifier")
-            if lifetime and lifetime.text == "'static" and mutable:
-                raise lifetime.error("mutable 'static references are unsupported")
             if lifetime and lifetime.text != "'static" and (signature is None or lifetime.text not in signature):
                 raise lifetime.error(f"undeclared or unsupported lifetime {lifetime.text}")
             return ReferenceType(self.type_name(signature=signature), mutable, lifetime.text if lifetime else None)
@@ -11614,6 +11648,10 @@ class Checker:
             return NEVER
         base = actual.inner if isinstance(actual, ReferenceType) else actual
         base = self.resolve(base)
+        if (name in {"get", "get_mut"} and len(rest) == 1 and rest[0].kind == "range_value"
+                and (isinstance(base, (SliceType, ArrayType)) or isinstance(base, AppliedType) and base.name == VEC)):
+            expr.token = replace(expr.token, text=f"{name}_range")
+            return self.method_type(expr, scope, expected)
         if isinstance(base, TypeVariable) and (base.integer_literal or base.float_literal):
             representative = "f64" if base.float_literal else "i32"
             if not any(name in trait.methods and self.implements(representative, trait_name)
@@ -17471,11 +17509,14 @@ def method_get(interpreter, result, items, index):
         start, stop = interpreter.range_bounds(index, len(items_of(items)))
         if start is None:
             return option(interpreter, result)
-        return option(interpreter, result, SliceAddress(*interpreter.slice_parts(items), start, stop))
+        root, offset = interpreter.slice_parts(items)
+        return option(interpreter, result, SliceAddress(root, offset + start, offset + stop))
     return option(interpreter, result, child(items, index)) if index < len(items_of(items)) else option(interpreter, result)
 
 
 INTRINSICS[".get_mut"] = method_get
+INTRINSICS[".get_range"] = method_get
+INTRINSICS[".get_mut_range"] = method_get
 
 
 @intrinsic
@@ -19170,11 +19211,11 @@ def float_extreme(pick):
 
 
 for _name, _function in {
-    "floor": lambda x: float(math.floor(x)) if math.isfinite(x) else x,
-    "ceil": lambda x: float(math.ceil(x)) if math.isfinite(x) else x,
-    "round": rust_round, "round_ties_even": lambda x: float(round(x)) if math.isfinite(x) else x,
-    "trunc": lambda x: float(math.trunc(x)) if math.isfinite(x) else x,
-    "fract": lambda x: x - math.trunc(x) if math.isfinite(x) else math.nan,
+    "floor": lambda x: math.copysign(math.floor(x), x) if math.isfinite(x) else x,
+    "ceil": lambda x: math.copysign(math.ceil(x), x) if math.isfinite(x) else x,
+    "round": rust_round, "round_ties_even": lambda x: math.copysign(round(x), x) if math.isfinite(x) else x,
+    "trunc": lambda x: math.copysign(math.trunc(x), x) if math.isfinite(x) else x,
+    "fract": lambda x: x - math.copysign(math.trunc(x), x) if math.isfinite(x) else math.nan,
     "cbrt": lambda x: math.copysign(abs(x) ** (1 / 3), x) if math.isfinite(x) else x,
     "powi": safe(lambda x, n: math.pow(x, n)), "powf": safe(math.pow), "exp": safe(math.exp),
     "exp2": safe(lambda x: math.pow(2.0, x)), "exp_m1": safe(math.expm1),
@@ -20806,6 +20847,13 @@ def rust_from_utf8(interpreter, result, data):
 @intrinsic
 def rust_box_unsized(interpreter, result, value):
     return BoxValue(Address(Binding(value, True)), result.arguments[0])
+
+
+@intrinsic
+def rust_slice_regroup(interpreter, result, items, size):
+    values = items_of(items)
+    return Address(Binding(ArrayValue(tuple(ArrayValue(values[start:start + size])
+                                            for start in range(0, len(values), size))), False))
 
 
 def any_downcast(interpreter, result, this):
