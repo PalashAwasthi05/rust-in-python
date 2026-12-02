@@ -1,0 +1,13 @@
+0
+closure ref 2
+head hello
+boxed 1
+[1, 2, 1, 9]
+13 4
+round 0
+guard dropped
+consumed
+guard dropped
+round 1
+counter 2
+[(1, 2), (2, 1)] 3

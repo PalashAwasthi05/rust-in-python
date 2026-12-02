@@ -2642,6 +2642,13 @@ def is_static_str(annotation):
     return is_str_reference(annotation) and is_static_reference(annotation)
 
 
+def named_result_lifetime(result):
+    """The lifetimes a function type declares in scope for its result, like `'a` in `dyn Fn() -> &'a T`."""
+    if isinstance(result, ReferenceType) and result.lifetime:
+        return {result.lifetime: set()}
+    return {}
+
+
 def is_static_reference(annotation):
     return isinstance(annotation, ReferenceType) and not annotation.mutable and annotation.lifetime == "'static"
 
@@ -2651,6 +2658,10 @@ def contained_references(annotation, seen=()):
     struct or enum with reference fields holds in its type arguments and fields."""
     if isinstance(annotation, ReferenceType):
         yield annotation
+        return
+    if isinstance(annotation, DynType) and annotation.lifetime:
+        # A trait object bounded by a lifetime, like `Box<dyn Fn() + 'a>`, may hold borrows for that lifetime.
+        yield ReferenceType(annotation, False, annotation.lifetime)
         return
     if borrowing_iterator(annotation):
         # A built-in iterator over a borrowed collection, like `s.chars()` inside Peekable, borrows its source.
@@ -3704,6 +3715,8 @@ class DynType:
     trait: str
     bindings: tuple = ()
     arguments: tuple = ()
+    # A non-'static lifetime bound, like `'a` in `dyn Fn() + 'a`, which a value of the type borrows for.
+    lifetime: str | None = field(default=None, compare=False)
 
     def __str__(self):
         if self.arguments:
@@ -4035,7 +4048,7 @@ def substitute(annotation, arguments, *, defer_const=False):
     if isinstance(annotation, DynType):
         return DynType(annotation.trait, tuple((name, substitute(value, arguments))
                                                 for name, value in annotation.bindings),
-                       tuple(substitute(value, arguments) for value in annotation.arguments))
+                       tuple(substitute(value, arguments) for value in annotation.arguments), annotation.lifetime)
     return arguments.get(annotation, annotation)
 
 
@@ -4937,11 +4950,14 @@ class Parser:
                     if not self.accept(","):
                         break
                 self.expect(">")
+            lifetime = None
             while self.current.text == "+" and (is_lifetime(self.peek()) or self.peek() in {"Send", "Sync", "Unpin"}):
-                # Auto traits and lifetime bounds on trait objects do not change behaviour here.
+                # Auto traits do not change behaviour here.
                 self.advance()
-                self.advance()
-            return DynType(trait, tuple(sorted(bindings)), tuple(arguments))
+                bound = self.advance().text
+                if is_lifetime(bound) and bound != "'static":
+                    lifetime = bound if bound != "'_" else ERASED_LIFETIME
+            return DynType(trait, tuple(sorted(bindings)), tuple(arguments), lifetime)
         if token.text == "Self" and self.self_type is not None:
             if self.accept("::"):
                 return self.associated_projection(self.self_type, self.current_trait)
@@ -8874,7 +8890,7 @@ class Checker:
             return resolve_const_operands(annotation, self.resolve, defer_const=defer_const)
         if isinstance(annotation, DynType):
             return DynType(annotation.trait, tuple((name, self.resolve(value)) for name, value in annotation.bindings),
-                           tuple(self.resolve(value) for value in annotation.arguments))
+                           tuple(self.resolve(value) for value in annotation.arguments), annotation.lifetime)
         if isinstance(annotation, AssociatedType):
             projected = replace(annotation, owner=self.resolve(annotation.owner),
                                 arguments=tuple(map(self.resolve, annotation.arguments)),
@@ -9325,7 +9341,12 @@ class Checker:
             function = self.program.call_functions[id(expr)]
             function.params = [(name, mutable, self.resolve(kind)) for name, mutable, kind in function.params]
             function.result = self.resolve(function.result)
-            function.return_inputs = Parser.return_inputs(function.name, function.params, function.result, {})
+            try:
+                function.return_inputs = Parser.return_inputs(function.name, function.params, function.result,
+                                                              named_result_lifetime(function.result))
+            except RustError:
+                # A closure call's result may borrow from its captures, which the call carries instead.
+                function.return_inputs = ()
 
     def constant_integer(self, expr):
         """The value of an integer operand built only from literals, or None."""
@@ -9482,7 +9503,7 @@ class Checker:
             self.check_type(annotation.result, token, allow_never=True)
             if isinstance(annotation.result, ReferenceType):
                 params = [(token, False, kind) for kind in annotation.parameters]
-                Parser.return_inputs(token, params, annotation.result, {})
+                Parser.return_inputs(token, params, annotation.result, named_result_lifetime(annotation.result))
             return
         if isinstance(annotation, IteratorType):
             self.check_type(annotation.item, token)
@@ -11553,7 +11574,13 @@ class Checker:
             CaptureContext.mark_mutable(scope, expr.args[0])
         token = expr.token
         params = [(replace(token, text="_"), False, kind) for kind in callee.parameters]
-        inputs = Parser.return_inputs(token, params, callee.result, {})
+        try:
+            inputs = Parser.return_inputs(token, params, callee.result, named_result_lifetime(callee.result))
+        except RustError:
+            if closure is None:
+                raise
+            # A closure's result may borrow from its captures, which the call carries instead.
+            inputs = ()
         self.program.call_functions[id(expr)] = Function(token, params, callee.result, None, inputs)
         self.indirect_calls.append(expr)
         return self.check_call(expr, scope, expected, callee.parameters, callee.result, {})
@@ -12977,10 +13004,12 @@ class MoveState:
     written: frozenset = frozenset()
     # (reference local, borrowed local) pairs recorded when a borrow is assigned to a local.
     pointing: frozenset = frozenset()
+    # Locals still holding their whole value on some path, which a drop flag drops at scope end.
+    present: frozenset = frozenset()
 
     def merge(self, other):
         return MoveState(self.missing | other.missing, self.written | other.written,
-                         self.pointing | other.pointing)
+                         self.pointing | other.pointing, self.present | other.present)
 
     def transfer(self, effect):
         if effect is None:
@@ -12989,24 +13018,26 @@ class MoveState:
         if kind == "write" and place.holder:
             return self
         if kind == "move":
-            return MoveState(self.missing | {(place, "moved")}, self.written, self.pointing)
+            present = self.present if place.fields else self.present - {place.local}
+            return MoveState(self.missing | {(place, "moved")}, self.written, self.pointing, present)
         if kind == "points_to":
             pointing = frozenset(item for item in self.pointing if item[0] is not place.local)
             return MoveState(self.missing, self.written,
-                             pointing | {(place.local, origin) for origin in effect.roots})
+                             pointing | {(place.local, origin) for origin in effect.roots}, self.present)
         if kind == "storage_dead":
             # References assigned a borrow of a local that goes out of scope dangle from here on.
             dangling = {(Place(local), f"dangling:{origin.token.text}")
                         for local, origin in self.pointing if origin is place.local}
             pointing = frozenset(item for item in self.pointing if place.local not in item)
-            return MoveState(self.missing | dangling, self.written, pointing)
+            return MoveState(self.missing | dangling, self.written, pointing, self.present)
         if kind in {"declare", "uninitialized", "write"}:
             missing = frozenset(item for item in self.missing if not place.contains(item[0]))
             pointing = self.pointing if place.fields else frozenset(
                 item for item in self.pointing if item[0] is not place.local)
             if kind == "uninitialized":
-                return MoveState(missing | {(place, "uninitialized")}, self.written - {place.local}, pointing)
-            return MoveState(missing, self.written | {place.local}, pointing)
+                return MoveState(missing | {(place, "uninitialized")}, self.written - {place.local}, pointing,
+                                 self.present - {place.local})
+            return MoveState(missing, self.written | {place.local}, pointing, self.present | {place.local})
         return self
 
     def validate(self, effect):
@@ -13194,9 +13225,10 @@ class Ownership:
             found = set()
             locals_used = node.effect.reference_uses()
             if node.effect.kind == "drop_use":
-                # A value moved away on some path, like a guard passed to drop(), is not dropped here.
+                # A value moved away on every path, like a guard passed to drop(), is not dropped here; one moved
+                # on only some paths is dropped through its drop flag on the others.
                 local = node.effect.place.local
-                if not any(item.local is local and not item.fields for item, _ in nodes[node].missing):
+                if local in nodes[node].present:
                     locals_used = {local}
             if node.effect.kind not in {"declare", "uninitialized", "end_temporaries", "storage_dead", "rebind",
                                         "attach"}:
@@ -13656,12 +13688,19 @@ class Ownership:
         constructor = expr.kind == "call" and self.program.constructors.get(token.text) is not None
         temporaries = []
         held = []
+        callee_loan = None
         if expr.kind == "indirect_call":
             pointer, *args = args
             annotation = self.annotation(pointer)
+            if ungroup(pointer).kind == "name":
+                callee_loan = scope.find(ungroup(pointer).token).loan
             if isinstance(annotation, FunctionType) and annotation.closure:
                 closure = self.program.functions[annotation.closure]
                 cursor, lease = self.lower_closure(pointer, scope, cursor, consume=closure.consumes_captures)
+                callee_loan = lease
+                if (lease and lease.mutable and not closure.consumes_captures and isinstance(result_type, ReferenceType)
+                        and result_type.mutable and not self.program.call_functions[id(expr)].return_inputs):
+                    raise token.error("captured variable cannot escape FnMut closure body")
                 if not closure.consumes_captures and any(capture.mutable for capture in closure.captures):
                     receiver = ungroup(pointer)
                     if receiver.kind == "name":
@@ -13779,6 +13818,9 @@ class Ownership:
             # A variant or tuple struct built from borrows, like `Some(&mut x)`, holds their loans.
             loans = tuple(passed.values())
             return cursor, self.merge_loans(loans, any(loan.mutable for loan in loans), from_call=True)
+        if callee_loan and (isinstance(result_type, ReferenceType) or holds_references(result_type)):
+            # A closure or boxed Fn result, like `(|| &v[0])()`, can borrow what the callee captured.
+            return cursor, callee_loan
         return cursor, None
 
     def store_argument_loans(self, function, args, passed, scope, cursor, token):
@@ -13792,6 +13834,10 @@ class Ownership:
         elif not function.params or function.params[0][0].text != "self":
             return cursor
         receiver = ungroup(args[0])
+        while receiver.kind in {"call", "vector_method"} and receiver.args and (
+                any(reference.mutable for reference in contained_references(self.annotation(receiver)))):
+            # A chain like `map.entry(k).or_default().push(r)` stores into the map its receiver chain borrows.
+            receiver = ungroup(receiver.args[0])
         if receiver.kind != "borrow" or not receiver.args[1]:
             return cursor
         target = ungroup(receiver.args[0])
@@ -14127,15 +14173,26 @@ class Ownership:
                 # Keep an address for type-checked expressions in the dead tail.
                 loan = Loan(Place(Local(source.token, annotation.mutable)), annotation.mutable)
                 return self.declare(source, types, scope, cursor, loan=loan)
-            parts = ungroup(value)
-            if (parts.kind == "tuple" and not otherwise and isinstance(pattern.tag, Constructor)
-                    and pattern.tag.path == "" and len(pattern.children) == len(parts.args)
-                    and not pattern.aliases and not pattern.alternatives
-                    and all(child.tag is None and not child.aliases and not child.alternatives
-                            and not child.by_reference for child in pattern.children)):
-                # `let (a, b) = (&mut x, &mut y);` gives each binding only the borrow of its own element.
-                loans = {}
+            def leaves(pattern, parts):
+                if not (parts.kind == "tuple" and isinstance(pattern.tag, Constructor) and pattern.tag.path == ""
+                        and len(pattern.children) == len(parts.args)
+                        and not pattern.aliases and not pattern.alternatives):
+                    return None
+                found = []
                 for child, item in zip(pattern.children, parts.args):
+                    if child.aliases or child.alternatives or child.by_reference:
+                        return None
+                    nested = [(child, item)] if child.tag is None else leaves(child, ungroup(item))
+                    if nested is None:
+                        return None
+                    found += nested
+                return found
+
+            elements = None if otherwise else leaves(pattern, ungroup(value))
+            if elements is not None:
+                # `let ((a, b), c) = ((&mut x, &y), &mut z);` gives each binding only the borrow of its own element.
+                loans = {}
+                for child, item in elements:
                     item_type = self.annotation(item)
                     if isinstance(item_type, ReferenceType):
                         cursor, loans[child.binding] = self.lower_reference(item, scope, cursor, extend_to=scope)
