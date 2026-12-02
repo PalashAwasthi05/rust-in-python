@@ -146,6 +146,8 @@ pub mod intrinsics {
     pub fn env_args() -> crate::iter::Lazy<String>;
     pub fn env_var(key: &str) -> Option<String>;
     pub fn rc_deref<P, T: ?Sized>(rc: &P) -> &T;
+    pub fn rc_unsized<T, P>(value: T) -> P;
+    pub fn rc_new_cyclic<P, W, T, F: FnOnce(&W) -> T>(f: F) -> P;
     pub fn refcell_value<'a, T>(cell: &'a crate::cell::RefCell<T>) -> &'a mut T;
     pub fn cell_value<'a, T>(cell: &'a crate::cell::Cell<T>) -> &'a mut T;
     pub fn lazy_range<C, B, R>(items: C, range: B) -> R;
@@ -3388,6 +3390,7 @@ macro_rules! shared_pointer {
 
     impl<T: ?Sized> $rc<T> {
         pub fn new(value: T) -> $rc<T>;
+        pub fn new_cyclic<F: FnOnce(&$weak<T>) -> T>(data_fn: F) -> $rc<T> where T: Sized { crate::intrinsics::rc_new_cyclic::<$rc<T>, $weak<T>, T, F>(data_fn) }
         pub fn clone(this: &$rc<T>) -> $rc<T>;
         pub fn strong_count(this: &$rc<T>) -> usize;
         pub fn weak_count(this: &$rc<T>) -> usize;
@@ -3409,6 +3412,15 @@ macro_rules! shared_pointer {
     }
     impl<T> From<T> for $rc<T> {
         fn from(value: T) -> $rc<T> { $rc::new(value) }
+    }
+    impl From<&str> for $rc<str> { fn from(value: &str) -> $rc<str> { crate::intrinsics::rc_unsized(value.to_string()) } }
+    impl From<String> for $rc<str> { fn from(value: String) -> $rc<str> { crate::intrinsics::rc_unsized(value) } }
+    impl<T> From<Vec<T>> for $rc<[T]> { fn from(value: Vec<T>) -> $rc<[T]> { crate::intrinsics::rc_unsized(value) } }
+    impl<T: Clone> From<&[T]> for $rc<[T]> { fn from(value: &[T]) -> $rc<[T]> { crate::intrinsics::rc_unsized(value.to_vec()) } }
+    impl<T, const N: usize> From<[T; N]> for $rc<[T]> { fn from(value: [T; N]) -> $rc<[T]> { crate::intrinsics::rc_unsized(Vec::from(value)) } }
+    impl<T: ?Sized> From<Box<T>> for $rc<T> { fn from(value: Box<T>) -> $rc<T> { crate::intrinsics::rc_unsized(value) } }
+    impl<T> crate::iter::FromIterator<T> for $rc<[T]> {
+        fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> $rc<[T]> { crate::intrinsics::rc_unsized(iter.into_iter().collect::<Vec<T>>()) }
     }
     impl<T: ?Sized> $weak<T> {
         pub fn new() -> $weak<T>;

@@ -10737,11 +10737,11 @@ class Checker:
                             (base,) if is_box(annotation) else (base, False))
                 expr.args = (base, *bounds)
                 annotation = self.type_of(base, scope)
-            string_range = kind == "range_index" and annotation in {"str", STRING}
             while self.derefs(annotation) and not (
                     self.implements(self.resolve(annotation), MODULE_SEPARATOR.join(("std", "ops", "Index")))):
                 base, annotation = self.deref_call(base, annotation, scope, token)
                 expr.args = (base, *bounds)
+            string_range = kind == "range_index" and annotation in {"str", STRING}
             if kind == "index" and annotation != NEVER and not (
                     isinstance(annotation, (ArrayType, SliceType)) or is_vector(annotation)):
                 return self.index_call(expr, scope, base, bounds[0], annotation)
@@ -19868,6 +19868,25 @@ for _function in (Rc__new, Rc__clone, Rc__strong_count, Rc__weak_count, Rc__ptr_
     intrinsic(_function)
 for _key in [key for key in INTRINSICS if key.startswith("Rc.")]:
     INTRINSICS["Arc" + _key.removeprefix("Rc")] = INTRINSICS[_key]
+
+
+@intrinsic
+def rust_rc_unsized(interpreter, result, value):
+    interpreter.track_drops = True
+    if isinstance(value, BoxValue):
+        value = value.read()
+    return RcValue(Binding(value, True), [1, 0], interpreter.program.concrete_type(result.arguments[0]))
+
+
+@intrinsic
+def rust_rc_new_cyclic(interpreter, result, data_fn):
+    interpreter.track_drops = True
+    cell, counts = Binding(None, True), [0, 1]
+    concrete = interpreter.program.concrete_type(interpreter.intrinsic_types[2])
+    weak = WeakValue(cell, counts, concrete)
+    cell.value = interpreter.call_value(data_fn, Address(Binding(weak, False)))
+    counts[0], counts[1] = 1, counts[1] - 1
+    return RcValue(cell, counts, concrete)
 
 
 @intrinsic
