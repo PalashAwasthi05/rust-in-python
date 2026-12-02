@@ -1,0 +1,33 @@
+0
+2 true 0
+Err(5)
+Ok(5)
+None xy
+xyz xy
+xy
+Some("xyz")
+None 0
+Mutex { data: 2, poisoned: false, .. }
+2
+Some(2) Mutex { data: [1, 2], poisoned: false, .. }
+6
+RwLock { data: 9, poisoned: false, .. }
+9
+5 6 6
+1 0 Cell { value: 1 }
+20
+true true
+1
+RefCell { value: [1, 20, 3] }
+true
+RefCell { value: <borrowed> }
+[1, 20, 3] [0]
+[4]
+None
+init
+Err("again") OnceCell("init")
+Some(2) None
+computing
+42 42
+Some(3)
+5

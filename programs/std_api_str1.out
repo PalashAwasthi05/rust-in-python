@@ -1,0 +1,51 @@
+0
+[(0, 'H'), (7, 'W')]
+Some(("Hello", "Wörld! héllo"))
+Some(("Hello, Wörld! hél", "o"))
+["He", "", "o, Wör", "d! hé", "", "o"]
+["héllo", "Hello, Wörld!"]
+5
+[(2, "l"), (3, "l"), (11, "l"), (18, "l"), (19, "l")]
+[(19, "l"), (18, "l"), (11, "l"), (3, "l"), (2, "l")]
+"llo, Wörld! héllo"
+"Hello, Wörld! "
+Some(", Wörld! hé")
+["c", "", "b", "a"]
+["a", "b", "c"]
+["a", "b", "c"]
+["line1", "line2", "line3"]
+false
+Some("Hello")
+None
+Some(6)
+Some(18)
+"abcabcabc"
+"SS STRASSE"
+"ας"
+"hello"
+true
+"tab\\t\\\"q\\\" \\u{7f} é \u{301}"
+"tab\\t\\u{e9}"
+"\\u{e9}"
+[99, 98, 97]
+"12"
+["x", "1", "y", "2"]
+["a", "b", "c"]
+"aBcabc"
+Ok([1, 2, 3])
+Some((2, 'c'))
+6
+true
+Greater
+["a-", "b_", "c"]
+["Mary", "had", "a lamb"]
+[""]
+true
+"hi"
+true
+"bc"
+"x "
+"  x"
+true
+true
+"ABC"

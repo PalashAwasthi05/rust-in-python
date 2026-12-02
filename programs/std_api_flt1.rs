@@ -1,0 +1,58 @@
+fn main() {
+let v = [2.5f64, -2.5, 3.5, -0.0, 0.1 + 0.2, 1e21, 1e-7, 123456789.125, f64::MAX, f64::MIN_POSITIVE, 1.0/3.0];
+for x in v {
+    println!("{} {:?} {} {} {} {} {}", x, x, x.round(), x.round_ties_even(), x.trunc(), x.fract(), x.floor());
+    println!("{:.3} {:e} {:E} {:10.2} {:<10.1}| {:+.0}", x, x, x, x, x, x);
+}
+let y = 7.3f64;
+println!("{} {} {}", y.clamp(0.0, 5.0), (-7.5f64).rem_euclid(2.0), (-7.5f64).div_euclid(2.0));
+println!("{} {}", 3.0f64.copysign(-0.0), 3.0f64.hypot(4.0));
+println!("{} {}", 1.0f64.atan2(1.0), std::f64::consts::PI.to_degrees());
+println!("{} {}", 90.0f64.to_radians(), 2.0f64.mul_add(3.0, 4.0));
+println!("{:?}", f64::NAN.total_cmp(&1.0));
+println!("{:?}", (-0.0f64).total_cmp(&0.0));
+println!("{} {} {}", f64::NAN, f64::INFINITY, f64::NEG_INFINITY);
+println!("{:?} {:?} {:?}", f64::NAN, f64::INFINITY, -f64::INFINITY);
+println!("{:>8} {:08.2} {:+}", f64::NAN, f64::INFINITY, f64::INFINITY);
+println!("{:e}", 0.0f64);
+println!("{:?} {:?}", 1.0f32 / 3.0, 16777217.0f32);
+println!("{} {}", 0.1f32 + 0.2f32, 1e10f32);
+println!("{:?}", 1e16f64);
+println!("{:?}", 1.5e-5f64);
+println!("{}", 1e16f64);
+println!("{} {}", f64::EPSILON, f32::MAX);
+println!("{} {}", 2.0f64.sqrt(), (-1.0f64).sqrt().is_nan());
+println!("{} {}", 2.0f64.powi(10), 2.0f64.powf(0.5));
+println!("{} {} {}", 1.0f64.exp(), std::f64::consts::E.ln(), 100.0f64.log10());
+println!("{} {}", 8.0f64.log2(), 8.0f64.log(2.0));
+println!("{} {}", 8.0f64.cbrt(), 1.0f64.exp_m1());
+println!("{} {} {}", 0.5f64.sin(), 0.5f64.cos(), 0.5f64.tan());
+println!("{} {}", 0.5f64.asin(), 0.5f64.sinh());
+println!("{:?}", 0.5f64.sin_cos());
+println!("{} {}", (-3.7f64).abs(), (-3.7f64).signum());
+println!("{} {}", 3.7f64.ceil(), 3.2f64.max(f64::NAN));
+println!("{} {}", 3.2f64.min(1.0), f64::NAN.max(1.0));
+println!("{} {} {}", 1.0f64.is_finite(), f64::INFINITY.is_infinite(), (0.0f64).is_sign_negative());
+println!("{} {}", (-0.0f64).is_sign_negative(), 1e-310f64.is_normal());
+println!("{:?}", 1e-310f64.classify());
+println!("{}", 2.0f64.recip());
+println!("{}", 1.5f64.to_bits());
+println!("{}", f64::from_bits(4609434218613702656));
+println!("{}", (2.5f32 as f64));
+println!("{}", (0.1f32 as f64));
+println!("{}", 255.9f64 as u8);
+println!("{}", 3.99f32 as i32);
+println!("{:?}", 1.0f64.partial_cmp(&f64::NAN));
+println!("{:?}", 1.0f64.max(2.0).min(1.5));
+println!("{}", 1.0e-7f64);
+println!("{}", 123456789012345680.0f64);
+println!("{}", f64::MIN);
+println!("{:?}", 0.30000000000000004f64);
+println!("{:.0} {:.0} {:.0}", 0.5f64, 1.5f64, 2.5f64);
+println!("{:.1} {:.1}", 0.25f64, 0.35f64);
+println!("{}", 5f64.midpoint(8.0));
+println!("{}", 1.0f64.next_up() > 1.0);
+println!("{:?}", (2.0f64).to_string());
+println!("{:?}", 7.0f64.rem_euclid(-2.0));
+println!("{:?}", 7.0f64 % -2.0);
+}
