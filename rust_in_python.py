@@ -22790,4 +22790,7 @@ DEEP_STACK_BYTES = 1 << 30
 
 
 if __name__ == "__main__":
-    sys.exit(main_on_deep_stack())
+    exit_status = main_on_deep_stack()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(exit_status)
