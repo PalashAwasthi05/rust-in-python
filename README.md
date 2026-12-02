@@ -131,7 +131,7 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - `std::mem` layout queries that follow rustc's rules for primitives, arrays, tuples, reordered and `#[repr(C)]` structs, `#[repr(u8)]`-style enums, unions, and pointer niches, plus `MaybeUninit` and `ManuallyDrop`
 - `std::ffi` with the `c_int`-style aliases, `CString`, `CStr`, `NulError`, `OsString`, and `OsStr`, and `std::os::raw`
 - `std::net` with `TcpListener`, `TcpStream`, `UdpSocket`, `SocketAddr`, `IpAddr`, `Ipv4Addr`, and `Ipv6Addr` parsing and display, and `ToSocketAddrs` for strings and `(host, port)` pairs. Blocking socket calls let other threads run, so a server thread and a client on the main thread can talk
-- `std::future` (`Future`, `IntoFuture`, `ready`, `pending`, `poll_fn`), `std::pin` (`Pin`, `pin!`, `Box::pin`), and `std::task` (`Context`, `Poll`, `Waker` with `Waker::noop`, and `Wake` for `Arc` wakers)
+- `std::future` (`Future`, `IntoFuture`, `ready`, `pending`, `poll_fn`), `std::pin` (`Pin`, `pin!`, `Box::pin`), and `std::task` (`Context`, `Poll`, `Waker` with `Waker::noop` and `Waker::from_raw`, `RawWaker`, `RawWakerVTable`, and `Wake` for `Arc` wakers)
 - `std::panic` with `catch_unwind`, `resume_unwind`, `panic_any`, `set_hook`, `take_hook`, `PanicHookInfo`, `Location`, and `AssertUnwindSafe`
 
 ## Match something

@@ -12654,8 +12654,10 @@ class Ownership:
 
     def promotable(self, expr):
         expr = ungroup(expr)
-        if expr.kind == "literal":
+        if expr.kind in {"literal", "function_pointer"}:
             return True
+        if expr.kind == "call" and expr.token.text == "std§task§RawWakerVTable::new":
+            return all(self.promotable(value) for value in expr.args)
         if expr.kind in {"name", "call", "record"}:
             ctor = self.program.constructors.get(expr.token.text)
             style = {"name": "unit", "call": "tuple", "record": "record"}[expr.kind]

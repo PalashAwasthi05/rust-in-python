@@ -4253,28 +4253,85 @@ pub mod task {
         fn wake_by_ref(self: &Arc<Self>) { self.clone().wake(); }
     }
 
-    pub struct Waker { inner: Option<Arc<dyn Wake>> }
-    static NOOP: Waker = Waker { inner: None };
+    #[derive(Clone, Copy)]
+    pub struct RawWaker { data: *const (), vtable: &'static RawWakerVTable }
+    impl RawWaker {
+        pub const fn new(data: *const (), vtable: &'static RawWakerVTable) -> RawWaker { RawWaker { data: data, vtable: vtable } }
+        pub fn data(&self) -> *const () { self.data }
+        pub fn vtable(&self) -> &'static RawWakerVTable { self.vtable }
+    }
+    #[derive(Clone, Copy)]
+    pub struct RawWakerVTable {
+        clone: unsafe fn(*const ()) -> RawWaker,
+        wake: unsafe fn(*const ()),
+        wake_by_ref: unsafe fn(*const ()),
+        drop: unsafe fn(*const ()),
+    }
+    impl fmt::Debug for RawWaker {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.debug_struct("RawWaker").field("data", &self.data).finish_non_exhaustive() }
+    }
+    impl fmt::Debug for RawWakerVTable {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("RawWakerVTable { .. }") }
+    }
+    impl RawWakerVTable {
+        pub const fn new(clone: unsafe fn(*const ()) -> RawWaker, wake: unsafe fn(*const ()),
+                         wake_by_ref: unsafe fn(*const ()), drop: unsafe fn(*const ())) -> RawWakerVTable {
+            RawWakerVTable { clone: clone, wake: wake, wake_by_ref: wake_by_ref, drop: drop }
+        }
+    }
+
+    pub struct Waker { inner: Option<Arc<dyn Wake>>, raw: Option<RawWaker> }
+    static NOOP: Waker = Waker { inner: None, raw: None };
     impl Waker {
         pub fn noop() -> &'static Waker { &NOOP }
-        pub fn wake(self) { if let Some(inner) = self.inner { inner.wake(); } }
-        pub fn wake_by_ref(&self) { if let Some(inner) = &self.inner { inner.wake_by_ref(); } }
+        pub unsafe fn from_raw(raw: RawWaker) -> Waker {
+            crate::intrinsics::track_drops();
+            Waker { inner: None, raw: Some(raw) }
+        }
+        pub unsafe fn new(data: *const (), vtable: &'static RawWakerVTable) -> Waker { unsafe { Waker::from_raw(RawWaker::new(data, vtable)) } }
+        pub fn data(&self) -> *const () { match self.raw { Some(raw) => raw.data, None => crate::ptr::null() } }
+        pub fn wake(self) {
+            match self.raw {
+                Some(raw) => {
+                    crate::mem::forget(self);
+                    unsafe { (raw.vtable.wake)(raw.data) }
+                }
+                None => if let Some(inner) = self.inner.clone() { inner.wake(); },
+            }
+        }
+        pub fn wake_by_ref(&self) {
+            match self.raw {
+                Some(raw) => unsafe { (raw.vtable.wake_by_ref)(raw.data) },
+                None => if let Some(inner) = &self.inner { inner.wake_by_ref(); },
+            }
+        }
         pub fn will_wake(&self, other: &Waker) -> bool {
-            match (&self.inner, &other.inner) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
+            match (&self.inner, &other.inner, &self.raw, &other.raw) {
+                (Some(a), Some(b), _, _) => Arc::ptr_eq(a, b),
+                (None, None, Some(a), Some(b)) => a.data == b.data,
+                (None, None, None, None) => true,
                 _ => false,
             }
         }
     }
+    impl Drop for Waker {
+        fn drop(&mut self) {
+            if let Some(raw) = self.raw { unsafe { (raw.vtable.drop)(raw.data) } }
+        }
+    }
     impl Clone for Waker {
-        fn clone(&self) -> Waker { Waker { inner: self.inner.clone() } }
+        fn clone(&self) -> Waker {
+            match self.raw {
+                Some(raw) => Waker { inner: None, raw: Some(unsafe { (raw.vtable.clone)(raw.data) }) },
+                None => Waker { inner: self.inner.clone(), raw: None },
+            }
+        }
     }
     impl fmt::Debug for Waker {
         fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("Waker { .. }") }
     }
     impl<W: Wake + Send + Sync + 'static> From<Arc<W>> for Waker {
-        fn from(waker: Arc<W>) -> Waker { Waker { inner: Some(waker) } }
+        fn from(waker: Arc<W>) -> Waker { Waker { inner: Some(waker), raw: None } }
     }
 
     pub struct Context<'a> { waker: &'a Waker }
