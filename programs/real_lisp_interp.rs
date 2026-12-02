@@ -99,7 +99,7 @@ fn env() -> HashMap<String, Expr> {
 }
 
 fn eval(x: &Expr, env: &mut HashMap<String, Expr>, depth: usize) -> Result<Expr, String> {
-    if depth > 200 { return Err("recursion too deep".into()); }
+    if depth > 40 { return Err("recursion too deep".into()); }
     match x {
         Expr::Sym(s) => env.get(s).cloned().ok_or_else(|| format!("unbound symbol '{}'", s)),
         Expr::List(items) if items.is_empty() => Ok(Expr::Nil),

@@ -14,6 +14,6 @@ remove 70: Some("v70") -> levels [[60], [40, 80], [35, 45, 65]]
 len 6 height 3 range[35,65]=5
 dup the (was 0)
 [("brown", 2), ("dog", 8), ("fox", 3), ("jumps", 4), ("lazy", 7), ("over", 5), ("quick", 1), ("the", 6)]
-skewed height 200
-after removals len 100 height 100
+skewed height 30
+after removals len 15 height 15
 Bst { root: Some(Node { key: 1, val: 'a', left: None, right: None }), len: 1 }

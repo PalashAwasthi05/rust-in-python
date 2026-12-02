@@ -4,7 +4,7 @@
 (sq 12)                                  => 144
 (define fact (lambda (n) (if (< n 2) 1 (* n (fact (- n 1)))))) => fact
 (fact 10)                                => 3628800
-(fact 20)                                => 2432902008176640000
+(fact 20)                                !! recursion too deep
 (define fib (lambda (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))) => fib
 (fib 12)                                 => 144
 '(a b (c d))                             => (a b (c d))

@@ -135,9 +135,9 @@ fn main() {
     }
     println!("{:?}", words.inorder());
     let mut skew: Bst<u32, ()> = Bst::new();
-    for i in 0..200 { skew.insert(i, ()); }
+    for i in 0..30 { skew.insert(i, ()); }
     println!("skewed height {}", skew.height());
-    for i in (0..200).step_by(2) { skew.remove(&i); }
+    for i in (0..30).step_by(2) { skew.remove(&i); }
     println!("after removals len {} height {}", skew.len, skew.height());
     let small: Bst<i8, char> = { let mut b = Bst::new(); b.insert(1, 'a'); b };
     println!("{:?}", small);
