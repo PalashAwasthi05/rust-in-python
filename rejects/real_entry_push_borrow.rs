@@ -1,5 +1,4 @@
-// error: cannot borrow 'items' as mutable
-// known-gap: a reference pushed through HashMap::entry(..).or_default() is not tracked as a borrow the map holds
+// error: cannot borrow .items. (as mutable|while)
 use std::collections::HashMap;
 
 fn main() {
