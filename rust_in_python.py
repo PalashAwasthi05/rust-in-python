@@ -20252,7 +20252,8 @@ CHILDREN = {}
 
 
 @intrinsic
-def rust_process_spawn(interpreter, result, program, arguments, variables, clear, directory, stdin, stdout, stderr):
+def rust_process_spawn(interpreter, result, program, arguments, variables, clear, directory, stdin, stdout, stderr, hooks,
+                       run_hooks):
     import subprocess
     import threading
     environment = {} if clear else dict(os.environ)
@@ -20283,15 +20284,39 @@ def rust_process_spawn(interpreter, result, program, arguments, variables, clear
         release_fd(interpreter, fd)
     interpreter.stdout.flush()
     sys.stderr.flush()
+    report = os.pipe() if hooks else None
+
+    def pre_exec():
+        # Runs in the forked child, which carries a copy of the interpreter, so the Rust closures run there.
+        code = interpreter.call_value(run_hooks)
+        interpreter.stdout.flush()
+        sys.stderr.flush()
+        if code >= 0:
+            os.write(report[1], code.to_bytes(4, "little"))
+            os._exit(127)
     try:
         child = subprocess.Popen([text_of(item) for item in items_of(arguments)], executable=text_of(program),
-                                 env=environment, cwd=text_of(directory) or None, stdin=streams[0], stdout=streams[1],
-                                 stderr=streams[2])
+                                 env=environment if clear or items_of(variables) else None, cwd=text_of(directory) or None,
+                                 stdin=streams[0], stdout=streams[1], stderr=streams[2], preexec_fn=pre_exec if hooks else None)
     except OSError as failure:
         for fd in opened:
             release_fd(interpreter, fd)
             os.close(fd)
+        if report:
+            os.close(report[0])
+            os.close(report[1])
         return interpreter.variant(result, "Err", failure.errno or 0)
+    if report:
+        os.close(report[1])
+        failed = os.read(report[0], 4)
+        os.close(report[0])
+        if failed:
+            child.wait()
+            for fd in opened:
+                release_fd(interpreter, fd)
+                if fd not in streams:
+                    os.close(fd)
+            return interpreter.variant(result, "Err", int.from_bytes(failed, "little"))
     for fd in streams:
         if isinstance(fd, int) and fd in opened:
             os.close(fd)

@@ -138,7 +138,7 @@ pub mod intrinsics {
     pub fn env_vars() -> Vec<(String, String)>;
     pub fn env_set_var(key: &str, value: Option<&str>);
     pub fn process_spawn(program: &str, args: &Vec<String>, envs: &Vec<(String, Option<String>)>, clear: bool, dir: &str,
-                         stdin: (u8, i32), stdout: (u8, i32), stderr: (u8, i32)) -> Result<(u32, i32, i32, i32), i32>;
+                         stdin: (u8, i32), stdout: (u8, i32), stderr: (u8, i32), hooks: bool, run_hooks: &mut dyn FnMut() -> i32) -> Result<(u32, i32, i32, i32), i32>;
     pub fn process_wait(pid: u32, block: bool) -> Result<i32, i32>;
     pub fn process_kill(pid: u32) -> Result<(), i32>;
     pub fn process_exec(program: &str, args: &Vec<String>, envs: &Vec<(String, Option<String>)>, clear: bool, dir: &str) -> i32;
@@ -7385,12 +7385,13 @@ pub mod process {
         stdin: Option<Stdio>,
         stdout: Option<Stdio>,
         stderr: Option<Stdio>,
+        pub(crate) hooks: Vec<Box<dyn FnMut() -> io::Result<()> + Send + Sync>>,
     }
     impl Command {
         pub fn new<S: AsRef<OsStr>>(program: S) -> Command {
             let program = program.as_ref().to_str().unwrap().to_string();
             Command { program: program.clone(), args: vec![program], envs: Vec::new(), clear: false, dir: None,
-                      stdin: None, stdout: None, stderr: None }
+                      stdin: None, stdout: None, stderr: None, hooks: Vec::new() }
         }
         pub fn arg<S: AsRef<OsStr>>(&mut self, arg: S) -> &mut Command {
             self.args.push(arg.as_ref().to_str().unwrap().to_string());
@@ -7450,8 +7451,16 @@ pub mod process {
             let stdout = if self.stdout.is_none() { (default_out, -1) } else { modes[1] };
             let stderr = if self.stderr.is_none() { (default_out, -1) } else { modes[2] };
             let dir = match &self.dir { Some(dir) => dir.clone(), None => String::new() };
+            let hooks = &mut self.hooks;
+            let has_hooks = !hooks.is_empty();
+            let mut run_hooks = || -> i32 {
+                for hook in hooks.iter_mut() {
+                    if let Err(error) = hook() { return error.raw_os_error().unwrap_or(22); }
+                }
+                -1
+            };
             let (pid, fd_in, fd_out, fd_err) = os_result(crate::intrinsics::process_spawn(
-                &self.program, &self.args, &self.envs, self.clear, &dir, stdin, stdout, stderr))?;
+                &self.program, &self.args, &self.envs, self.clear, &dir, stdin, stdout, stderr, has_hooks, &mut run_hooks))?;
             crate::intrinsics::track_drops();
             Ok(Child {
                 pid: pid,
@@ -7724,8 +7733,13 @@ pub mod os {
             pub trait CommandExt {
                 fn arg0<S: AsRef<crate::ffi::OsStr>>(&mut self, arg: S) -> &mut Command;
                 fn exec(&mut self) -> crate::io::Error;
+                unsafe fn pre_exec<F: FnMut() -> crate::io::Result<()> + Send + Sync + 'static>(&mut self, f: F) -> &mut Command;
             }
             impl CommandExt for Command {
+                unsafe fn pre_exec<F: FnMut() -> crate::io::Result<()> + Send + Sync + 'static>(&mut self, f: F) -> &mut Command {
+                    self.hooks.push(Box::new(f));
+                    self
+                }
                 fn arg0<S: AsRef<crate::ffi::OsStr>>(&mut self, arg: S) -> &mut Command {
                     self.args[0] = arg.as_ref().to_str().unwrap().to_string();
                     self
