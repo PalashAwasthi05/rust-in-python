@@ -1,0 +1,21 @@
+0
+ok   Deposit("alice", 2550)
+fail Withdraw("alice", 20000): insufficient funds: needed 20000 cents, have 12550
+ok   Transfer { from: "bob", to: "alice", cents: 12345 }
+fail Deposit("dave", 100): account "dave" not found
+fail Withdraw("carol", 1): account carol is frozen
+fail Deposit("bob", 0): invalid amount
+fail Transfer { from: "alice", to: "zed", cents: 1 }: account "zed" not found
+ok   Withdraw("bob", 99)
+month 1: bob earned $8.41 (0.3528% of balance)
+month 2: bob earned $8.44 (0.3528% of balance)
+month 3: bob earned $8.47 (0.3528% of balance)
+--- log ---
+001 dep alice    $25.50 -> 12550
+002 xfer bob->alice $123.45
+003 wd  bob       $0.99 -> 237556
+alice     checking     $248.95
+bob        savings    $2400.88
+carol     checking       $5.00
+total $2654.83 avg 884.943
+insufficient funds: needed 5 cents, have 2 / InsufficientFunds { needed: 5, available: 2 }

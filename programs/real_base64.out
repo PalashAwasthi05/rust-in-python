@@ -1,0 +1,21 @@
+0
+""                                                                                 true
+"f"                            Zg==                                     Zg         true
+"fo"                           Zm8=                                     Zm8        true
+"foo"                          Zm9v                                     Zm9v       true
+"foobar"                       Zm9vYmFy                                 Zm9vYmFy   true
+"Many hands make light work."  TWFueSBoYW5kcyBtYWtlIGxpZ2h0IHdvcmsu     TWFueSBoYW5kcyBtYWtlIGxpZ2h0IHdvcmsu true
+"��\0>?"                       //4APj8=                                 __4APj8    true
+UnVzdCDinaQgUHl0aG9uIOKAlCDDvG7Dr2PDtmTDqQ==
+Ok(Ok("Rust ❤ Python — ünïcödé"))
+"Zm9v!" -> error: invalid length 5 / InvalidLength(5)
+"Zm9vY" -> error: invalid length 5 / InvalidLength(5)
+"Zg===" -> error: invalid padding / InvalidPadding
+"Zg=a" -> error: invalid byte 0x3d ('=') at offset 2 / InvalidByte(2, 61)
+"TWFu\nIGlz IGdy\tZWF0" -> [77, 97, 110, 32, 105, 115, 32, 103, 114, 101, 97, 116] Some("Man is great")
+"-_8" -> [251, 255] None
+Err(1)
+invalid utf-8 sequence of 1 bytes from index 1
+[102, 255, 111]
+len 344 head AAECAwQFBgcICQoL tail /P3+/w== roundtrip true
+checksum 93d97d5c

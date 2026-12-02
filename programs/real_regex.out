@@ -1,0 +1,28 @@
+0
+"abc"      "xabcx"                  1..4           ["abc"]
+"abc"      "ab"                     -              []
+"abc"      "abcabc"                 0..3           ["abc", "abc"]
+"^ab*c$"   "ac"                     0..2           ["ac"]
+"^ab*c$"   "abbbc"                  0..5           ["abbbc"]
+"^ab*c$"   "abx"                    -              []
+"^ab*c$"   "xac"                    -              []
+"a.c"      "abc"                    0..3           ["abc"]
+"a.c"      "a\nc"                   -              []
+"a.c"      "aXc aYc"                0..3           ["aXc", "aYc"]
+"a.c"      "ac"                     -              []
+".*ing$"   "sing"                   0..4           ["sing"]
+".*ing$"   "singing loud"           -              []
+".*ing$"   "ring"                   0..4           ["ring"]
+"^$"       ""                       0..0           [""]
+"^$"       "x"                      -              []
+"colou*r"  "color colour colouuur"  0..5           ["color", "colour", "colouuur"]
+"\\.\\*"   "a.*b"                   1..3           [".*"]
+"\\.\\*"   "a.b"                    -              []
+"é."       "café!"                  3..6           ["é!"]
+"é."       "résumé"                 1..4           ["és"]
+"x*"       "aaa"                    0..0           ["", "", "", ""]
+"x*"       "xxa"                    0..2           ["xx", "", ""]
+"*a" -> Err("dangling '*' at 0")
+"ab\\" -> Err("trailing backslash")
+Regex { pieces: [Piece { atom: Lit('a'), star: false }, Piece { atom: Any, star: false }, Piece { atom: Lit('b'), star: true }], anchored_start: true, anchored_end: true }
+["ERROR disk full", "ERROR net down"]

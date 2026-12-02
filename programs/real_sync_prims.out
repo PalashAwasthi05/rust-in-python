@@ -1,0 +1,12 @@
+0
+config before: None
+Config { workers: 3, label: "prod" } same=true init calls=1
+set again: Err("x")
+consumed 10 items: [0, 1, 2, 3, 4, 100, 101, 102, 103, 104]
+[[628779, 916527, 998254, 977218, 628779, 916527], [916527, 998254, 977218, 628779, 916527, 998254], [998254, 977218, 628779, 916527, 998254, 977218]]
+lookups=18 cached keys=[10, 11, 12, 13]
+after barrier all saw [4, 4, 4, 4], leaders=1
+counter=1000 flag=true prev=1 cas=Ok(99) fail=Err(5)
+[1, 2] max=5
+Mutex { data: 3, poisoned: false, .. }
+RwLock { data: "rw", poisoned: false, .. }

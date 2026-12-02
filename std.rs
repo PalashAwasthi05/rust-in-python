@@ -139,6 +139,7 @@ pub mod intrinsics {
     pub fn process_exec(program: &str, args: &Vec<String>, envs: &Vec<(String, Option<String>)>, clear: bool, dir: &str) -> i32;
     pub fn process_read_pair(stdout: i32, stderr: i32) -> (Vec<u8>, Vec<u8>);
     pub fn process_id() -> u32;
+    pub fn available_parallelism() -> usize;
     pub fn signal_name(signal: i32) -> String;
     pub fn env_args() -> crate::iter::Lazy<String>;
     pub fn env_var(key: &str) -> Option<String>;
@@ -1179,6 +1180,17 @@ pub mod slice {
         }
         pub fn rchunks(&self, size: usize) -> Lazy<&[T]>;
         pub fn split<F: FnMut(&T) -> bool>(&self, pred: F) -> Lazy<&[T]>;
+        pub fn chunk_by<F: FnMut(&T, &T) -> bool>(&self, mut pred: F) -> Lazy<&[T]> {
+            let mut groups = Vec::new();
+            let mut start = 0;
+            for end in 1..=self.len() {
+                if end == self.len() || !pred(&self[end - 1], &self[end]) {
+                    groups.push(&self[start..end]);
+                    start = end;
+                }
+            }
+            crate::intrinsics::lazy_elements(groups)
+        }
         pub fn iter_positions(&self) -> usize { self.len() }
         pub fn concat(&self) -> <T as crate::intrinsics::Join>::Output where T: crate::intrinsics::Join;
         pub fn join<S: crate::intrinsics::Separator>(&self, separator: S) -> <T as crate::intrinsics::Join>::Output where T: crate::intrinsics::Join;
@@ -1680,6 +1692,7 @@ pub mod fmt {
         fill: char,
         align: u8,
         sign_plus: bool,
+        sign_minus: bool,
         sign_aware_zero_pad: bool,
         debug_hex: u8,
     }
@@ -1692,7 +1705,7 @@ pub mod fmt {
         pub fn precision(&self) -> Option<usize> { self.precision }
         pub fn fill(&self) -> char { self.fill }
         pub fn sign_plus(&self) -> bool { self.sign_plus }
-        pub fn sign_minus(&self) -> bool { false }
+        pub fn sign_minus(&self) -> bool { self.sign_minus }
         pub fn sign_aware_zero_pad(&self) -> bool { self.sign_aware_zero_pad }
         pub fn align(&self) -> Option<Alignment> {
             match self.align { 1 => Some(Alignment::Left), 2 => Some(Alignment::Right), 3 => Some(Alignment::Center), _ => None }
@@ -1732,6 +1745,21 @@ pub mod fmt {
         pub fn pad(&mut self, data: &str) -> Result {
             let text = crate::intrinsics::pad_text(data, self.width, self.precision, self.fill, self.align);
             self.buf.push_str(&text);
+            Ok(())
+        }
+        pub fn pad_integral(&mut self, is_nonnegative: bool, prefix: &str, buf: &str) -> Result {
+            let mut sign = String::new();
+            if !is_nonnegative { sign.push('-'); } else if self.sign_plus { sign.push('+'); }
+            if self.alternate { sign.push_str(prefix); }
+            if self.sign_aware_zero_pad {
+                let width = self.width.map(|width| width.saturating_sub(sign.chars().count()));
+                self.buf.push_str(&sign);
+                self.buf.push_str(&crate::intrinsics::pad_text(buf, width, None, '0', 2));
+            } else {
+                sign.push_str(buf);
+                let align = if self.align == 0 { 2 } else { self.align };
+                self.buf.push_str(&crate::intrinsics::pad_text(&sign, self.width, None, self.fill, align));
+            }
             Ok(())
         }
         pub fn alternate(&self) -> bool { self.alternate }
@@ -2038,6 +2066,9 @@ pub mod ops {
     }
     impl<Idx: fmt::Debug> fmt::Debug for RangeTo<Idx> {
         fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("..")?; fmt::Debug::fmt(&self.end, f) }
+    }
+    impl<Idx: fmt::Debug> fmt::Debug for RangeToInclusive<Idx> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("..=")?; fmt::Debug::fmt(&self.end, f) }
     }
     impl fmt::Debug for RangeFull {
         fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "..") }
@@ -2869,6 +2900,18 @@ pub mod collections {
     map_methods!(HashMap, Eq + crate::hash::Hash);
     map_methods!(BTreeMap, Ord);
 
+    impl<K: Ord, V> BTreeMap<K, V> {
+        pub fn split_off(&mut self, key: &K) -> BTreeMap<K, V> {
+            let mut tail = BTreeMap::new();
+            while let Some((last, _)) = self.last_key_value() {
+                if last < key { break; }
+                let (k, v) = self.pop_last().unwrap();
+                tail.insert(k, v);
+            }
+            tail
+        }
+    }
+
     macro_rules! set_methods {
         ($set:ident, $($key:tt)+) => {
             impl<T> $set<T> {
@@ -2942,6 +2985,17 @@ pub mod collections {
     }
     set_methods!(HashSet, Eq + crate::hash::Hash);
     set_methods!(BTreeSet, Ord);
+
+    impl<T: Ord> BTreeSet<T> {
+        pub fn split_off(&mut self, value: &T) -> BTreeSet<T> {
+            let mut tail = BTreeSet::new();
+            while let Some(last) = self.last() {
+                if last < value { break; }
+                tail.insert(self.pop_last().unwrap());
+            }
+            tail
+        }
+    }
 
     #[derive(Clone, PartialEq, Eq, Default, PartialOrd, Ord, Hash)]
     pub struct VecDeque<T> { items: Vec<T> }
@@ -3119,6 +3173,11 @@ pub mod collections {
         }
         pub fn into_vec(self) -> Vec<T> { self.items }
         pub fn into_sorted_vec(self) -> Vec<T> { let mut items = self.items; items.sort(); items }
+        pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) {
+            let mut items = crate::mem::take(&mut self.items);
+            items.retain(f);
+            *self = BinaryHeap::from_vec(items);
+        }
         pub fn iter(&self) -> Lazy<&T> { crate::intrinsics::lazy_elements(&self.items) }
         pub fn drain(&mut self) -> Lazy<T> { self.items.drain(..) }
         pub fn extend<It: Iterator<Item = T>, I: IntoIterator<IntoIter = It>>(&mut self, iter: I) {
@@ -3776,7 +3835,7 @@ pub mod sync {
             if timed_out { crate::green::green_sleep(dur.as_nanos()); }
             match lock.lock() {
                 Ok(guard) => Ok((guard, WaitTimeoutResult(timed_out))),
-                Err(_) => panic!("poisoned lock"),
+                Err(error) => Err(PoisonError::new((error.into_inner(), WaitTimeoutResult(timed_out)))),
             }
         }
         pub fn wait_timeout_while<'a, T, F: FnMut(&mut T) -> bool>(&self, guard: MutexGuard<'a, T>, dur: crate::time::Duration, mut condition: F) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)> {
@@ -4089,6 +4148,9 @@ pub mod thread {
     pub fn sleep_ms(ms: u32) { crate::green::green_sleep(ms as u128 * 1_000_000) }
     pub fn yield_now() { crate::green::green_yield() }
     pub fn park() { crate::green::green_yield() }
+    pub fn available_parallelism() -> crate::io::Result<crate::num::NonZero<usize>> {
+        Ok(crate::num::NonZero::new(crate::intrinsics::available_parallelism()).unwrap())
+    }
     pub fn panicking() -> bool { crate::green::panic_unwinding() }
 
     #[derive(Clone)]
@@ -4658,9 +4720,9 @@ pub mod time {
             if self.nanos > other.nanos { Duration { nanos: self.nanos - other.nanos } } else { Duration { nanos: other.nanos - self.nanos } }
         }
         pub fn mul_f64(self, rhs: f64) -> Duration { Duration::from_secs_f64(rhs * self.as_secs_f64()) }
-        pub fn mul_f32(self, rhs: f32) -> Duration { Duration::from_secs_f32(rhs * self.as_secs_f32()) }
+        pub fn mul_f32(self, rhs: f32) -> Duration { Duration::from_secs_f64(rhs as f64 * self.as_secs_f64()) }
         pub fn div_f64(self, rhs: f64) -> Duration { Duration::from_secs_f64(self.as_secs_f64() / rhs) }
-        pub fn div_f32(self, rhs: f32) -> Duration { Duration::from_secs_f32(self.as_secs_f32() / rhs) }
+        pub fn div_f32(self, rhs: f32) -> Duration { Duration::from_secs_f64(self.as_secs_f64() / rhs as f64) }
         pub fn div_duration_f64(self, rhs: Duration) -> f64 {
             (self.as_secs() as f64 * 1e9 + self.subsec_nanos() as f64) / (rhs.as_secs() as f64 * 1e9 + rhs.subsec_nanos() as f64)
         }
@@ -4719,7 +4781,8 @@ pub mod time {
                 pos += 1;
             }
             let mut integer = integer;
-            if fraction > 0 && fraction >= divisor * 5 {
+            let odd = if pos > 0 { digits[pos - 1] % 2 == 1 } else { integer % 2 == 1 };
+            if fraction > 0 && (fraction > divisor * 5 || fraction == divisor * 5 && odd) {
                 let mut carry = true;
                 let mut back = pos;
                 while carry && back > 0 {

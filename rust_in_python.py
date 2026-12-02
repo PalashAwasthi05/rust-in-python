@@ -1303,6 +1303,7 @@ GATHER_TRAITS = {"collect": (MODULE_SEPARATOR.join(("std", "iter", "FromIterator
                  "sum": (MODULE_SEPARATOR.join(("std", "iter", "Sum")), "sum"),
                  "product": (MODULE_SEPARATOR.join(("std", "iter", "Product")), "product")}
 LAZY = MODULE_SEPARATOR.join(("std", "iter", "Lazy"))
+REV = MODULE_SEPARATOR.join(("std", "iter", "Rev"))
 PATTERN = MODULE_SEPARATOR.join(("std", "str", "Pattern"))
 CONVERT_FROM = MODULE_SEPARATOR.join(("std", "convert", "From"))
 DEREF = MODULE_SEPARATOR.join(("std", "ops", "Deref"))
@@ -3669,6 +3670,8 @@ def callable_signature(annotation):
     """Return the call signature a type promises through an Fn-family bound."""
     if isinstance(annotation, FunctionType):
         return annotation
+    if isinstance(annotation, ReferenceType):
+        return callable_signature(annotation.inner)
     if isinstance(annotation, TypeParameter):
         bindings = annotation.associated_bindings.items()
     elif isinstance(annotation, OpaqueType):
@@ -4237,6 +4240,11 @@ class Program:
             return self.implements(annotation.arguments[0], trait, assumed, seen=seen)
         if isinstance(annotation, AppliedType) and annotation.name == ASSERT_UNWIND_SAFE and trait in CALLABLE_TRAITS:
             return trait == "FnOnce" and self.implements(annotation.arguments[0], trait, assumed, seen=seen)
+        if isinstance(annotation, ReferenceType) and trait in CALLABLE_TRAITS:
+            # &F calls F through a shared borrow, so it needs F: Fn; &mut F needs F: FnMut and is never Fn.
+            if annotation.mutable and trait == "Fn":
+                return False
+            return self.implements(annotation.inner, "FnMut" if annotation.mutable else "Fn", assumed, seen=seen)
         if is_box(annotation):
             if trait == "Clone" and (annotation.arguments[0] == "str" or isinstance(annotation.arguments[0], SliceType)):
                 return annotation.arguments[0] == "str" or self.implements(annotation.arguments[0].element, trait,
@@ -9435,6 +9443,19 @@ class Checker:
             self.check_dyn_conversion(self.resolve(result.arguments[0]).arguments[0],
                                       self.resolve(expected.arguments[0]).arguments[0], expr.token)
             result = expected
+        elif (isinstance(result, ReferenceType) and isinstance(expected, AppliedType) and expected.name in RAW_POINTERS
+              and (result.mutable or expected.name == CONST_POINTER)):
+            # &T and &mut T coerce to raw pointers, as in `ptr::eq(&a, &b)` or `let p: *const T = &x;`.
+            if expected.arguments[0] is None:
+                expected = AppliedType(expected.name, (result.inner,))
+            self.require(result.inner, expected.arguments[0], expr.token)
+            original = replace(expr)
+            for table in (self.program.call_types, self.program.call_functions, self.program.dispatches):
+                if id(expr) in table:
+                    table[id(original)] = table.pop(id(expr))
+            self.program.expr_types[id(original)] = result
+            expr.kind, expr.args, expr.label = "pointer_cast", (original, expected), None
+            result = expected
         result = self.coerce_reference(expr, result, expected, scope)
         self.program.expr_types[id(expr)] = result
         return result
@@ -10056,7 +10077,7 @@ class Checker:
             actual = [self.type_of(value, scope, ctor.fields[index][1])
                       for index, (_, value) in zip(indices, fields)]
             for index, kind in zip(indices, actual):
-                self.require(kind, ctor.fields[index][1], token)
+                self.require_argument(kind, ctor.fields[index][1], token)
             if update:
                 if self.program.constructors[token.text].annotation != token.text:
                     raise token.error("struct update requires a struct constructor")
@@ -10315,7 +10336,10 @@ class Checker:
                 operands = list(args)
                 types = [left, right]
                 for index in range(2):
-                    while isinstance(types[index], ReferenceType) and self.numeric_like(types[index].inner):
+                    # `total + x` with x: &_ from a not-yet-inferred collection also reads through the reference.
+                    while isinstance(types[index], ReferenceType) and (self.numeric_like(types[index].inner) or (
+                            isinstance(self.resolve(types[index].inner), TypeVariable)
+                            and self.numeric_like(types[1 - index]))):
                         operands[index] = Expr("deref", operands[index].token, (operands[index], False))
                         self.program.expr_types[id(operands[index])] = types[index].inner
                         types[index] = self.resolve(types[index].inner)
@@ -10878,7 +10902,9 @@ class Checker:
                 self.type_of(original, scope)
             expr.kind, expr.args = "float_method", (original,)
             return "bool" if name in FLOAT_PREDICATES else base
-        if isinstance(actual, IteratorType) and name in {"rev", "into_iter"} and not rest and expr.type_arguments is None:
+        if (isinstance(actual, IteratorType) and name in {"rev", "into_iter"} and not rest and expr.type_arguments is None
+                and not (name == "rev" and isinstance(reversed_type := self.program.normalize(expected), AppliedType)
+                         and reversed_type.name == REV)):
             expr.kind, expr.args = ("reverse_iterator" if name == "rev" else "group"), (original,)
             return replace(actual, source=("rev", actual)) if name == "rev" else actual
         if isinstance(actual, IteratorType) and name == "map":
@@ -12960,7 +12986,8 @@ class Ownership:
             for item, expected in parts:
                 annotation = self.annotation(item)
                 if isinstance(annotation, ReferenceType) and not is_static_reference(expected):
-                    cursor, loan = self.lower_reference(item, scope, cursor, extend_to=extend_to)
+                    reborrow = expected if annotation.mutable and isinstance(expected, ReferenceType) else None
+                    cursor, loan = self.lower_reference(item, scope, cursor, reborrow=reborrow, extend_to=extend_to)
                 elif holds_references(annotation):
                     cursor, loan = self.lower_holding(item, scope, cursor, extend_to=extend_to)
                 else:
@@ -13436,6 +13463,12 @@ class Ownership:
             cursor, loan = self.lower_reference(expr, scope, cursor)
             cursor, holder = self.keep_loan(cursor, loan, expr.token)
             return self.emit(cursor, "static_reference", holder, expr.token)
+        actual = self.annotation(expr)
+        if (isinstance(expected, ReferenceType) and isinstance(actual, ReferenceType) and actual.mutable
+                and ungroup(expr).kind == "name"):
+            # A `&mut` local stored in a reference field is reborrowed, not moved.
+            cursor, _ = self.lower_reference(expr, scope, cursor, reborrow=expected)
+            return cursor
         return self.lower(expr, scope, cursor)
 
     def lower_closure(self, expr, scope, cursor, *, consume=True):
@@ -14465,7 +14498,7 @@ class Interpreter:
         if iterator:
             collection, borrowed = iterator.collection, iterator.borrowed
         else:
-            borrowed = isinstance(annotation, ReferenceType)
+            borrowed = isinstance(concrete, ReferenceType)
         stored = collection.read() if borrowed else collection
         if iterator and iterator.string_mode:
             values = map(Character, stored) if iterator.string_mode == "chars" else stored.encode("utf-8")
@@ -14926,7 +14959,8 @@ class Interpreter:
         align = {"<": 1, ">": 2, "^": 3}.get(spec.align if spec is not None else None, 0)
         return Value(ctor, ("", alternate, optional(width), optional(precision),
                             Character(spec.fill if spec is not None else " "), align,
-                            bool(spec is not None and spec.sign == "+"), bool(spec is not None and spec.zero),
+                            bool(spec is not None and spec.sign == "+"), bool(spec is not None and spec.sign == "-"),
+                            bool(spec is not None and spec.zero),
                             " xX".index(spec.debug_hex) if spec is not None and spec.debug_hex else 0))
 
     def call_trait_method(self, trait, name, receiver, values):
@@ -15067,9 +15101,9 @@ class Interpreter:
     @staticmethod
     def formatter_spec(stored, kind):
         """The FormatSpec a std::fmt::Formatter value carries."""
-        _, alternate, width, precision, fill, align, plus, zero, debug_hex = stored.fields
+        _, alternate, width, precision, fill, align, plus, minus, zero, debug_hex = stored.fields
         return FormatSpec(kind, str(fill), {1: "<", 2: ">", 3: "^"}.get(align),
-                          "+" if plus else None, alternate, zero,
+                          "+" if plus else "-" if minus else None, alternate, zero,
                           width.fields[0] if width.fields else 0, precision.fields[0] if precision.fields else None,
                           " xX"[debug_hex].strip() if kind == "?" else "")
 
@@ -19149,6 +19183,11 @@ def rust_process_read_pair(interpreter, result, stdout, stderr):
 @intrinsic
 def rust_process_id(interpreter, result):
     return os.getpid()
+
+
+@intrinsic
+def rust_available_parallelism(interpreter, result):
+    return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
 
 
 @intrinsic

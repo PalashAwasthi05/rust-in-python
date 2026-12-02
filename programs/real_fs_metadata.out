@@ -1,0 +1,18 @@
+0
+app.log file len=136 mode=644 ro=false
+app.log file len=136 mode=640 ro=false
+app.log file len=136 mode=440 ro=true mode=440
+levels {"ERROR": 1, "INFO": 3, "WARN": 2}
+size 161 tail "disk\n"
+bytes [32, 109, 115, 103] -> Ok(" msg")
+copied 161 bytes, same len true
+copy exists false renamed exists true
+error kind NotFound: No such file or directory (os error 2)
+dir meta is_dir true
+ext Some("log") stem Some("app") parent ends with logs true
+relative logs/app.log
+components ["logs", "app.log"]
+a/b/c.tar.zip "a/b/d.txt"
+[1, 2, 3, 255]
+remove again: Err(NotFound)
+cleaned up: true

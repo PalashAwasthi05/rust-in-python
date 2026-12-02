@@ -1,0 +1,26 @@
+0
+counter configured limit -> limit=7
+logger ignores level=debug
+order: ["censor", "counter", "counter", "logger"]
+{
+    "censor": [
+        "oh ****, **** it",
+    ],
+    "counter": [
+        "limit 7 reached (8)",
+        "limit 10 reached (12)",
+        "limit 7 reached (12)",
+    ],
+}
+other plugin: Censor { banned: ["darn", "heck"], hits: 2 }
+counter ticks=12 limit=10
+counter ticks=12 limit=7
+logger saw 7 events, last=Some("Stop")
+Some(Censor { banned: ["darn", "heck", "fine"], hits: 20 })
+i32 42
+String "hi"
+&str static
+some bytes
+unknown
+owned u64 8
+downcast char as u8 fails: true
