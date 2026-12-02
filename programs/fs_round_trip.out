@@ -1,0 +1,6 @@
+0
+"alpha\n"
+"alpha\nbeta\ngamma 3"
+[114, 101, 112, 108, 97, 99, 101, 100] 8
+exists after remove: false
+No such file or directory (os error 2) / NotFound

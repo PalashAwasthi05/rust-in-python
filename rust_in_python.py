@@ -1377,13 +1377,8 @@ macro_rules! write {
     ($destination:expr, $($argument:tt)*) => { $destination.write_fmt(format!($($argument)*)) };
 }
 macro_rules! writeln {
-    ($destination:expr $(,)?) => { $destination.write_str("\n") };
-    ($destination:expr, $($argument:tt)*) => {
-        match $destination.write_fmt(format!($($argument)*)) {
-            Ok(()) => $destination.write_str("\n"),
-            Err(error) => Err(error),
-        }
-    };
+    ($destination:expr $(,)?) => { $destination.write_fmt(format!("\n")) };
+    ($destination:expr, $($argument:tt)*) => { $destination.write_fmt(format!("{}\n", format!($($argument)*))) };
 }
 macro_rules! format_args {
     ($($argument:tt)*) => { std::fmt::Arguments::from_text(format!($($argument)*)) };
@@ -7140,6 +7135,11 @@ class Checker:
                     self.check_associated_binding(binding, expected, token)
 
     def check_associated_binding(self, binding, expected, token):
+        if binding.item == ARGS_ITEM and isinstance(expected, TupleType):
+            for kind in expected.elements:
+                unsized = kind == "str" or isinstance(kind, (SliceType, DynType))
+                self.check_type(ReferenceType(kind, False) if unsized else kind, token)
+            return None
         if binding.item in {CALL_ITEM, ARGS_ITEM}:
             self.check_type(expected, token)
             return None
@@ -14363,10 +14363,12 @@ class Interpreter:
             result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
             if token.text == "collect" and isinstance(result, AppliedType | str) and (
                     self.program.layout(result) is not None and FROM_ITERATOR in self.program.traits):
-                implementation = self.program.implementation(result, FROM_ITERATOR)
+                source_type = self.program.normalize(substitute(annotation, self.type_arguments))
+                item = self.program.iteration_item(source_type)
+                implementation = self.program.implementation(
+                    result, FROM_ITERATOR, arguments_wanted=None if item is None else (item,))
                 if implementation is not None:
                     # `impl FromIterator<Item> for Target`: hand the iterator to the user's from_iter.
-                    source_type = self.program.normalize(substitute(annotation, self.type_arguments))
                     return self.call_with_iterator(implementation, "from_iter", collection, source_type)
             gathered = self.user_gather(token.text, collection, annotation, result)
             if gathered is not None:
@@ -17646,23 +17648,198 @@ def rust_emit(interpreter, result, text, error):
 
 
 @intrinsic
+def rust_flush_output(interpreter, result, error):
+    (sys.stderr if error else interpreter.stdout).flush()
+
+
+@intrinsic
 def rust_stdin_read_line(interpreter, result, buffer):
-    line = sys.stdin.readline()
+    line = sys.stdin.buffer.readline().decode("utf-8", errors="replace")
     buffer.write(buffer.read() + line)
     return len(line.encode("utf-8"))
 
 
 @intrinsic
 def rust_stdin_read_all(interpreter, result, buffer):
-    text = sys.stdin.read()
+    text = sys.stdin.buffer.read().decode("utf-8", errors="replace")
     buffer.write(buffer.read() + text)
     return len(text.encode("utf-8"))
 
 
 @intrinsic
+def rust_stdin_read(interpreter, result, buffer):
+    data = sys.stdin.buffer.read1(len(items_of(buffer)))
+    buffer.write(ArrayValue((*data, *items_of(buffer)[len(data):])))
+    return len(data)
+
+
+@intrinsic
+def rust_stdin_fill_buf(interpreter, result, stdin):
+    return shared(ArrayValue(tuple(sys.stdin.buffer.peek(1))))
+
+
+@intrinsic
+def rust_stdin_consume(interpreter, result, amount):
+    sys.stdin.buffer.read(amount)
+
+
+@intrinsic
 def rust_stdin_lines(interpreter, result):
     item = element_type(result)
-    return lazy(interpreter.variant(item, "Ok", line.rstrip("\n").removesuffix("\r")) for line in sys.stdin)
+    return lazy(interpreter.variant(item, "Ok", line.decode("utf-8", errors="replace").rstrip("\n").removesuffix("\r"))
+                for line in sys.stdin.buffer)
+
+
+@intrinsic
+def rust_errno_name(interpreter, result, code):
+    import errno
+    return errno.errorcode.get(code, "")
+
+
+@intrinsic
+def rust_os_error_message(interpreter, result, code):
+    return os.strerror(code)
+
+
+@intrinsic
+def rust_detached_ref(interpreter, result, value):
+    return shared(value)
+
+
+def os_call(interpreter, result, action):
+    """Ok(action()) for an OS operation, or Err(errno) when it raises, as std's raw OS results."""
+    try:
+        return interpreter.variant(result, "Ok", action())
+    except OSError as failure:
+        return interpreter.variant(result, "Err", failure.errno or 0)
+
+
+@intrinsic
+def rust_fs_open(interpreter, result, path, read, write, append, truncate, create, create_new):
+    flags = os.O_CLOEXEC | (os.O_RDWR if read and (write or append) else os.O_WRONLY if write or append else os.O_RDONLY)
+    flags |= os.O_APPEND if append else 0
+    if create_new:
+        flags |= os.O_CREAT | os.O_EXCL
+    else:
+        flags |= (os.O_CREAT if create else 0) | (os.O_TRUNC if truncate else 0)
+    return os_call(interpreter, result, lambda: os.open(text_of(path), flags, 0o666))
+
+
+@intrinsic
+def rust_fs_read(interpreter, result, fd, buffer):
+    def read():
+        data = os.read(fd, len(items_of(buffer)))
+        buffer.write(ArrayValue((*data, *items_of(buffer)[len(data):])))
+        return len(data)
+    return os_call(interpreter, result, read)
+
+
+@intrinsic
+def rust_fs_read_all(interpreter, result, fd, buffer):
+    def read():
+        chunks = []
+        while chunk := os.read(fd, 1 << 16):
+            chunks.append(chunk)
+        data = b"".join(chunks)
+        buffer.write(ArrayValue((*items_of(buffer), *data)))
+        return len(data)
+    return os_call(interpreter, result, read)
+
+
+@intrinsic
+def rust_fs_write(interpreter, result, fd, data):
+    return os_call(interpreter, result, lambda: os.write(fd, bytes(items_of(data))))
+
+
+@intrinsic
+def rust_fs_seek(interpreter, result, fd, offset, whence):
+    return os_call(interpreter, result, lambda: os.lseek(fd, offset, whence))
+
+
+@intrinsic
+def rust_fs_close(interpreter, result, fd):
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+@intrinsic
+def rust_fs_dup(interpreter, result, fd):
+    return os_call(interpreter, result, lambda: os.dup(fd))
+
+
+@intrinsic
+def rust_fs_sync(interpreter, result, fd):
+    return os_call(interpreter, result, lambda: os.fsync(fd))
+
+
+@intrinsic
+def rust_fs_set_len(interpreter, result, fd, size):
+    return os_call(interpreter, result, lambda: os.ftruncate(fd, size))
+
+
+@intrinsic
+def rust_fs_describe(interpreter, result, fd):
+    import fcntl
+    access = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
+    return make_tuple(interpreter, result, os.readlink(f"/proc/self/fd/{fd}"), access != os.O_WRONLY,
+                      access != os.O_RDONLY)
+
+
+@intrinsic
+def rust_fs_stat(interpreter, result, path, follow, fd):
+    import stat
+
+    def status():
+        info = os.stat(fd) if fd >= 0 else os.stat(text_of(path), follow_symlinks=follow)
+        kind = 1 if stat.S_ISDIR(info.st_mode) else 2 if stat.S_ISLNK(info.st_mode) else 0 if stat.S_ISREG(
+            info.st_mode) else 3
+        return make_tuple(interpreter, element_type(result), info.st_size, kind, info.st_mode & 0o7777)
+    return os_call(interpreter, result, status)
+
+
+@intrinsic
+def rust_fs_chmod(interpreter, result, path, fd, mode):
+    return os_call(interpreter, result, lambda: os.chmod(fd if fd >= 0 else text_of(path), mode))
+
+
+@intrinsic
+def rust_fs_path_op(interpreter, result, operation, path, other):
+    import shutil
+    path, other = text_of(path), text_of(other)
+
+    def copy():
+        shutil.copyfile(path, other)
+        shutil.copymode(path, other)
+        return os.path.getsize(other)
+    actions = {
+        "remove_file": lambda: os.unlink(path),
+        "create_dir": lambda: os.mkdir(path, 0o777),
+        "create_dir_all": lambda: path and os.makedirs(path, 0o777, exist_ok=True),
+        "remove_dir": lambda: os.rmdir(path),
+        "remove_dir_all": lambda: shutil.rmtree(path) if not os.path.islink(path) else os.unlink(path),
+        "rename": lambda: os.rename(path, other),
+        "copy": copy,
+        "hard_link": lambda: os.link(path, other),
+        "set_current_dir": lambda: os.chdir(path),
+    }
+    return os_call(interpreter, result, lambda: actions[text_of(operation)]() or 0)
+
+
+@intrinsic
+def rust_fs_path_text(interpreter, result, operation, path):
+    path = text_of(path)
+    if text_of(operation) == "current_dir":
+        return os_call(interpreter, result, os.getcwd)
+    if text_of(operation) == "read_link":
+        return os_call(interpreter, result, lambda: os.readlink(path))
+    return os_call(interpreter, result, lambda: os.path.realpath(path, strict=True))
+
+
+@intrinsic
+def rust_fs_read_dir(interpreter, result, path):
+    return os_call(interpreter, result, lambda: ArrayValue(tuple(os.listdir(text_of(path)))))
 
 
 @intrinsic
@@ -17675,6 +17852,123 @@ def rust_env_var(interpreter, result, key):
     value = os.environ.get(text_of(key))
     return option(interpreter, result) if value is None else option(interpreter, result, value)
 
+
+@intrinsic
+def rust_env_vars(interpreter, result):
+    pair = element_type(result)
+    return ArrayValue(tuple(make_tuple(interpreter, pair, key, value) for key, value in os.environ.items()))
+
+
+@intrinsic
+def rust_env_set_var(interpreter, result, key, value):
+    if value.fields:
+        os.environ[text_of(key)] = text_of(value.fields[0])
+    else:
+        os.environ.pop(text_of(key), None)
+
+
+# Child processes by pid, with the thread copying an inherited stdout into the interpreter's own stdout when that is
+# not the process's real stdout (as under the tests, which capture output in memory).
+CHILDREN = {}
+
+
+@intrinsic
+def rust_process_spawn(interpreter, result, program, arguments, variables, clear, directory, stdin, stdout, stderr):
+    import subprocess
+    import threading
+    environment = {} if clear else dict(os.environ)
+    for pair in items_of(variables):
+        key, value = text_of(pair.fields[0]), pair.fields[1].fields
+        if value:
+            environment[key] = text_of(value[0])
+        else:
+            environment.pop(key, None)
+    capture = interpreter.stdout is not sys.stdout and stdout.fields[0] == 0
+    opened, parents, streams = [], [], []
+    for (mode, fd), child_reads in zip((stdin.fields, stdout.fields, stderr.fields), (True, False, False)):
+        if mode == 1 or (capture and not child_reads and not streams[1:]):
+            read, write = os.pipe()
+            opened.extend((read, write))
+            streams.append(read if child_reads else write)
+            parents.append(write if child_reads else read)
+        else:
+            streams.append(None if mode == 0 else subprocess.DEVNULL if mode == 2 else fd)
+            parents.append(-1)
+    interpreter.stdout.flush()
+    sys.stderr.flush()
+    try:
+        child = subprocess.Popen([text_of(item) for item in items_of(arguments)], executable=text_of(program),
+                                 env=environment, cwd=text_of(directory) or None, stdin=streams[0], stdout=streams[1],
+                                 stderr=streams[2])
+    except OSError as failure:
+        for fd in opened:
+            os.close(fd)
+        return interpreter.variant(result, "Err", failure.errno or 0)
+    for fd in streams:
+        if isinstance(fd, int) and fd in opened:
+            os.close(fd)
+    copier = None
+    if capture:
+        source, parents[1] = parents[1], -1
+        chunks = []
+
+        def copy():
+            with os.fdopen(source, "rb") as pipe:
+                chunks.extend(iter(lambda: pipe.read1(1 << 16), b""))
+        copier = (threading.Thread(target=copy, daemon=True), chunks)
+        copier[0].start()
+    CHILDREN[child.pid] = (child, copier)
+    return interpreter.variant(result, "Ok", make_tuple(interpreter, element_type(result), child.pid, *parents))
+
+
+@intrinsic
+def rust_process_wait(interpreter, result, pid, block):
+    child, copier = CHILDREN[pid]
+    status = child.wait() if block else child.poll()
+    if status is None:
+        return interpreter.variant(result, "Ok", -1)
+    if copier is not None:
+        copier[0].join()
+        print(b"".join(copier[1]).decode("utf-8", errors="replace"), end="", file=interpreter.stdout)
+        CHILDREN[pid] = (child, None)
+    return interpreter.variant(result, "Ok", status << 8 if status >= 0 else -status)
+
+
+@intrinsic
+def rust_process_kill(interpreter, result, pid):
+    return os_call(interpreter, result, lambda: CHILDREN[pid][0].kill())
+
+
+@intrinsic
+def rust_process_read_pair(interpreter, result, stdout, stderr):
+    import threading
+    collected = [b"", b""]
+
+    def drain(index, fd):
+        chunks = []
+        while chunk := os.read(fd, 1 << 16):
+            chunks.append(chunk)
+        collected[index] = b"".join(chunks)
+    readers = [threading.Thread(target=drain, args=(index, fd)) for index, fd in enumerate((stdout, stderr)) if fd >= 0]
+    for reader in readers:
+        reader.start()
+    for reader in readers:
+        reader.join()
+    return make_tuple(interpreter, result, *(ArrayValue(tuple(data)) for data in collected))
+
+
+@intrinsic
+def rust_process_id(interpreter, result):
+    return os.getpid()
+
+
+@intrinsic
+def rust_signal_name(interpreter, result, number):
+    import signal
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        return "unknown"
 
 PROGRAM_ARGUMENTS = ["main"]
 
@@ -18316,6 +18610,7 @@ def main():
                         help="load a compiled declarative or procedural macro crate through rustc")
     parser.add_argument("--extern-source", action="append", default=[], metavar="NAME=PATH",
                         help="load a dependency crate from its Rust source")
+    parser.add_argument("arguments", nargs=argparse.REMAINDER, help="command-line arguments passed to the program")
     args = parser.parse_args()
     if args.demo == bool(args.source):
         parser.error("provide either a source file or --demo")
@@ -18328,6 +18623,7 @@ def main():
         else:
             source = Path(args.source).read_text(encoding="utf-8")
         source_path = None if args.demo or args.source == "-" else args.source
+        PROGRAM_ARGUMENTS[:] = [str(Path(source_path).with_suffix("")) if source_path else "main", *args.arguments]
         operation = compile_program if args.check else run
         result = operation(source, proc_extern=args.proc_extern, extern_source=args.extern_source,
                            source_path=source_path, edition=args.edition)

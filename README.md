@@ -93,6 +93,7 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - Lifetime parameters on structs and impls, and references stored in structs, tuples, vectors, and maps
 - Items nested inside function bodies, non-scalar `const` items, `static mut`, and `unsafe` blocks
 - Drops in Rust order at scope exit, on reassignment, for discarded temporaries, and through `mem::drop`
+- Files, directories, paths, environment variables, command-line arguments, and child processes, with OS errors reported as rustc reports them
 
 ## What the standard library has
 
@@ -106,7 +107,12 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - Integer and float methods with Rust's overflow, wrapping, saturating, and rounding rules
 - `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `VecDeque`, and `BinaryHeap`, with the entry API
 - `Rc`, `Weak`, `RefCell`, `Cell`, `Mutex`, `RwLock`, and atomics
-- `thread::spawn` and `mpsc` channels, `std::io` for stdin and stdout, `std::env`, and `std::time`
+- `thread::spawn` and `mpsc` channels, and `std::time`
+- `std::io` with the `Read`, `Write`, `BufRead`, and `Seek` traits and their default methods, `BufReader`, `BufWriter`, `LineWriter`, `Cursor`, `copy`, `read_to_string`, `sink`, `empty`, stdin, stdout, and stderr, and `io::Error` with every stable `ErrorKind`, raw OS error codes, and rustc's `Display` and `Debug` text such as `No such file or directory (os error 2)`
+- `std::fs` with `File`, `OpenOptions`, `read_to_string`, `read`, `write`, `copy`, `rename`, `remove_file`, `create_dir_all`, `remove_dir_all`, `metadata`, `read_dir` with `DirEntry`, and permissions
+- `std::path` with `Path`, `PathBuf`, `Components`, `ancestors`, `strip_prefix`, and the file name, stem, and extension methods, plus `std::ffi::OsStr` and `OsString`; `AsRef<Path>` accepts `&str`, `String`, `Path`, `PathBuf`, and references to them
+- `std::process` with `Command` (arguments, environment, working directory, and piped, null, or inherited stdio), `Child` with `wait`, `try_wait`, `kill`, and `wait_with_output`, `Output`, `ExitStatus`, `exit`, and `ExitCode`
+- `std::env` with `args` (the source path without `.rs`, then any arguments given after it on the command line), `var`, `var_os`, `vars`, `set_var`, `remove_var`, `current_dir`, `set_current_dir`, and `temp_dir`
 
 ## Match something
 
@@ -307,4 +313,6 @@ Trait objects support shared and mutable references, `Box`, and `Rc`. Generic as
 
 Declarative macros preserve definition-site local bindings and labels, caller-supplied tokens, and fragment opacity. Textual inheritance, `#[macro_use]` modules, `#[macro_export(local_inner_macros)]`, crate-root paths, and macro re-exports work within a crate. Python diagnostics for source files point to the original file and use the invocation location for generated macro tokens. The optional host supports compiled cross-crate macro expansion and generated local bindings.
 
-Threads run one at a time: `thread::spawn` runs its closure to completion before returning, which is one valid schedule but deadlocks on programs that need two threads to make progress together. `HashMap` and `HashSet` iterate in insertion order, which rustc never promises, so output that prints them unsorted can differ from a compiled run. `RefCell` does not panic on conflicting borrows. File and network IO, processes, `async`, procedural derive macros other than the built-in derives, Cargo integration, and native code generation are not implemented.
+Threads run one at a time: `thread::spawn` runs its closure to completion before returning, which is one valid schedule but deadlocks on programs that need two threads to make progress together. `HashMap` and `HashSet` iterate in insertion order, which rustc never promises, so output that prints them unsorted can differ from a compiled run. `RefCell` does not panic on conflicting borrows. Network IO, `async`, procedural derive macros other than the built-in derives, Cargo integration, and native code generation are not implemented.
+
+File, process, and environment operations call the host operating system through Python, so their results are real. Paths, OS strings, and environment values are UTF-8, so non-UTF-8 file names are out of reach. `Metadata` has no timestamps, and the platform extension traits under `std::os` are not provided. When the interpreter's standard output is captured in memory rather than being the real terminal, a child's inherited standard output is collected and written when the parent waits for it. Inference does not pick an element type from a single matching impl, so `Cursor::new(Vec::new())` used as a writer needs `Vec::<u8>::new()`.

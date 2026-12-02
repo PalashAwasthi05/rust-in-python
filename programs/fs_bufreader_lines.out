@@ -1,0 +1,10 @@
+0
+[5] 1 one
+[5] 2 two
+[7] 3 three
+[2] 4 
+[6] 5 five
+[17] no newline at end
+longest: no newline at end
+"1 one\n" "2 two\n" "3 three\n" "4 \n" "5 five\n" "no newline at end" 
+words: 13
