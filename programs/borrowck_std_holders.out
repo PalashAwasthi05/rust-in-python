@@ -1,0 +1,9 @@
+0
+guard sees [1, 2, 3, 4]
+into_inner [1, 2, 3, 4]
+readers 20
+rwlock 11
+cell [1, 2, 2]
+entries summed to 9, now 0
+drained [1] left [4, 5, 0]
+Some("12+30=42") ""
