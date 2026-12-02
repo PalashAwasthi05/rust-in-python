@@ -1,0 +1,6 @@
+0
+Some(1) Some(1) Some(2)
+Some("alpha") Some("beta")
+Some(10) Some(30) [10, 20, 30, 40]
+Some(1) Some(2) 7
+Some(1) Ok(2) [9, 7, 3]

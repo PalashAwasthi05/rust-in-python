@@ -1,0 +1,23 @@
+0
+5 5 5 None
+12 12 2
+Some(255) None
+255 255
+None Some(243)
+255 true
+false
+7 true false Some(7)
+2147483647
+[2, 5, 9] max=Some(9)
+2
+true Ok(8)
+5 6
+true
+4 255
+255 250 0
+127 -128 127
+101
+cannot parse integer from empty string Empty true
+number too large to fit in target type PosOverflow
+Err("invalid float literal")
+true

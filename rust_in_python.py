@@ -27,6 +27,7 @@ import operator
 import os
 from pathlib import Path
 import re
+import signal
 import string
 import struct
 import subprocess
@@ -57,6 +58,12 @@ def const_runtime_only(error):
 
 class RustPanic(Exception):
     location = None
+    # A Box<dyn Any + Send> from panic_any or resume_unwind; other panics carry their message.
+    payload = None
+    # panic!("text") without arguments carries a &'static str instead of a String.
+    literal = False
+    resumed = False
+    reported = False
 
 
 PANIC_PREFIXES = {"panic": "explicit panic", "unreachable": "internal error: entered unreachable code",
@@ -72,19 +79,28 @@ def located_panic(message, token):
     return error
 
 
-def macro_panic(token, rendered=None):
+def macro_panic(token, rendered=None, *, literal=True):
     """The panic a panic-family macro raises, worded and located as rustc reports it."""
     prefix = PANIC_PREFIXES.get(token.text, "explicit panic")
     if rendered is None:
         message = prefix
     else:
         message = rendered if token.text == "panic" else f"{prefix}: {rendered}"
-    return located_panic(message, token)
+    error = located_panic(message, token)
+    error.literal = literal
+    return error
 
 
 class ProcessExit(Exception):
     def __init__(self, status):
         self.status = status
+
+
+class ProcessAbort(ProcessExit):
+    """std::process::abort: the process ends on SIGABRT, which a parent sees as a negative status."""
+
+    def __init__(self):
+        super().__init__(-signal.SIGABRT)
 
 
 @dataclass(frozen=True)
@@ -969,6 +985,7 @@ STRING = MODULE_SEPARATOR.join(("alloc", "string", "String"))
 EXIT_CODE = MODULE_SEPARATOR.join(("std", "process", "ExitCode"))
 TERMINATION = MODULE_SEPARATOR.join(("std", "process", "Termination"))
 PROCESS_EXIT = MODULE_SEPARATOR.join(("std", "process", "exit"))
+PROCESS_ABORT = MODULE_SEPARATOR.join(("std", "process", "abort"))
 TRAIT_MODULE_NAMES = {"Display": "fmt", "Debug": "fmt", "PartialEq": "cmp", "Eq": "cmp", "PartialOrd": "cmp",
                       "Ord": "cmp", "Clone": "clone", "Default": "default", "Copy": "marker", "Hash": "hash"}
 STD_ROOT = ("std",)
@@ -1146,7 +1163,7 @@ impl crate::str::FromStr for {T} {
     fn from_str(s: &str) -> Result<{T}, crate::num::ParseFloatError> { crate::intrinsics::parse_float(s) }
 }
 """
-SCALAR_STD = "pub mod num {\n    pub use crate::num_wrapping::Wrapping;\n    pub use crate::num_nonzero::NonZero;\n" + "".join(
+SCALAR_STD = "pub mod num {\n    pub use crate::num_wrapping::{Saturating, Wrapping};\n    pub use crate::num_nonzero::NonZero;\n" + "".join(
     f"    pub type NonZero{kind.capitalize()} = NonZero<{kind}>;\n" for kind in sorted(INTEGER_TYPES)) + """
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ParseIntError { kind: IntErrorKind }
@@ -1198,7 +1215,7 @@ SCALAR_STD = "pub mod num {\n    pub use crate::num_wrapping::Wrapping;\n    pub
         }
     }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct TryFromIntError(IntErrorKind);
+    pub struct TryFromIntError(pub(crate) IntErrorKind);
     impl crate::fmt::Display for TryFromIntError {
         fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
             write!(f, "out of range integral type conversion attempted")
@@ -2155,7 +2172,7 @@ class Modules:
         head, *tail = path
         if tuple(path[:2]) == ("std", "process") and len(path) in {3, 4}:
             name = path[2]
-            if name == "exit" and len(path) == 3:
+            if name in {"exit", "abort"} and len(path) == 3:
                 return ModuleSymbol(tuple(path), "fn", (), token)
             if name in {"ExitCode", "Termination"}:
                 if len(path) == 4:
@@ -2533,16 +2550,34 @@ def is_static_reference(annotation):
     return isinstance(annotation, ReferenceType) and not annotation.mutable and annotation.lifetime == "'static"
 
 
-def contained_references(annotation):
-    """The references a value type such as Option<&T>, Result<&T, E>, or (&A, &B) holds in its type arguments."""
+def contained_references(annotation, seen=()):
+    """The references a value type such as Option<&T>, Result<&T, E>, (&A, &B), [&T; N], or a program's own
+    struct or enum with reference fields holds in its type arguments and fields."""
     if isinstance(annotation, ReferenceType):
         yield annotation
-    elif isinstance(annotation, AppliedType):
+        return
+    if isinstance(annotation, AppliedType):
         for argument in annotation.arguments:
-            yield from contained_references(argument)
+            yield from contained_references(argument, seen)
     elif isinstance(annotation, TupleType):
         for element in annotation.elements:
-            yield from contained_references(element)
+            yield from contained_references(element, seen)
+    elif isinstance(annotation, ArrayType):
+        yield from contained_references(annotation.element, seen)
+    name = annotation.name if isinstance(annotation, AppliedType) else annotation
+    if isinstance(name, str) and name in REFERENCE_HOLDERS and name not in seen:
+        parameters, fields = REFERENCE_HOLDERS[name]
+        arguments = dict(zip(parameters, annotation.arguments)) if isinstance(annotation, AppliedType) else {}
+        for field in fields:
+            # Lifetimes are erased from struct types, so a field's reference is marked as borrowing from an unnamed
+            # lifetime.
+            for reference in contained_references(substitute(field, arguments), (*seen, name)):
+                yield reference if reference.lifetime == "'static" else replace(reference, lifetime=ERASED_LIFETIME)
+
+
+# The program's own structs and enums with reference fields, by name: their type parameters and field types.
+REFERENCE_HOLDERS = {}
+ERASED_LIFETIME = "'<erased>"
 
 
 @dataclass(frozen=True)
@@ -2576,7 +2611,7 @@ def borrowing_iterator(annotation):
 
 def holds_references(annotation):
     """Whether a value type that is not itself a reference, like Option<&mut T> or (&A, usize), holds borrows."""
-    return isinstance(annotation, (AppliedType, TupleType)) and any(
+    return isinstance(annotation, (AppliedType, TupleType, ArrayType, str)) and any(
         reference.lifetime != "'static" for reference in contained_references(annotation))
 
 
@@ -3588,6 +3623,8 @@ def token_position(token):
 
 
 TYPE_BOUNDS = set()
+# Type parameters bounded by 'static, like thread::spawn's F: 'static.
+STATIC_PARAMETERS = set()
 ARGS_ITEM = "@args"
 SUPERTRAITS = {
     "Copy": {"Clone"}, "Eq": {"PartialEq"}, "PartialOrd": {"PartialEq"},
@@ -5095,6 +5132,8 @@ class Parser:
                 if self.accept(":"):
                     parameter.bounds.update(self.trait_bounds(bindings=parameter.associated_bindings,
                                                             signature=lifetimes))
+                    if self.static_bound:
+                        STATIC_PARAMETERS.add(parameter)
                 if self.accept("="):
                     self.parameter_defaults[name] = self.type_name()
             else:
@@ -5173,6 +5212,7 @@ class Parser:
 
     def trait_bounds(self, *, bindings=None, signature=None, outer_lifetimes=()):
         bounds = set()
+        self.static_bound = False
         outer_signature = (signature or {}) | {lifetime.name: set() for lifetime in outer_lifetimes}
         while True:
             if self.accept("?"):
@@ -5182,6 +5222,7 @@ class Parser:
                     break
                 continue
             if is_lifetime(self.current.text):
+                self.static_bound = self.static_bound or self.current.text == "'static"
                 self.advance()
                 if not self.accept("+"):
                     break
@@ -5353,6 +5394,8 @@ class Parser:
                 else:
                     parameter.bounds.update(self.trait_bounds(bindings=parameter.associated_bindings,
                                                               signature=lifetimes, outer_lifetimes=quantified))
+                    if self.static_bound:
+                        STATIC_PARAMETERS.add(parameter)
             else:
                 raise lhs.error(f"unknown type parameter {lhs.text}")
             if not self.accept(","):
@@ -10556,6 +10599,11 @@ class Checker:
             self.require(value, "i32", token)
             expr.kind = "process_exit"
             return NEVER
+        if token.text == PROCESS_ABORT:
+            if args or expr.type_arguments is not None:
+                raise token.error("process::abort takes no arguments")
+            expr.kind = "process_abort"
+            return NEVER
         if token.text in {f"{STRING}::new", f"{STRING}::from"}:
             return self.string_constructor(expr, scope, token.text.rsplit("::", 1)[-1])
         ctor = self.program.constructors.get(token.text)
@@ -11689,6 +11737,14 @@ class Checker:
         traits = [trait.name.text for trait in self.program.traits.values()
                   if name in trait.methods and self.implements(owner, trait.name.text)
                   and self.trait_available(owner, trait.name.text, expr.token)]
+        if not traits and isinstance(owner, AppliedType) and any(
+                isinstance(argument, TypeVariable) for argument in owner.arguments):
+            # A generic type whose arguments are still being inferred, like `NonZeroU32::try_from(n)`, takes the
+            # trait whose impls for that type provide the function.
+            traits = list(dict.fromkeys(
+                impl.trait for impl in self.program.impls
+                if impl.trait and name in impl.methods and type_head(impl.target) == owner.name
+                and self.trait_available(owner, impl.trait, expr.token)))
         if len(traits) == 1:
             return self.trait_call(expr, scope, expected, owner, traits[0], name)
         if not traits and expr.kind == "call" and expr.args and isinstance(owner, (SliceType, ArrayType)):
@@ -12142,6 +12198,14 @@ class Ownership:
         self.program = program
         self.loops = []
         self.guarded = set()
+        # The loan the items a borrowing receiver yields share, by the loan the receiver holds.
+        self.item_loans = {}
+        REFERENCE_HOLDERS.clear()
+        for name, (token, constructors) in program.types.items():
+            fields = tuple(kind for ctor in constructors for _, kind in ctor.fields)
+            if not in_std(token) and any(isinstance(leaf, ReferenceType) for field in fields
+                                         for leaf in type_leaves(field)):
+                REFERENCE_HOLDERS[name] = (program.type_parameters.get(name, ()), fields)
         self.guard_borrows = ()
         self.guard_tests = ()
 
@@ -12543,11 +12607,17 @@ class Ownership:
             cursor, place = self.lower_address(target, scope, cursor)
             expiring = frozenset()
             if place is None:
-                cursor = self.lower(target, scope, cursor)
+                held = None
+                if borrowing_iterator(self.annotation(target)):
+                    cursor, held = self.lower_iterator(target, scope, cursor)
+                elif holds_references(self.annotation(target)):
+                    cursor, held = self.lower_holding(target, scope, cursor)
+                else:
+                    cursor = self.lower(target, scope, cursor)
                 promoted = (not mutable and self.promotable(target)
                             or place_root(target).kind in {"static_item", "lazy_static"})
                 local = Local(Token("<temporary value>", expr.token.line, expr.token.column),
-                              not promoted, static=promoted)
+                              not promoted, held, static=promoted)
                 place = Place(local)
                 cursor = self.emit(cursor, "declare", place, expr.token)
                 if not promoted:
@@ -12557,6 +12627,15 @@ class Ownership:
                         extend_to.owned.add(local)
             return self.start_loan(cursor, place, mutable, expr.token, expiring=expiring,
                                    two_phase=two_phase and expr.auto_borrow)
+        root = place_root(expr)
+        if expr.kind == "field" and root.kind == "name" and holds_references(self.annotation(root)):
+            # A reference copied out of a field of a local like `(1, &x)` or `Holder { r: &x }` holds its loan.
+            try:
+                local = scope.find(root.token)
+            except RustError:
+                local = None
+            if local is not None and local.loan:
+                return self.lower(expr, scope, cursor, consume=False), local.loan
         if expr.kind != "name":
             # References copied out of places the checker does not model are not tracked.
             return self.static_loan(self.lower(expr, scope, cursor, consume=False), expr.token,
@@ -12666,6 +12745,7 @@ class Ownership:
     def lower_call(self, expr, scope, cursor):
         token, args = expr.token, expr.args
         result_type = self.annotation(expr)
+        constructor = expr.kind == "call" and self.program.constructors.get(token.text) is not None
         temporaries = []
         held = []
         if expr.kind == "indirect_call":
@@ -12695,7 +12775,21 @@ class Ownership:
         expected, _ = self.program.call_types[id(expr)]
         passed = {}
         for index, (expr, annotation) in enumerate(zip(args, expected)):
-            if isinstance(annotation, ReferenceType) and self.annotation(expr) != NEVER:
+            if (function and index < len(function.params) and function.params[index][2] in STATIC_PARAMETERS
+                    and self.annotation(expr) != NEVER):
+                # An argument for a parameter bounded by 'static, like thread::spawn's closure, may hold no borrow
+                # of a local.
+                actual = self.annotation(expr)
+                if isinstance(actual, FunctionType) and actual.closure:
+                    cursor, loan = self.lower_closure(expr, scope, cursor)
+                elif isinstance(actual, ReferenceType):
+                    cursor, loan = self.lower_reference(expr, scope, cursor)
+                else:
+                    cursor, loan = self.lower_holding(expr, scope, cursor)
+                if loan:
+                    cursor, holder = self.keep_loan(cursor, loan, expr.token)
+                    cursor = self.emit(cursor, "static_reference", holder, expr.token)
+            elif isinstance(annotation, ReferenceType) and self.annotation(expr) != NEVER:
                 cursor, loan = self.lower_reference(
                     expr, scope, cursor, reborrow=annotation, two_phase=annotation.mutable
                 )
@@ -12719,12 +12813,16 @@ class Ownership:
                     cursor, holder = self.keep_loan(cursor, loan, expr.token)
                     temporaries.append((holder, expr.token))
             elif holds_references(self.annotation(expr)):
-                # A by-value argument like Option<&T> keeps its borrow, which a result holding references carries on.
+                # A by-value argument like Option<&T> keeps its borrow, which a result holding references carries on,
+                # unless the callee strips that reference, as Option<&T>::copied does.
                 cursor, loan = self.lower_holding(expr, scope, cursor)
                 if loan:
                     cursor, holder = self.keep_loan(cursor, loan, expr.token)
                     temporaries.append((holder, expr.token))
-                    held.append(loan)
+                    declared = function.params[index][2] if function and index < len(function.params) else None
+                    if not (declared is not None and any(contained_references(declared))
+                            and not any(contained_references(function.result))):
+                        held.append(loan)
                     passed.setdefault(index, loan)
             else:
                 cursor = self.lower(expr, scope, cursor)
@@ -12751,6 +12849,22 @@ class Ownership:
             # Option<&T>::ok_or, map, or as_deref pass the borrow of a by-value argument on to their result.
             mutable = any(reference.mutable for reference in contained_references(result_type))
             return cursor, self.merge_loans(tuple(held), mutable, from_call=True)
+        if (function and 0 in passed and function.params and function.params[0][0].text == "self"
+                and not any(contained_references(function.result))
+                and not set(type_leaves(function.result)) & set(function.method_parameters)
+                and (isinstance(result_type, ReferenceType) or holds_references(result_type))
+                and passed[0].place.local.loan):
+            # A result whose references come from the receiver's type, like Iterator::next on `v.iter_mut()`,
+            # borrows what the receiver holds rather than the receiver itself, so moving the receiver stays allowed.
+            held = passed[0].place.local.loan
+            if held not in self.item_loans:
+                self.item_loans[held] = Loan(held.place, held.mutable, held.parents, possible=held.possible,
+                                             expiring=held.expiring)
+            return cursor, self.item_loans[held]
+        if constructor and function is None and passed and holds_references(result_type):
+            # A variant or tuple struct built from borrows, like `Some(&mut x)`, holds their loans.
+            loans = tuple(passed.values())
+            return cursor, self.merge_loans(loans, any(loan.mutable for loan in loans), from_call=True)
         return cursor, None
 
     def store_argument_loans(self, function, args, passed, scope, cursor, token):
@@ -12785,9 +12899,33 @@ class Ownership:
         return self.emit(cursor, "attach", Place(local), token,
                          loan=self.merge_loans(tuple(stored), any(loan.mutable for loan in stored), from_call=True))
 
-    def lower_holding(self, expr, scope, cursor):
+    def lower_holding(self, expr, scope, cursor, *, extend_to=None):
         """Lower a value that holds references without being one, like Option<&T>, with the loan it carries."""
         value = ungroup(expr)
+        if value.kind in {"tuple", "array", "record"} and not (value.kind == "record" and value.args[1]):
+            # An aggregate built from borrows, like `(1, &mut x)` or `Holder { r: &x }`, holds their loans.
+            if value.kind == "record":
+                template = self.program.constructors.get(value.token.text)
+                declared = dict(template.fields) if template else {}
+                parts = [(item, declared.get(name.text)) for name, item in value.args[0]]
+            else:
+                parts = [(item, None) for item in value.args]
+            holders = []
+            for item, expected in parts:
+                annotation = self.annotation(item)
+                if isinstance(annotation, ReferenceType) and not is_static_reference(expected):
+                    cursor, loan = self.lower_reference(item, scope, cursor, extend_to=extend_to)
+                elif holds_references(annotation):
+                    cursor, loan = self.lower_holding(item, scope, cursor, extend_to=extend_to)
+                else:
+                    cursor, loan = self.lower_stored_value(item, expected, scope, cursor), None
+                if loan:
+                    cursor, holder = self.keep_loan(cursor, loan, item.token)
+                    holders.append(holder)
+            for holder in holders:
+                cursor = self.emit(cursor, "read", holder, value.token)
+            loans = tuple(holder.local.loan for holder in holders)
+            return cursor, self.merge_loans(loans, any(loan.mutable for loan in loans), from_call=True)
         if value.kind == "name":
             cursor = self.lower(expr, scope, cursor)
             try:
@@ -12819,7 +12957,10 @@ class Ownership:
                 regions.setdefault(annotation.lifetime or index, []).append(index)
         inputs = set()
         for reference in references:
-            if reference.lifetime is None:
+            if reference.lifetime == ERASED_LIFETIME and function.lifetimes:
+                # A struct result like Token<'a> may borrow from a named lifetime the erased type no longer shows.
+                continue
+            if reference.lifetime in {None, ERASED_LIFETIME}:
                 if receiver:
                     inputs.add(0)
                 elif sum(map(len, regions.values())) == 1:
@@ -12970,6 +13111,8 @@ class Ownership:
             return self.lower(args[0], scope, cursor)
         if kind == "process_exit":
             self.lower(args[0], scope, cursor)
+            return None
+        if kind == "process_abort":
             return None
         if kind == "clone":
             return self.lower(args[0], scope, cursor, consume=False)
@@ -13202,7 +13345,7 @@ class Ownership:
             cursor, loan = self.lower_closure(right, scope, cursor)
             self.assigned_loan = loan
             return cursor, loan and [origin.local for origin in loan.regions()]
-        if holds_references(self.annotation(right)) and right.kind not in {"name", "tuple", "struct", "array"}:
+        if holds_references(self.annotation(right)) and right.kind != "name":
             cursor, loan = self.lower_holding(right, scope, cursor)
             self.assigned_loan = loan
             return cursor, loan and [origin.local for origin in loan.regions()]
@@ -13216,7 +13359,7 @@ class Ownership:
             if loan and loan.expiring:
                 # Assignment does not extend a temporary's lifetime: the reference dangles once it ends.
                 return cursor, list(loan.expiring)
-        elif right.kind in {"try", "enum_method", "if", "if_chain", "match", "block"} and isinstance(
+        elif right.kind in {"try", "enum_method", "if", "if_chain", "match", "block", "field"} and isinstance(
                 self.annotation(right), ReferenceType):
             cursor, loan = self.lower_reference(right, scope, cursor)
             self.assigned_loan = loan
@@ -13490,6 +13633,9 @@ class Ownership:
                 cursor, loan = self.lower_call(call, scope, cursor)
                 if loan and not all(self.carries_result_loan(source, loan.mutable) for source in sources):
                     loan = None
+            elif (call.kind in {"tuple", "array", "record"} and holds_references(self.annotation(expr))
+                  and all(source.kind == "bind" for source in sources)):
+                cursor, loan = self.lower_holding(call, scope, cursor, extend_to=extend_to)
             else:
                 cursor = self.lower(expr, scope, cursor)
             references = [kind for source in sources for kind, _ in self.program.patterns[id(source)][1].values()
@@ -14141,6 +14287,7 @@ class Interpreter:
         self.stdout = stdout
         self.type_arguments = {}
         self.statics = {name: Binding(value.value, False) for name, value in program.statics.items()}
+        self.green_scheduler = None
 
     def match_bindings(self, source, address):
         pattern, types = self.program.patterns[id(source)]
@@ -15241,6 +15388,9 @@ class Interpreter:
             # process::exit ends the process at once: no destructors run while the exception unwinds.
             self.track_drops = False
             raise ProcessExit(status)
+        if kind == "process_abort":
+            self.track_drops = False
+            raise ProcessAbort()
         if kind == "box":
             value = self.eval(args[0], scope)
             concrete = self.program.normalize(substitute(self.program.expr_types[id(args[0])], self.type_arguments))
@@ -15739,6 +15889,8 @@ class Interpreter:
                     finally:
                         if self.track_drops and inner is not scope:
                             self.drop_scope(inner.bindings)
+                    if self.green_scheduler is not None:
+                        self.green_scheduler.tick()
                 except Continue as signal:
                     if not handles_jump(expr, signal):
                         raise
@@ -15966,7 +16118,9 @@ class Interpreter:
                     if ungroup(value_expr).kind not in {"name", "field", "index", "deref", "literal", "borrow"}:
                         self.drop_value(value)
             if kind == "panic":
-                raise macro_panic(token, rendered)
+                # Literal arguments are inlined into the format string, so the payload stays a &'static str.
+                raise macro_panic(token, rendered, literal=token.text == "panic" and all(
+                    ungroup(value).kind == "literal" for value in values))
             if kind == "format":
                 return rendered
             destination = sys.stderr if token.text in {"eprint", "eprintln"} else self.stdout
@@ -15994,8 +16148,8 @@ class Interpreter:
 
 # The kinds eval_uncommon handles (a kind missing here still works, after eval's own tests fail).
 UNCOMMON_EVAL_KINDS = frozenset({
-    "exit_code", "process_exit", "box", "box_deref", "iterator_terminal", "iterator", "enum_cast", "chars_as_str",
-    "range_value", "lazy_adapter", "string_iterator", "reverse_iterator", "map_iterator", "function_pointer",
+    "exit_code", "process_exit", "process_abort", "box", "box_deref", "iterator_terminal", "iterator", "enum_cast",
+    "chars_as_str", "range_value", "lazy_adapter", "string_iterator", "reverse_iterator", "map_iterator", "function_pointer",
     "closure_value", "indirect_call", "try", "enum_method", "vector_method", "string_method", "macro_definition",
     "dyn_reference", "slice_reference", "string_reference", "pointer_cast", "pointer_address", "raw_pointee",
 })
@@ -19063,7 +19217,8 @@ def rust_layout(interpreter, annotation):
     align = max(payload[1] for payload in payloads)
     if isinstance(annotation, AppliedType) and annotation.name == OPTION:
         inner = program.concrete_type(program.normalize(annotation.arguments[0]))
-        if (isinstance(inner, ReferenceType) or (isinstance(inner, AppliedType) and inner.name in {BOX, *RC_TYPES, VEC})
+        if (isinstance(inner, ReferenceType) or (isinstance(inner, AppliedType) and inner.name in {
+                BOX, *RC_TYPES, VEC, MODULE_SEPARATOR.join(("std", "num_nonzero", "NonZero"))})
                 or inner in {"bool", "char", STRING}):
             return rust_layout(interpreter, inner)
     if all(not ctor.fields for ctor in constructors):
@@ -19442,7 +19597,8 @@ class GreenThread:
 
 
 class GreenScheduler:
-    """Runs Rust threads one at a time, switching only where a thread blocks, yields, or spawns.
+    """Runs Rust threads one at a time, switching where a thread blocks, yields, or spawns, and preempting
+    a thread after a time slice of loop iterations so busy-waiting on another thread makes progress.
 
     A spawned thread runs at once and its parent resumes when it finishes or blocks, so programs
     whose output does not depend on timing print what rustc's build prints. Blocked threads poll:
@@ -19452,6 +19608,7 @@ class GreenScheduler:
     """
 
     STACK_SIZE = 256 * 1024 * 1024
+    TIME_SLICE = 2000
 
     def __init__(self, interpreter):
         import threading
@@ -19466,6 +19623,7 @@ class GreenScheduler:
         self.next_ident = 2
         self.fatal = None
         self.locals = {}
+        self.budget = self.TIME_SLICE
 
     @staticmethod
     def of(interpreter):
@@ -19525,7 +19683,8 @@ class GreenScheduler:
                 interpreter.drop_value(closure)
         except RustPanic as error:
             thread.panicked = True
-            print(f"thread '{thread.name or '<unnamed>'}' panicked:\n{error}", file=sys.stderr)
+            thread.result = panic_payload(interpreter, error)
+            report_panic(interpreter, error, thread.name or "<unnamed>")
         except BaseException as error:
             # Errors that end the process (exit, interpreter limits) surface on the main thread.
             thread.finished = True
@@ -19547,6 +19706,12 @@ class GreenScheduler:
         self.ready.append(me)
         self.switch(me, self.ready.popleft())
         return True
+
+    def tick(self):
+        self.budget -= 1
+        if self.budget <= 0:
+            self.budget = self.TIME_SLICE
+            self.yield_now()
 
     def yield_now(self):
         me = self.current
@@ -19571,10 +19736,8 @@ def rust_green_spawn(interpreter, result, closure, name, named):
 @intrinsic
 def rust_green_join(interpreter, result, ident):
     thread = GreenScheduler.of(interpreter).wait(ident)
-    if thread.panicked:
-        return option(interpreter, result)
     value, thread.result = thread.result, None
-    return option(interpreter, result, value)
+    return interpreter.variant(result, "Err" if thread.panicked else "Ok", value)
 
 
 @intrinsic
@@ -19622,6 +19785,67 @@ def rust_green_sleep(interpreter, result, nanos):
     interpreter.clock_offset = getattr(interpreter, "clock_offset", 0) + nanos
     if getattr(interpreter, "green_scheduler", None) is not None:
         interpreter.green_scheduler.yield_now()
+
+
+def panic_payload(interpreter, error):
+    """The Box<dyn Any + Send> a panic unwinds with: a &'static str or String message unless it carries its own."""
+    if error.payload is not None:
+        return error.payload
+    message = str(error)
+    if error.literal:
+        return BoxValue(Address(Binding(Address(Binding(message, False)), True)), STATIC_STR)
+    return BoxValue(Address(Binding(message, True)), STRING)
+
+
+def report_panic(interpreter, error, thread):
+    """Run the hook std::panic::set_hook installed for a panic, or print rustc's default message to stderr."""
+    if error.resumed or error.reported:
+        return
+    error.reported = True
+    location = error.location
+    if isinstance(location, Token):
+        file, line, column = location.source_file or "<unknown>", location.line, location.column
+    else:
+        file, line, column = location or "<unknown>", 0, 0
+    hook = getattr(interpreter, "panic_hook", None)
+    if hook is None or not map_of(hook).fields:
+        place = f"{file}:{line}:{column}" if isinstance(location, Token) else file
+        print(f"\nthread '{thread}' panicked at {place}:\n{error}\n"
+              "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace", file=sys.stderr)
+        return
+    interpreter.call(MODULE_SEPARATOR.join(("std", "panic", "call_hook")),
+                     (Address(Binding(map_of(hook).fields[0], False)), panic_payload(interpreter, error),
+                      Address(Binding(file, False)), line, column))
+
+
+def current_thread_name(interpreter):
+    scheduler = interpreter.green_scheduler
+    return "main" if scheduler is None else scheduler.current.name or "<unnamed>"
+
+
+@intrinsic
+def rust_panic_catch(interpreter, result, closure):
+    try:
+        value = interpreter.call_value(closure)
+    except RustPanic as error:
+        report_panic(interpreter, error, current_thread_name(interpreter))
+        return interpreter.variant(result, "Err", panic_payload(interpreter, error))
+    return interpreter.variant(result, "Ok", value)
+
+
+@intrinsic
+def rust_panic_raise(interpreter, result, payload, resumed):
+    message = map_of(payload.read())
+    error = RustPanic(message if isinstance(message, str) else "Box<dyn Any>")
+    error.payload, error.resumed = payload, resumed
+    raise error
+
+
+@intrinsic
+def rust_panic_swap_hook(interpreter, result, hook):
+    previous = getattr(interpreter, "panic_hook", None)
+    interpreter.panic_hook = hook
+    return previous if previous is not None else interpreter.variant(result, "None")
 
 
 @intrinsic
@@ -19965,6 +20189,7 @@ def rust_async_suspend(interpreter, result):
 def compile_program(source, *, proc_extern=(), extern_source=(), source_path=None, edition="2021"):
     PROJECTION_BOUNDS.clear()
     TYPE_BOUNDS.clear()
+    STATIC_PARAMETERS.clear()
     OVERFLOWING_LITERALS[0] = False
     ALLOWED_LINTS.clear()
     UNSAFE_FUNCTIONS.clear()
@@ -20022,6 +20247,12 @@ def run(source, stdout=None, *, proc_extern=(), extern_source=(), source_path=No
     try:
         value = interpreter.call("main", ())
         status = interpreter.exit_status(value, program.functions["main"].result)
+    except RustPanic as error:
+        if getattr(interpreter, "panic_hook", None) is not None:
+            report_panic(interpreter, error, "main")
+        raise
+    except ProcessAbort as stop:
+        status = stop.status
     except ProcessExit as stop:
         status = stop.status & 255 if os.name == "posix" else stop.status
     return status or None
@@ -20061,6 +20292,8 @@ def main():
         print(prefix + str(error).replace(MODULE_SEPARATOR, "::"), file=sys.stderr)
         return 1
     except RustPanic as error:
+        if error.reported or error.resumed:
+            return 101
         location = error.location
         if location is not None and not isinstance(location, str):
             location = f"{location.source_file or label}:{location.line}:{location.column}"
@@ -20083,6 +20316,9 @@ def main_on_deep_stack():
     thread = threading.Thread(target=lambda: status.append(main()))
     thread.start()
     thread.join()
+    if status and status[0] < 0:
+        sys.stdout.flush()
+        os.kill(os.getpid(), -status[0])
     return status[0] if status else 1
 
 
