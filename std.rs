@@ -7829,8 +7829,22 @@ pub mod array {
         pub fn chunks_mut(&mut self, size: usize) -> crate::iter::Lazy<&mut [T]>;
         pub fn chunks_exact_mut(&mut self, size: usize) -> crate::iter::Lazy<&mut [T]>;
         pub fn rchunks_mut(&mut self, size: usize) -> crate::iter::Lazy<&mut [T]>;
+        fn select_nth_in_place(&mut self, index: usize) where T: Ord;
+        fn select_nth_in_place_by<F: FnMut(&T, &T) -> crate::cmp::Ordering>(&mut self, index: usize, compare: F);
         pub fn select_nth_unstable(&mut self, index: usize) -> (&mut [T], &mut T, &mut [T]) where T: Ord {
-            self.sort_unstable();
+            self.select_nth_in_place(index);
+            let (left, rest) = self.split_at_mut(index);
+            let (middle, right) = rest.split_at_mut(1);
+            (left, &mut middle[0], right)
+        }
+        pub fn select_nth_unstable_by<F: FnMut(&T, &T) -> crate::cmp::Ordering>(&mut self, index: usize, compare: F) -> (&mut [T], &mut T, &mut [T]) {
+            self.select_nth_in_place_by(index, compare);
+            let (left, rest) = self.split_at_mut(index);
+            let (middle, right) = rest.split_at_mut(1);
+            (left, &mut middle[0], right)
+        }
+        pub fn select_nth_unstable_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, index: usize, mut f: F) -> (&mut [T], &mut T, &mut [T]) {
+            self.select_nth_in_place_by(index, |a: &T, b: &T| f(a).cmp(&f(b)));
             let (left, rest) = self.split_at_mut(index);
             let (middle, right) = rest.split_at_mut(1);
             (left, &mut middle[0], right)
