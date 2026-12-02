@@ -19629,6 +19629,23 @@ def rust_map_range(interpreter, result, value, bounds):
 
 
 @intrinsic
+def rust_map_extract_if(interpreter, result, value, bounds, keep, is_set):
+    target = map_of(value)
+    pair = element_type(result)
+
+    def extract():
+        for key, _ in interpreter.map_order(target):
+            normalized = interpreter.map_key(key)
+            if normalized not in target.entries or not in_range(interpreter, key, bounds):
+                continue
+            if is_set and interpreter.call_value(keep, shared(key)):
+                yield target.entries.pop(normalized)[0]
+            elif not is_set and interpreter.call_value(keep, shared(key), Address(MapSlot(target, normalized))):
+                yield map_tuple(interpreter, pair, *target.entries.pop(normalized))
+    return lazy(extract())
+
+
+@intrinsic
 def rust_map_debug(interpreter, result, value, formatter):
     return interpreter.builtin_fmt(map_of(value), formatter, True, result)
 
