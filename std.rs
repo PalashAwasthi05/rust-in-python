@@ -39,6 +39,7 @@ pub mod intrinsics {
 
     pub fn iter_max<I: crate::iter::Iterator>(iter: I, last: bool) -> Option<I::Item>;
     pub fn vec_set_len<T>(items: &mut Vec<T>, length: usize);
+    pub fn vec_extract_if<T, B, F, R>(items: &mut Vec<T>, range: B, filter: F) -> R;
     pub fn iter_collect<I: crate::iter::Iterator>(iter: I) -> Vec<I::Item>;
     pub fn iter_partition<I, F, R>(iter: I, f: F) -> R;
     pub fn iter_unzip<I, R>(iter: I) -> R;
@@ -1286,14 +1287,8 @@ pub mod vec {
             let len = self.len();
             if len == 0 || !predicate(&mut self[len - 1]) { None } else { self.pop() }
         }
-        pub fn extract_if<R: crate::ops::RangeBounds, F: FnMut(&mut T) -> bool>(&mut self, range: R, mut filter: F) -> Lazy<T> {
-            let (start, mut end) = crate::intrinsics::range_resolve(range, self.len());
-            let mut extracted = Vec::new();
-            let mut i = start;
-            while i < end {
-                if filter(&mut self[i]) { extracted.push(self.remove(i)); end -= 1; } else { i += 1; }
-            }
-            crate::intrinsics::lazy_elements(extracted)
+        pub fn extract_if<R: crate::ops::RangeBounds, F: FnMut(&mut T) -> bool>(&mut self, range: R, filter: F) -> Lazy<T> {
+            crate::intrinsics::vec_extract_if(self, range, filter)
         }
         pub unsafe fn set_len(&mut self, new_len: usize) { crate::intrinsics::vec_set_len(self, new_len) }
         pub fn splice<R: crate::ops::RangeBounds, I: IntoIterator<Item = T>>(&mut self, range: R, replace_with: I) -> Lazy<T> {

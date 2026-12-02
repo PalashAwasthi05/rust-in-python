@@ -19802,6 +19802,25 @@ def rust_range_resolve(interpreter, result, bounds, size):
 
 
 @intrinsic
+def rust_vec_extract_if(interpreter, result, items, bounds, keep):
+    start, stop = interpreter.range_bounds(bounds, len(items_of(items)))
+    if start is None:
+        raise RustPanic(f"range end index out of range for slice of length {len(items_of(items))}")
+
+    def extract():
+        index, end = start, stop
+        while index < end:
+            if interpreter.call_value(keep, child(items, index)):
+                values = items_of(items)
+                items.write(ArrayValue(values[:index] + values[index + 1:]))
+                end -= 1
+                yield values[index]
+            else:
+                index += 1
+    return lazy(extract())
+
+
+@intrinsic
 def rust_lazy_range(interpreter, result, items, bounds):
     start, stop = interpreter.range_bounds(bounds, len(items_of(items)))
     if start is None:
