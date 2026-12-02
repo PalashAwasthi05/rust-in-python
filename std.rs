@@ -39,6 +39,11 @@ pub(crate) mod intrinsics {
 
     pub fn iter_max<I: crate::iter::Iterator>(iter: I, last: bool) -> Option<I::Item>;
     pub fn vec_set_len<T>(items: &mut Vec<T>, length: usize);
+    pub fn vec_with_capacity<T>(capacity: usize) -> Vec<T>;
+    pub fn vec_capacity<T>(items: &Vec<T>) -> usize;
+    pub fn vec_reserve<T>(items: &mut Vec<T>, additional: usize, exact: bool) -> bool;
+    pub fn vec_shrink_to<T>(items: &mut Vec<T>, minimum: usize);
+    pub fn vec_spare<'a, T>(items: &'a mut Vec<T>, slots: Vec<crate::mem::MaybeUninit<T>>) -> &'a mut Vec<crate::mem::MaybeUninit<T>>;
     pub fn vec_extract_if<T, B, F, R>(items: &mut Vec<T>, range: B, filter: F) -> R;
     pub fn iter_collect<I: crate::iter::Iterator>(iter: I) -> Vec<I::Item>;
     pub fn iter_partition<I, F, R>(iter: I, f: F) -> R;
@@ -1253,10 +1258,27 @@ pub mod vec {
     pub fn from_elem<T: Clone>(elem: T, n: usize) -> Vec<T> { vec![elem; n] }
 
     impl<T> Vec<T> {
-        pub fn with_capacity(capacity: usize) -> Vec<T> { Vec::new() }
-        pub fn capacity(&self) -> usize { self.len() }
-        pub fn reserve(&mut self, additional: usize) {}
-        pub fn shrink_to_fit(&mut self) {}
+        pub fn with_capacity(capacity: usize) -> Vec<T> { crate::intrinsics::vec_with_capacity::<T>(capacity) }
+        pub fn capacity(&self) -> usize { crate::intrinsics::vec_capacity::<T>(self) }
+        pub fn reserve(&mut self, additional: usize) {
+            if !crate::intrinsics::vec_reserve::<T>(self, additional, false) { panic!("capacity overflow") }
+        }
+        pub fn reserve_exact(&mut self, additional: usize) {
+            if !crate::intrinsics::vec_reserve::<T>(self, additional, true) { panic!("capacity overflow") }
+        }
+        pub fn try_reserve(&mut self, additional: usize) -> Result<(), crate::collections::TryReserveError> {
+            if crate::intrinsics::vec_reserve::<T>(self, additional, false) { Ok(()) } else { Err(crate::collections::TryReserveError::overflow()) }
+        }
+        pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), crate::collections::TryReserveError> {
+            if crate::intrinsics::vec_reserve::<T>(self, additional, true) { Ok(()) } else { Err(crate::collections::TryReserveError::overflow()) }
+        }
+        pub fn shrink_to_fit(&mut self) { crate::intrinsics::vec_shrink_to::<T>(self, 0) }
+        pub fn shrink_to(&mut self, min_capacity: usize) { crate::intrinsics::vec_shrink_to::<T>(self, min_capacity) }
+        pub fn spare_capacity_mut(&mut self) -> &mut [crate::mem::MaybeUninit<T>] {
+            let mut slots = Vec::new();
+            for _ in self.len()..self.capacity() { slots.push(crate::mem::MaybeUninit::uninit()); }
+            &mut crate::intrinsics::vec_spare(self, slots)[..]
+        }
         pub fn insert(&mut self, index: usize, element: T);
         pub fn remove(&mut self, index: usize) -> T;
         pub fn swap_remove(&mut self, index: usize) -> T;
@@ -1300,6 +1322,7 @@ pub mod vec {
         pub fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Vec<T> {
             let mut items = Vec::new();
             items.extend(iter);
+            items.shrink_to_fit();
             items
         }
     }
@@ -2885,6 +2908,21 @@ pub mod collections {
     use crate::ops::{Index, IndexMut, RangeBounds};
     use crate::fmt;
 
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    pub enum TryReserveErrorKind { CapacityOverflow }
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    pub struct TryReserveError { kind: TryReserveErrorKind }
+    impl TryReserveError {
+        pub(crate) fn overflow() -> TryReserveError { TryReserveError { kind: TryReserveErrorKind::CapacityOverflow } }
+        pub fn kind(&self) -> TryReserveErrorKind { self.kind.clone() }
+    }
+    impl fmt::Display for TryReserveError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "memory allocation failed because the computed capacity exceeded the collection's maximum")
+        }
+    }
+    impl crate::error::Error for TryReserveError {}
+
     pub mod hash_map {
         pub use super::HashMap;
         pub use super::{Entry, OccupiedEntry, VacantEntry};
@@ -3180,7 +3218,8 @@ pub mod collections {
 
     impl<T> VecDeque<T> {
         pub fn new() -> VecDeque<T> { VecDeque { items: Vec::new() } }
-        pub fn with_capacity(capacity: usize) -> VecDeque<T> { VecDeque { items: Vec::new() } }
+        pub fn with_capacity(capacity: usize) -> VecDeque<T> { VecDeque { items: Vec::with_capacity(capacity) } }
+        pub fn capacity(&self) -> usize { self.items.capacity() }
         pub fn len(&self) -> usize { self.items.len() }
         pub fn is_empty(&self) -> bool { self.items.is_empty() }
         pub fn clear(&mut self) { self.items.clear() }
@@ -3218,8 +3257,10 @@ pub mod collections {
         pub fn binary_search_by_key<B: Ord, F: FnMut(&T) -> B>(&self, b: &B, f: F) -> Result<usize, usize> { self.items.binary_search_by_key(b, f) }
         pub fn partition_point<P: FnMut(&T) -> bool>(&self, pred: P) -> usize { self.items.partition_point(pred) }
         pub fn swap_remove_back(&mut self, index: usize) -> Option<T> { if index < self.items.len() { Some(self.items.swap_remove(index)) } else { None } }
-        pub fn shrink_to_fit(&mut self) {}
-        pub fn reserve(&mut self, additional: usize) {}
+        pub fn shrink_to_fit(&mut self) { self.items.shrink_to_fit() }
+        pub fn shrink_to(&mut self, min_capacity: usize) { self.items.shrink_to(min_capacity) }
+        pub fn reserve(&mut self, additional: usize) { self.items.reserve(additional) }
+        pub fn reserve_exact(&mut self, additional: usize) { self.items.reserve_exact(additional) }
     }
     impl<T> Index<usize> for VecDeque<T> {
         type Output = T;

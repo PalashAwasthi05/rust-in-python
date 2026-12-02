@@ -7489,6 +7489,16 @@ class Address:
         return value
 
     def write(self, value):
+        if value.__class__ is ArrayValue and value.capacity is None:
+            # A Vec rewritten by a method keeps its allocation, growing it as RawVec does when the length outgrows it.
+            previous = self.read() if self.fields else self.binding.value
+            if previous.__class__ is ArrayValue:
+                capacity = previous.length() if previous.capacity is None else previous.capacity
+                length = value.length()
+                if previous.capacity is not None or length != capacity:
+                    if length > capacity:
+                        capacity = grown_capacity(capacity, length, previous.minimum)
+                    value = ArrayValue(value.items, capacity, previous.minimum)
         if self.fields:
             current = self.binding.value
             if type(current) in IN_PLACE_TYPES and refcount(current) <= SOLE_REFERENCES:
@@ -8018,11 +8028,13 @@ class ArrayValue:
     """An array, Vec, or slice value. It behaves as an immutable tuple of items, except that an array nothing else
     references is updated in place (Address.write, Address.unique_array): no one can observe the difference."""
 
-    __slots__ = ("_items", "_list")
+    __slots__ = ("_items", "_list", "capacity", "minimum")
 
-    def __init__(self, items):
+    def __init__(self, items, capacity=None, minimum=None):
         self._items = items
         self._list = None
+        self.capacity = capacity
+        self.minimum = minimum
 
     @property
     def items(self):
@@ -8071,7 +8083,18 @@ class ArrayValue:
         index = self.index(path[0])
         items = list(self._items if self._list is None else self._list)
         items[index] = items[index].replace(path[1:], value) if path[1:] else value
-        return ArrayValue(tuple(items))
+        return ArrayValue(tuple(items), self.capacity, self.minimum)
+
+
+def grown_capacity(capacity, required, minimum):
+    """RawVec's amortized growth: double, but reach at least the required length and the minimum non-zero capacity."""
+    return max(2 * capacity, required, 4 if minimum is None else minimum)
+
+
+def minimum_capacity(interpreter, element):
+    """RawVec's MIN_NON_ZERO_CAP for an element type, 0 for zero-sized types."""
+    size = rust_layout(interpreter, element)[0]
+    return 0 if size == 0 else 8 if size == 1 else 4 if size <= 1024 else 1
 
 
 refcount = getattr(sys, "getrefcount", None)
@@ -15566,6 +15589,8 @@ class Interpreter:
         MAP_ORDER = self.map_order
         # The standard library's own Drop impls (RefCell guards) switch tracking on from RefCell::new instead.
         self.track_drops = any(impl.trait == DROP and impl.token.source_file != "<std>" for impl in program.impls)
+        self.vector_minimums = {}
+        self.vector_spares = {}
         self.implementations = {}
         self.custom_hashes = {}
         self.copy_types = {}
@@ -15694,7 +15719,9 @@ class Interpreter:
             value.counts[1] += 1
             return WeakValue(value.cell, value.counts, value.concrete)
         if isinstance(value, ArrayValue):
-            return ArrayValue(tuple(map(self.clone_value, value.items)))
+            if value.capacity is None:
+                return ArrayValue(tuple(map(self.clone_value, value.items)))
+            return ArrayValue(tuple(map(self.clone_value, value.items)), value.length(), value.minimum)
         if isinstance(value, Value):
             return Value(value.constructor, tuple(map(self.clone_value, value.fields)))
         return value
@@ -16514,7 +16541,7 @@ class Interpreter:
             return ArrayValue(tuple(self.default_value(annotation.element)
                                     for _ in range(annotation.length.value)))
         if is_vector(annotation):
-            return ArrayValue(())
+            return ArrayValue((), 0, minimum_capacity(self, annotation.arguments[0]))
         name = annotation.name if isinstance(annotation, AppliedType) else annotation
         if name in MAP_TYPES:
             return MapValue(ordered=MAP_TYPES[name].startswith("BTree"))
@@ -16934,6 +16961,12 @@ class Interpreter:
                 items = target.mutable_items()
                 if token.text == "push":
                     items.append(arguments[0])
+                    capacity = len(items) - 1 if target.capacity is None else target.capacity
+                    if len(items) > capacity:
+                        if target.minimum is None:
+                            target.minimum = self.vector_minimum(args[0])
+                        capacity = grown_capacity(capacity, len(items), target.minimum)
+                    target.capacity = capacity
                     return None
                 return self.option_value(expr, (items.pop(),) if items else ())
             items = address.read().items
@@ -17063,6 +17096,24 @@ class Interpreter:
         args = expr.args
         return ArrayValue(tuple(self.evaluators[item.kind](item, scope) for item in args))
 
+    def eval_vector(self, expr, scope):
+        args = expr.args
+        return ArrayValue(tuple(self.evaluators[item.kind](item, scope) for item in args), len(args), self.vector_minimum(expr))
+
+    def vector_minimum(self, expr):
+        """MIN_NON_ZERO_CAP for the element type of the Vec, or reference to one, that expr evaluates to."""
+        annotation = self.program.expr_types.get(id(expr))
+        if self.type_arguments:
+            annotation = self.program.normalize(substitute(annotation, self.type_arguments))
+        while isinstance(annotation, ReferenceType):
+            annotation = annotation.inner
+        if not is_vector(annotation):
+            return None
+        minimum = self.vector_minimums.get(annotation)
+        if minimum is None:
+            minimum = self.vector_minimums[annotation] = minimum_capacity(self, annotation.arguments[0])
+        return minimum
+
     def eval_tuple(self, expr, scope):
         kind, args = expr.kind, expr.args
         fields = tuple(self.evaluators[item.kind](item, scope) for item in args)
@@ -17076,6 +17127,8 @@ class Interpreter:
         count = self.evaluators[length.kind](length, scope) if kind == "vector_repeat" else substitute(length, self.type_arguments).value
         if count > 1_000_000:
             raise token.error("array exceeds interpreter allocation limit")
+        if kind == "vector_repeat":
+            return ArrayValue((item,) * count, count, self.vector_minimum(expr))
         return ArrayValue((item,) * count)
 
     def eval_index(self, expr, scope):
@@ -17597,7 +17650,7 @@ COMMON_EVAL_KINDS = {
     "to_string": "eval_to_string",
     "float_method": "eval_float_method",
     "array": "eval_array",
-    "vector": "eval_array",
+    "vector": "eval_vector",
     "tuple": "eval_tuple",
     "array_repeat": "eval_array_repeat",
     "vector_repeat": "eval_array_repeat",
@@ -21410,8 +21463,54 @@ def MutPtr__write(interpreter, result, pointer, value):
 
 
 @intrinsic
+def rust_vec_with_capacity(interpreter, result, capacity):
+    return ArrayValue((), capacity, minimum_capacity(interpreter, interpreter.intrinsic_types[0]))
+
+
+@intrinsic
+def rust_vec_capacity(interpreter, result, items):
+    value = items.read()
+    if rust_layout(interpreter, interpreter.intrinsic_types[0])[0] == 0:
+        return 2 ** 64 - 1
+    return value.length() if value.capacity is None else value.capacity
+
+
+@intrinsic
+def rust_vec_reserve(interpreter, result, items, additional, exact):
+    value = items.read()
+    minimum = minimum_capacity(interpreter, interpreter.intrinsic_types[0])
+    capacity = value.length() if value.capacity is None else value.capacity
+    if minimum == 0 or capacity - value.length() >= additional:
+        return True
+    required = value.length() + additional
+    if required * rust_layout(interpreter, interpreter.intrinsic_types[0])[0] > 2 ** 63 - 1:
+        return False
+    items.write(ArrayValue(value.items, required if exact else grown_capacity(capacity, required, minimum), minimum))
+    return True
+
+
+@intrinsic
+def rust_vec_shrink_to(interpreter, result, items, minimum):
+    value = items.read()
+    capacity = value.length() if value.capacity is None else value.capacity
+    if capacity > minimum and rust_layout(interpreter, interpreter.intrinsic_types[0])[0]:
+        items.write(ArrayValue(value.items, max(value.length(), minimum), value.minimum))
+
+
+@intrinsic
+def rust_vec_spare(interpreter, result, items, slots):
+    spare = interpreter.vector_spares[id(items.binding), items.fields] = Binding(slots, True)
+    return Address(spare)
+
+
+@intrinsic
 def rust_vec_set_len(interpreter, result, items, length):
     current = items.read()
+    spare = interpreter.vector_spares.pop((id(items.binding), items.fields), None) if type(items) is Address else None
+    if spare is not None and current.length() < length <= current.length() + spare.value.length():
+        written = spare.value.items[:length - current.length()]
+        items.write(ArrayValue((*current.items, *(slot.fields[0].fields[0] for slot in written))))
+        return
     if length > current.length():
         raise RustPanic(f"set_len({length}) beyond the {current.length()} elements written to this Vec")
     items.write(ArrayValue(current.items[:length]))
