@@ -1,0 +1,27 @@
+0
+fwd [5, 10, 20, 30] back [30, 20, 10, 5] len 4
+drop node 5
+pop Some(5)
+fwd [10, 20, 30] back [30, 20, 10]
+head strong=1 weak=1
+tail strong=2 weak=0
+try_borrow_mut ok: true
+while borrowed, try_borrow_mut fails: true
+drop node 10
+drop node 20
+drop node 30
+list dropped
+root/usr/local
+root strong=1 weak=2
+usr strong=2 weak=1
+children ["USR", "BIN"]
+dropping root
+drop tree root
+drop tree usr
+drop tree local
+drop tree bin
+weak upgrade after drop: None
+[2, 4, 6] ptr_eq=true
+try_unwrap while shared: true
+None
+end of main

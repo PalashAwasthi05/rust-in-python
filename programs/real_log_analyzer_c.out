@@ -1,0 +1,20 @@
+0
+parsed 12 bad ["malformed line here"]
+levels {"ERROR": 3, "INFO": 7, "WARN": 2}
+api   n=7  min=1    p50=12   p90=98    max=1203  mean=  191.57
+auth  n=3  min=4    p50=5    p90=33    max=33    mean=   14.00
+db    n=2  min=450  p50=3001 p90=3001  max=3001  mean= 1725.50
+gaps [1, 0, 1, 2, 0, 1, 0, 1, 2, 1, 1] biggest after line 9
+bursts [2, 2, 2]
+errors api@3, auth@6, auth@6
+paths ["/users", "/orders", "/health"]
+codes {200: 5, 204: 1, 401: 2, 429: 1, 500: 1}
+ok [200, 204] fail [401, 429, 500]
+failed logins {"mallory": 2}
+slow [("db", 450), ("api", 1203), ("db", 3001)]
+first letters GGsPGlllGGvD
+non-info % over time [0, 0, 33, 50, 40, 33, 42, 50, 44, 50, 45, 41]
+worst Some("POST /orders 500 1203ms")
+total 4834ms longest "DELETE /users/7 204 17ms"
+[56, 19, 50]
+["12ms", "8ms", "450ms"] [10, 34, 62]

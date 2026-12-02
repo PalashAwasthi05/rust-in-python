@@ -1,0 +1,13 @@
+0
+i32 5 | i32 5 | &i32 5
+n3 1.5 true n3
+Some(1) 4 9
+3 AB 2
+[North, East(1)] North South { steps: 2 }
+14
+7 7
+3 Some(3)
+abc def
+4 [1, 1, 1]
+[1, 2, 3] ['a', 'b']
+hello

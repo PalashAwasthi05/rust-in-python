@@ -1,0 +1,19 @@
+0
+words 15 nodes 38
+"car" -> carpet(5) car(3) card(3) care(2)
+"ca" -> carpet(5) car(3) card(3) care(2)
+"do" -> dog(1) dot(1) dote(1)
+ "z" -> zebra(1) zèbre(1) zéro(1)
+"zé" -> zéro(1)
+ "x" -> 
+  "" -> carpet(5) car(3) card(3) care(2)
+contains "car": true
+contains "ca": false
+contains "cards": false
+contains "zèbre": true
+remove car: true contains car: false cart still: true
+remove careful: true nodes 35
+remove nope: false
+lcp "inter"
+Some("gt")
+TrieNode { children: {}, terminal: true, weight: 1 }

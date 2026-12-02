@@ -1,0 +1,30 @@
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+fn main() {
+    let start = Instant::now();
+    let later = start + Duration::from_millis(5);
+    println!("{:?}", later.duration_since(start));
+    println!("{:?}", later.checked_duration_since(start));
+    println!("{:?}", start.checked_duration_since(later));
+    println!("{:?}", start.saturating_duration_since(later));
+    println!("{}", later > start);
+    println!("{:?}", start.checked_add(Duration::from_secs(1)).is_some());
+    let now = SystemTime::now();
+    let d = now.duration_since(UNIX_EPOCH).unwrap();
+    println!("{}", d.as_secs() > 1_600_000_000);
+    let past = UNIX_EPOCH + Duration::from_secs(100);
+    println!("{:?}", past.duration_since(UNIX_EPOCH));
+    let err = UNIX_EPOCH.duration_since(past).unwrap_err();
+    println!("{:?}", err.duration());
+    println!("{}", err);
+    println!("{:?}", UNIX_EPOCH);
+    println!("{:?}", past);
+    println!("{}", now.elapsed().unwrap().as_secs() < 10);
+    println!("{:?}", past.checked_sub(Duration::from_secs(50)).unwrap().duration_since(UNIX_EPOCH).unwrap());
+    let t2 = past - Duration::from_secs(1);
+    println!("{}", t2 < past);
+    println!("{:?}", SystemTime::UNIX_EPOCH == UNIX_EPOCH);
+    let mut i = Instant::now();
+    i += Duration::from_secs(1);
+    i -= Duration::from_secs(1);
+    println!("{}", i.elapsed() < Duration::from_secs(5));
+}

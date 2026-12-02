@@ -1,0 +1,19 @@
+0
+one foot + one_foot = 24.0 in
+one meter + one_meter = 2000.0 mm
+true
+Does container contain 3 and 10: true
+First number: 3
+Last number: 10
+The difference is: 7
+Old enough true
+Old enough true
+days 9125
+Rectangle { length: 3.0, height: 4.0 }
+Area: 12
+A cardinal is red
+A blue jay is blue
+Some([1, 2, 3])
+Some("str")
+pushed 0 pushed 10 pushed 20 full, rejected 30 full, rejected 40 cap 3 items [Some(0), Some(10), Some(20)]
+8

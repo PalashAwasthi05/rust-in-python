@@ -1,0 +1,9 @@
+0
+[104, 195, 169, 108, 108, 111]
+"abc"
+"hi" [104, 105]
+Some(9) None signal: 9 (SIGKILL)
+None Some(3) exit status: 3 768
+true
+custom
+Some(15) None signal: 15 (SIGTERM)

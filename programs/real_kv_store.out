@@ -1,0 +1,31 @@
+0
+ 1 SET name alice                   => OK
+ 2 SET count 10                     => OK
+ 3 get name                         => "alice"
+ 4 INCR count                       => (integer) 11
+ 5 INCR count -15                   => (integer) -4
+ 6 INCR name                        => ERR value is not an integer: invalid digit found in string
+ 7 INCR fresh                       => (integer) 1
+ 8 INCR big 9223372036854775807     => (integer) 9223372036854775807
+ 9 INCR big                         => IOERR overflow (InvalidData)
+10 SET name bob                     => OK (was "alice")
+11 KEYS                             => ["big", "count", "fresh", "name"]
+12 keys c                           => ["count"]
+13 BEGIN                            => depth 1
+14 DEL count                        => (integer) 1
+15 DEL count                        => (integer) 0
+16 SET temp x                       => OK
+17 KEYS                             => ["big", "fresh", "name", "temp"]
+18 ROLLBACK                         => rolled back
+19 ROLLBACK                         => ERR no transaction
+20 SAVE                             => saved 4 keys (50 bytes)
+21 DEL name                         => (integer) 1
+22 SET extra 1                      => OK
+23 LOAD                             => loaded 4 keys
+24 KEYS                             => ["big", "count", "fresh", "name"]
+25 FLY away                         => ERR unknown verb 'fly'
+26 SET onlyone                      => ERR SET takes 2 args, got 1
+27 INCR count abc                   => ERR bad number: invalid digit found in string
+28                                  => ERR empty command
+Ok(Set("a", "b"))
+file removed: true

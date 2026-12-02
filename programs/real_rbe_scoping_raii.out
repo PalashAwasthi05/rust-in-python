@@ -1,0 +1,38 @@
+0
+Exiting block B
+ToDrop(d) is being dropped
+ToDrop(c) is being dropped
+Just exited block B
+Exiting block A
+ToDrop(b) is being dropped
+Just exited block A
+ToDrop(moved) is being dropped
+ToDrop(first) is being dropped
+reassigned to second
+ToDrop(v1) is being dropped
+kept 1
+peeking in option
+x is 5, and y is 5
+a contains: 5
+Destroying a box that contains 5
+This int is: 5
+This int is: 6
+This int is: 5
+Destroying box that contains 5
+I immutably borrowed Gödel, Escher, Bach - 1979 edition
+I immutably borrowed Gödel, Escher, Bach - 1979 edition
+I mutably borrowed Gödel, Escher, Bach - 2014 edition
+1979 by Douglas Hofstadter
+The person's age is 20
+The person's name is Alice
+The person's age from person struct is 20
+Some("a much longer line here")
+["alpha", "beta", "gamma"]
+point is (10, -3)
+swapped out second
+end of main
+ToDrop(second) is being dropped
+ToDrop(in option) is being dropped
+ToDrop(v2) is being dropped
+ToDrop(third) is being dropped
+ToDrop(a) is being dropped

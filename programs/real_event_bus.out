@@ -1,0 +1,22 @@
+0
+0: [2] ann joined (1 online)
+1: [2] bo joined (2 online)
+2: [3] ann mentioned rust
+unsubscribe rust filter: true again: false
+5: [4] even total 4
+6: [2] ann left
+log [
+    "Message { from: \"ann\", text: \"I love RUST\" }",
+    "Message { from: \"bo\", text: \"python too\" }",
+]
+online ["bo"] rc count 2
+handlers per topic [("chat", 1), ("clock", 1), ("presence", 1)]
+rc count after drop 1
+printer > ping
+counter(0) #1 4
+["* 1.5", "* 2.25"]
+["#11 1", "#12 3"] counter(12)
+rc x 2
+<4><6><8>
+square: 9 16
+accumulate: 3 7

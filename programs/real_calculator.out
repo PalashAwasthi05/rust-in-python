@@ -1,0 +1,23 @@
+0
+1 + 2 * 3            _ = 7
+(1 + 2) * 3          _ = 9
+2 ^ 3 ^ 2            _ = 512
+-2 ^ 2               _ = 4
+x = 10 / 4           x = 2.5
+y = x * 2 - 0.5      y = 4.5
+sqrt(y) + abs(-3)    _ = 5.121320343559642
+max(1, 7.5, x, 3)    _ = 7.5
+hypot(3, 4)          _ = 5
+hypot(3)             error: hypot() expects 2 arguments
+10 % 4 + 1e3         _ = 1002
+1 / 0                error: division by zero
+z + 1                error: unknown variable 'z'
+foo(2)               error: unknown function 'foo'
+3 $ 4                error: unexpected '$' at column 3
+(1 + 2               error: parse error: expected ')', got None
+_ * 2                _ = 2004
+(blank)
+ln(0)                _ = -inf
+0.1 + 0.2            _ = 0.30000000000000004
+1 2                  error: parse error: trailing tokens from 1
+[("_", 0.30000000000000004), ("pi", 3.141592653589793), ("x", 2.5), ("y", 4.5)]

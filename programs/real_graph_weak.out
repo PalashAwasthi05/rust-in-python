@@ -1,0 +1,21 @@
+0
+bfs from shirt [("shirt", 0), ("tie", 1), ("belt", 1), ("jacket", 2)]
+topo Ok(["pants", "shirt", "belt", "socks", "shoes", "tie", "jacket", "watch"])
+parents of jacket ["tie", "belt"]
+[("shirt", 1, 2), ("tie", 2, 1), ("jacket", 3, 0), ("belt", 3, 1), ("pants", 1, 2), ("shoes", 3, 0), ("socks", 1, 1), ("watch", 1, 0)]
+cyclic topo Err("cycle among 3 vertices")
+broke cycle; dropping g2
+drop b (out=1, live back=1)
+drop c (out=1, live back=0)
+drop a (out=0, live back=0)
+after g2 scope
+pants alive true
+drop shirt (out=2, live back=0)
+drop tie (out=1, live back=0)
+drop pants (out=2, live back=0)
+drop belt (out=1, live back=0)
+drop jacket (out=0, live back=0)
+drop socks (out=1, live back=0)
+drop shoes (out=0, live back=0)
+drop watch (out=0, live back=0)
+pants alive after drop false strong=0

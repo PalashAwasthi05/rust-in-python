@@ -1,0 +1,25 @@
+0
+   0ns alice  Allow
+ 100ms alice  Allow
+ 150ms bob    Allow
+ 200ms alice  Allow
+ 250ms alice  Deny { retry_after: 750ms }
+ 900ms alice  Deny { retry_after: 100ms }
+    1s alice  Allow
+1.001s bob    Allow
+  1.1s alice  Allow
+ 1.15s alice  Deny { retry_after: 50ms }
+ 2.05s alice  Allow
+2.051s carol  Allow
+alice: allowed=6 denied=3 rate=66.7% wait=900ms
+bob: allowed=2 denied=0 rate=100.0% wait=0ns
+carol: allowed=1 denied=0 rate=100.0% wait=0ns
+[50ms, 150ms, 450ms, 1.35s, 4.05s, 5s]
+50.0ms -> 200.0ms -> 650.0ms -> 2.0s -> 6.0s -> 11.0s
+total 11.05s = 11050ms = 11.050s, avg 1.841666666s
+[50ms, 165.000004ms, 540.000021ms, 1.754999936s, 5.669999903s, 7.5s]
+3 retries fit in 1.5s
+None None None
+250ms 1.5 1s
+sub overflow panics: true
+Equal

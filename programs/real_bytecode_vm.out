@@ -1,0 +1,20 @@
+0
+         fib: 26 ops, 296 steps, out=[0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377]
+     collatz: 34 ops, 2384 steps, out=[111]
+         gcd: 20 ops, 50 steps, out=[21]
+     divzero: runtime error: division by zero at pc=6 (out so far [])
+     forever: runtime error: step limit exceeded (out so far [])
+       undef: compile error: undefined variable y
+      lexerr: compile error: line 1: unexpected '@'
+unterminated: compile error: unterminated block
+    overflow: compile error: line 1: number too large
+[Push(2), Push(3), Push(4), Add, Mul, Store(0), Load(0), Print, Halt]
+0000 Push(2)
+0001 Push(3)
+0002 Push(4)
+0003 Add
+0004 Mul
+0005 Store(0)
+0006 Load(0)
+0007 Print
+0008 Halt

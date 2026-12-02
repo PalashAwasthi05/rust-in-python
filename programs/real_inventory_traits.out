@@ -1,0 +1,15 @@
+0
+Hammer [2y warranty] @ 24.50
+ 12 x Apples (0.2kg)                               5.40 Food
+  1 x Hammer [2y warranty]                        24.50 Tool
+  2 x "The Rust Book" by Klabnik & Nichols        79.90 Book
+  1 x Saw [5y warranty]                           31.00 Tool
+subtotal 140.80 tax 11.17 shipping 10.99 total 162.96
+with coupons 144.31
+Food   qty=12  value=   5.40
+Tool   qty=2   value=  55.50
+Book   qty=2   value=  79.90
+priciest: The Rust Book ("The Rust Book" by Klabnik & Nichols)
+after removing tools: 2 lines, total 94.89, shipping 7.99
+["Apples", "The Rust Book"]
+2.67 1.00 2 0.1

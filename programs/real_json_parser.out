@@ -1,0 +1,31 @@
+0
+{
+  "empty": {
+  },
+  "name": "rust\tin \"python\"",
+  "nested": {
+    "big": 100000000000000000000,
+    "exp": 0.0025,
+    "neg": -12,
+    "nothing": null,
+    "ok": true
+  },
+  "tags": [
+    "a",
+    "bé",
+    []
+  ],
+  "version": 1.5
+}
+round trip equal: true
+keys: ["empty", "name", "nested", "tags", "version"]
+tags[1] = Str("bé")
+     [1, 2 -> error: unexpected end
+   {"a" 1} -> error: unexpected token Num(1.0)
+      [1,] -> error: unexpected token RBrack
+       tru -> error: unexpected 't' at 0
+      "\q" -> error: bad escape \q
+     [1] 2 -> error: unexpected token Num(2.0)
+         @ -> error: unexpected '@' at 0
+         - -> error: bad number -
+Arr([Num(1.0), Num(2.0), Str("x")])

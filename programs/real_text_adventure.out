@@ -1,0 +1,24 @@
+0
+ 1> look          [     the great hall     ] items=[] exits=north/east/down
+ 2> go north      You enter a dusty library.
+ 3> take book     Taken: Book
+ 4> use book      The book reads: 'the key is under the lamp'
+ 5> take lamp     Taken: Lamp
+ 6> go south      You enter the great hall.
+ 7> GET key       !! no key here
+ 8> go east       You enter an overgrown garden.
+ 9> take key      Taken: Key
+10> inv           You carry: [Key, Lamp, Book]
+11> go west       You enter the great hall.
+12> use key       Click. The vault is open.
+13> go down       You enter the vault.
+14> look          [       the vault        ] items=[Coin] exits=up
+15> take coin     Taken: Coin
+16> drop lamp     Dropped Lamp
+17> look          [       the vault        ] items=[Lamp] exits=up
+18> go up         You enter the great hall.
+19> go east       You enter an overgrown garden.
+20> dance wildly  !! I don't understand 'dance wildly'
+21> go gate       You enter the outside world.
+*** finished in 21 moves ***
+final room: Exit, carrying 3

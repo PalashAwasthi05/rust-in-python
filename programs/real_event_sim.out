@@ -1,0 +1,29 @@
+0
+[report t=100] busy=1 queued=20 served=16 avg_wait=36.12 max_wait=57 max_queue=21
+[report t=200] busy=1 queued=42 served=29 avg_wait=57.90 max_wait=119 max_queue=43
+[report t=300] busy=1 queued=61 served=44 avg_wait=89.75 max_wait=178 max_queue=61
+== 1 teller(s): served=45 avg_wait=91.73 max_wait=179 max_queue=61
+   pending events 3 next Some((301, Arrive { customer: 107 }))
+[report t=100] busy=2 queued=2 served=32 avg_wait=6.81 max_wait=13 max_queue=4
+[report t=200] busy=2 queued=10 served=58 avg_wait=14.02 max_wait=34 max_queue=10
+[report t=300] busy=2 queued=9 served=90 avg_wait=19.70 max_wait=34 max_queue=11
+== 2 teller(s): served=91 avg_wait=19.80 max_wait=34 max_queue=11
+  t=  0 teller 0 takes #1 (waited 0)
+  t=  2 teller 1 takes #2 (waited 0)
+  t=  3 teller 0 takes #3 (waited 0)
+  t= 11 teller 0 takes #4 (waited 7)
+  t= 13 teller 1 takes #5 (waited 7)
+  t= 17 teller 1 takes #6 (waited 8)
+  t= 18 teller 0 takes #7 (waited 8)
+  t= 21 teller 1 takes #8 (waited 8)
+  t= 26 teller 0 takes #9 (waited 10)
+  t= 26 teller 1 takes #10 (waited 6)
+  t= 34 teller 0 takes #11 (waited 13)
+  t= 34 teller 1 takes #12 (waited 10)
+   pending events 4 next Some((301, Arrive { customer: 102 }))
+[report t=100] busy=3 queued=0 served=34 avg_wait=0.79 max_wait=5 max_queue=3
+[report t=200] busy=3 queued=0 served=69 avg_wait=1.87 max_wait=9 max_queue=4
+[report t=300] busy=1 queued=0 served=100 avg_wait=1.32 max_wait=9 max_queue=4
+== 3 teller(s): served=100 avg_wait=1.32 max_wait=9 max_queue=4
+   pending events 3 next Some((303, Arrive { customer: 102 }))
+[(1, 9), (5, 1), (5, 2)]

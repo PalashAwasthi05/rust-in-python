@@ -1,0 +1,15 @@
+0
+heap pops: 8
+A:   0
+B:   7
+C:   9
+D:  20
+E:  20
+F:  11
+G: unreachable
+H: unreachable
+path to E: A -> C -> F -> E
+peek: Some(Reverse((1, 9)))
+len 5 sorted [Reverse((5, 1)), Reverse((5, 0)), Reverse((3, 3)), Reverse((1, 9)), Reverse((0, 100))]
+drained: [(0, 100), (1, 9), (3, 3), (5, 0), (5, 1)]
+grid min cost: 264

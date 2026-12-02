@@ -1,0 +1,27 @@
+0
++-----------+----------+-------+---------+
+| City      |   Temp   |      Δ|  Ratio  |
++-----------+----------+-------+---------+
+| Zürich    |    3.46°C|     -2|1.230e-3 |
+| São Paulo |   28.00°C|     +5| 1.234e3 |
+| Oslo      |  -11.95°C|     +0| 1.000e0 |
+3 rows
+[21.5°C] [  21.5°C] [-0°C    ] [100.000°C]
+[abc] [     abc] [---mid---] [tr] [    x]
+[42] [+42] [      -7] [5       ] [-0000031] [+0000009]
+[ff] [0xff] [ffffffffffffffff] [b101] [b101]
+plus=false minus=false alt=false zero=false fill=' ' w=None p=None
+plus=true minus=false alt=true zero=true fill=' ' w=Some(12) p=Some(3)
+plus=false minus=true alt=false zero=false fill='*' w=Some(7) p=None
+      5|  x  |
+a, bb,  ccc
+apples......   3 x  0.50 =   1.50
+kiwis.......  12 x  0.25 =   3.00
+melon.......   1 x  3.00 =   3.00
+==============================
+TOTAL                     7.50
+"   1|2   |"
+1.234567891e6 1.234567891E6 1.235e6 0e0 -1e-300
+0.0 inf NaN
+10000000 0.000012345 340282350000000000000000000000000000000
+0.000 1.414    2.998e8|

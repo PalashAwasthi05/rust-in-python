@@ -1,0 +1,22 @@
+0
+<h1>Release <em>notes</em> v2</h1>
+<p>This release has <strong>big</strong> changes &amp; a few &lt;small&gt; fixes. See <a href="https://example.com/docs?a=1&amp;b=2">the docs</a> for <code>details</code>.</p>
+<h2>Highlights</h2>
+<ul>
+  <li>Faster <strong>parser</strong></li>
+  <li>New <code>--fast</code> flag</li>
+  <li>Unicode: héllo → ✓</li>
+</ul>
+<ol start="3">
+  <li>third</li>
+  <li>fourth item with <em>emphasis</em></li>
+</ol>
+<hr/>
+<pre><code class="language-rust">
+fn main() { println!(&quot;&lt;hi&gt;&quot;); }
+</code></pre>
+<h6># too deep</h6>
+<p>Trailing paragraph continues here.</p>
+---- stats ----
+lines=18 tags~43 bytes=606 chars=601
+<em></em>unclosed and <em>a</em> <a href="y">x</a>

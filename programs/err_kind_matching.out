@@ -24,5 +24,5 @@ Denied { user: "eve", severity: High } -> alert
 Denied { user: "bob", severity: Low } -> log
 Io(NotFound) -> create it
 Io(InvalidData) -> fail
-out of range integral type conversion attempted / TryFromIntError(PosOverflow)
+number too large to fit in target type / TryFromIntError(PosOverflow)
 Err(TryFromIntError(NegOverflow))

@@ -1,0 +1,21 @@
+0
+Dwwdfn dw Gdzq! Phhw ph eb wkh rog rdn wuhh, hohyhq vkdus.
+Attack at Dawn! Meet me by the old oak tree, eleven sharp.
+abc ABC
+cracked shift: 11 -> Attack at Dawn! Meet me by the old oak tree, eleven sharp.
+Lxfopv ef Rnhr! Ysre qq pl elq cyo smy gciq, sypzqb fsedd.
+Attack at Dawn! Meet me by the old oak tree, eleven sharp.
+Why did the chicken cross the road?
+To get to the other side!
+"WWWWWWWWWWWWBWWWWWWWWWWWWBBBWWWWWWWWWWWWWWWWWWWWWWWWBWWWWWWWWWWWWWW" -> "12WB12W3B24WB14W" roundtrip=true
+"abc" -> "abc" roundtrip=true
+"" -> "" roundtrip=true
+"aabbbcccc" -> "2a3b4c" roundtrip=true
+"ééé日日x" -> "3é2日x" roundtrip=true
+Err("dangling count \"2\"")
+Err("at 23: number too large to fit in target type")
+[2a, 11, 0d, 0a, 06, 12, 4b, 04]
+00101010 00010001 00001101 00001010 00000110 00010010 01001011 00000100
+2A110D0A06124B04 Attack a
+Err(FromUtf8Error { bytes: [255, 65], error: Utf8Error { valid_up_to: 0, error_len: Some(1) } })
+A�B

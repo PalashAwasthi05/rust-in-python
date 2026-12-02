@@ -1,0 +1,34 @@
+0
+ 0 Select('A')      idle                         -> idle                     FAULT Insufficient { price: 125, have: 0 }
+ 1 Coin(100)        idle                         -> collecting 1.00          -
+ 2 Coin(3)          collecting 1.00              -> collecting 1.00          FAULT BadCoin(3)
+ 3 Select('A')      collecting 1.00              -> collecting 1.00          FAULT Insufficient { price: 125, have: 100 }
+ 4 Coin(25)         collecting 1.00              -> collecting 1.25          -
+ 5 Select('A')      collecting 1.25              -> dispensing A (change 0)  vend cola for 125
+ 6 Coin(5)          dispensing A (change 0)      -> dispensing A (change 0)  FAULT Busy
+ 7 Take             dispensing A (change 0)      -> idle                     -
+ 8 Coin(100)        idle                         -> collecting 1.00          -
+ 9 Select('C')      collecting 1.00              -> collecting 1.00          FAULT SoldOut('C')
+10 Select('Z')      collecting 1.00              -> collecting 1.00          FAULT NoSuchSlot('Z')
+11 Select('B')      collecting 1.00              -> dispensing B (change 10) vend chips for 90
+12 Coin(10)         dispensing B (change 10)     -> dispensing B (change 10) FAULT Busy
+13 Take             dispensing B (change 10)     -> idle                     change 10
+14 Take             idle                         -> idle                     ignored Take
+15 Coin(25)         idle                         -> collecting 0.25          -
+16 Service(true)    collecting 0.25              -> out of service           refund 25
+17 Coin(25)         out of service               -> out of service           FAULT Offline
+18 Service(false)   out of service               -> idle                     back in service
+19 Cancel           idle                         -> idle                     ignored Cancel
+20 Coin(100)        idle                         -> collecting 1.00          -
+21 Coin(25)         collecting 1.00              -> collecting 1.25          -
+22 Select('A')      collecting 1.25              -> dispensing A (change 0)  vend cola for 125
+23 Take             dispensing A (change 0)      -> idle                     -
+24 Coin(100)        idle                         -> collecting 1.00          -
+25 Coin(100)        collecting 1.00              -> collecting 2.00          -
+26 Select('A')      collecting 2.00              -> collecting 2.00          FAULT SoldOut('A')
+27 Cancel           collecting 2.00              -> idle                     returned 200
+bank 340 sales [('A', 125), ('B', 90), ('A', 125)]
+A: cola   125  0
+B: chips   90  0
+C: gum     35  0
+caught: true

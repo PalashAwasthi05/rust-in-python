@@ -1,0 +1,6 @@
+0
+File { fd: 3, path: "DIR/x.txt", read: false, write: true }
+File { fd: 4, path: "DIR/x.txt", read: true, write: false }
+3 4
+3
+5

@@ -1,0 +1,9 @@
+0
+true false FileType { is_file: false, is_dir: false, is_symlink: true, .. }
+Permissions(FilePermissions { mode: 0o120777 (lrwxrwxrwx) })
+false
+true
+true Permissions(FilePermissions { mode: 0o020666 (crw-rw-rw-) })
+"l" FileType { is_file: false, is_dir: false, is_symlink: true, .. }
+"t" FileType { is_file: true, is_dir: false, is_symlink: false, .. }
+false

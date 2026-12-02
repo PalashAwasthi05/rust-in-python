@@ -1,0 +1,34 @@
+0
+by category, qty desc, name:
+  books        manual         12   15.00
+  books        guide           3   15.00
+  electronics  cable         120    8.99
+  electronics  adapter        45   12.99
+  electronics  charger         0   19.99
+  hardware     sprocket       30    0.75
+  hardware     widget         30    1.99
+  hardware     sprocket-xl     7    1.25
+  hardware     gadget          0   24.99
+skus: [1007, 1042, 1500, 1501, 2001, 2002, 3001, 3002, 3003]
+sku 1500 found at 2: sprocket
+sku 1501 found at 3: sprocket-xl
+sku 1600 missing, would insert at 4
+sku 1000 missing, would insert at 0
+sku 4000 missing, would insert at 9
+binary_search on skus: Ok(5) Err(6)
+books: 2 items, stock value 22500
+electronics: 3 items, stock value 166335
+hardware: 4 items, stock value 9095
+price index: {75: ["sprocket"], 125: ["sprocket-xl"], 199: ["widget"], 899: ["cable"], 1299: ["adapter"], 1500: ["manual", "guide"], 1999: ["charger"], 2499: ["gadget"]}
+under 2.00: ["sprocket", "sprocket-xl", "widget"]
+first >= 10.00: 1299 ["adapter"]
+max price entry: Some((2499, ["gadget"]))
+"toys"
+toys len 0
+removed Some([]), contains books true
+retain removed 2 out-of-stock
+deduped restock: [(1042, 5), (1500, 10), (2001, 1), (3003, 9)]
+sprocket-xlx7, sprocketx40, adapterx45, widgetx35, manualx13, cablex129, guidex3
+dedup: ["b", "a", "c", "a"]
+floats desc: [3.25, 2.5, 0.0, -1.0, -7.5]
+total qty 272, priciest Some("guide")
