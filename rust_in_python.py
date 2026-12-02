@@ -1778,6 +1778,12 @@ class Modules:
             if index >= len(items):
                 output.extend(items[start:])
                 break
+            if (index + 3 < len(items) and tuple(map(tree_text, items[index:index + 2])) == ("extern", "crate")
+                    and tree_text(items[index + 2]) in STD_CRATES and tree_text(items[index + 3]) == ";"):
+                # `extern crate core;` names a standard crate every path already reaches.
+                items = (*items[:start], *items[index + 4:])
+                index = start
+                continue
             position = index + (tree_text(items[index]) == "unsafe")
             if (position + 2 < len(items) and tree_text(items[position]) == "extern"
                     and is_string_literal(tree_text(items[position + 1]))):
@@ -8777,6 +8783,11 @@ class Checker:
         return False
 
     def check_implementations(self):
+        for impl in self.program.impls:
+            head = type_head(impl.target)
+            if impl.trait == DROP and ("Copy" in self.program.derives.get(head, {}) or any(
+                    other.trait == "Copy" and type_head(other.target) == head for other in self.program.impls)):
+                raise impl.token.error("the trait `Copy` cannot be implemented for this type; the type has a destructor")
         for trait in self.program.traits.values():
             self.check_bounds((trait.self_type,), trait.name)
             if trait.name.text in self.program.trait_closure(trait.bounds):
