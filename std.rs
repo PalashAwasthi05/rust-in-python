@@ -1900,6 +1900,73 @@ pub mod num_wrapping {
     impl<T> crate::ops::ShrAssign<usize> for Wrapping<T> {
         fn shr_assign(&mut self, amount: usize) { self.0 = crate::intrinsics::wrapping_shift(self.0, amount, false); }
     }
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+    pub struct Saturating<T>(pub T);
+    impl<T: fmt::Debug> fmt::Debug for Saturating<T> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Debug::fmt(&self.0, f) }
+    }
+    impl<T: fmt::Display> fmt::Display for Saturating<T> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(&self.0, f) }
+    }
+    macro_rules! saturating {
+        ($t:ty) => {
+            impl crate::ops::Add for Saturating<$t> {
+                type Output = Saturating<$t>;
+                fn add(self, other: Saturating<$t>) -> Saturating<$t> { Saturating(self.0.saturating_add(other.0)) }
+            }
+            impl crate::ops::Sub for Saturating<$t> {
+                type Output = Saturating<$t>;
+                fn sub(self, other: Saturating<$t>) -> Saturating<$t> { Saturating(self.0.saturating_sub(other.0)) }
+            }
+            impl crate::ops::Mul for Saturating<$t> {
+                type Output = Saturating<$t>;
+                fn mul(self, other: Saturating<$t>) -> Saturating<$t> { Saturating(self.0.saturating_mul(other.0)) }
+            }
+            impl crate::ops::Div for Saturating<$t> {
+                type Output = Saturating<$t>;
+                fn div(self, other: Saturating<$t>) -> Saturating<$t> { Saturating(self.0.saturating_div(other.0)) }
+            }
+            impl crate::ops::AddAssign for Saturating<$t> {
+                fn add_assign(&mut self, other: Saturating<$t>) { self.0 = self.0.saturating_add(other.0); }
+            }
+            impl crate::ops::SubAssign for Saturating<$t> {
+                fn sub_assign(&mut self, other: Saturating<$t>) { self.0 = self.0.saturating_sub(other.0); }
+            }
+            impl crate::ops::MulAssign for Saturating<$t> {
+                fn mul_assign(&mut self, other: Saturating<$t>) { self.0 = self.0.saturating_mul(other.0); }
+            }
+            impl crate::ops::DivAssign for Saturating<$t> {
+                fn div_assign(&mut self, other: Saturating<$t>) { self.0 = self.0.saturating_div(other.0); }
+            }
+        };
+    }
+    macro_rules! saturating_signed {
+        ($t:ty) => {
+            impl crate::ops::Neg for Saturating<$t> {
+                type Output = Saturating<$t>;
+                fn neg(self) -> Saturating<$t> { Saturating(self.0.saturating_neg()) }
+            }
+        };
+    }
+    saturating!(u8);
+    saturating!(u16);
+    saturating!(u32);
+    saturating!(u64);
+    saturating!(u128);
+    saturating!(usize);
+    saturating!(i8);
+    saturating_signed!(i8);
+    saturating!(i16);
+    saturating_signed!(i16);
+    saturating!(i32);
+    saturating_signed!(i32);
+    saturating!(i64);
+    saturating_signed!(i64);
+    saturating!(i128);
+    saturating_signed!(i128);
+    saturating!(isize);
+    saturating_signed!(isize);
 }
 
 pub mod hash {
@@ -2374,6 +2441,9 @@ pub mod collections {
     pub mod vec_deque {
         pub use super::VecDeque;
     }
+    pub mod linked_list {
+        pub use super::LinkedList;
+    }
     pub mod binary_heap {
         pub use super::BinaryHeap;
     }
@@ -2676,6 +2746,66 @@ pub mod collections {
     }
     impl<T> From<VecDeque<T>> for Vec<T> {
         fn from(deque: VecDeque<T>) -> Vec<T> { deque.items }
+    }
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+    pub struct LinkedList<T> { items: Vec<T> }
+
+    impl<T> LinkedList<T> {
+        pub const fn new() -> LinkedList<T> { LinkedList { items: Vec::new() } }
+        pub fn len(&self) -> usize { self.items.len() }
+        pub fn is_empty(&self) -> bool { self.items.is_empty() }
+        pub fn clear(&mut self) { self.items.clear() }
+        pub fn push_back(&mut self, value: T) { self.items.push(value) }
+        pub fn push_front(&mut self, value: T) { self.items.insert(0, value) }
+        pub fn pop_back(&mut self) -> Option<T> { self.items.pop() }
+        pub fn pop_front(&mut self) -> Option<T> { if self.items.is_empty() { None } else { Some(self.items.remove(0)) } }
+        pub fn front(&self) -> Option<&T> { self.items.first() }
+        pub fn back(&self) -> Option<&T> { self.items.last() }
+        pub fn front_mut(&mut self) -> Option<&mut T> { self.items.first_mut() }
+        pub fn back_mut(&mut self) -> Option<&mut T> { self.items.last_mut() }
+        pub fn contains(&self, x: &T) -> bool where T: PartialEq { self.items.contains(x) }
+        pub fn iter(&self) -> Lazy<&T> { crate::intrinsics::lazy_elements(&self.items) }
+        pub fn iter_mut(&mut self) -> Lazy<&mut T> { crate::intrinsics::lazy_elements(&mut self.items) }
+        pub fn append(&mut self, other: &mut LinkedList<T>) { self.items.append(&mut other.items) }
+        pub fn split_off(&mut self, at: usize) -> LinkedList<T> {
+            if at > self.items.len() { panic!("Cannot split off at a nonexistent index"); }
+            LinkedList { items: self.items.split_off(at) }
+        }
+        pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) { self.items.retain(f) }
+    }
+    impl<T> IntoIterator for LinkedList<T> {
+        type Item = T;
+        type IntoIter = Lazy<T>;
+        fn into_iter(self) -> Lazy<T> { crate::intrinsics::lazy_elements(self.items) }
+    }
+    impl<T> IntoIterator for &LinkedList<T> {
+        type Item = &T;
+        type IntoIter = Lazy<&T>;
+        fn into_iter(self) -> Lazy<&T> { crate::intrinsics::lazy_elements(&self.items) }
+    }
+    impl<T> IntoIterator for &mut LinkedList<T> {
+        type Item = &mut T;
+        type IntoIter = Lazy<&mut T>;
+        fn into_iter(self) -> Lazy<&mut T> { crate::intrinsics::lazy_elements(&mut self.items) }
+    }
+    impl<T: fmt::Debug> fmt::Debug for LinkedList<T> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Debug::fmt(&self.items, f) }
+    }
+    impl<T> crate::iter::FromIterator<T> for LinkedList<T> {
+        fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> LinkedList<T> {
+            let mut items = Vec::new();
+            for item in iter { items.push(item); }
+            LinkedList { items: items }
+        }
+    }
+    impl<T> crate::iter::Extend<T> for LinkedList<T> {
+        fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+            for item in iter { self.items.push(item); }
+        }
+    }
+    impl<T, const N: usize> From<[T; N]> for LinkedList<T> {
+        fn from(items: [T; N]) -> LinkedList<T> { LinkedList { items: Vec::from(items) } }
     }
 
     #[derive(Clone, Default)]
@@ -4123,12 +4253,99 @@ pub mod usize {
 
 pub mod num_nonzero {
     use crate::fmt;
+    use crate::num::{IntErrorKind, TryFromIntError};
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct NonZero<T>(T);
     impl<T: Copy + PartialEq + Default> NonZero<T> {
         pub fn new(n: T) -> Option<NonZero<T>> { if n == T::default() { None } else { Some(NonZero(n)) } }
+        pub const unsafe fn new_unchecked(n: T) -> NonZero<T> { NonZero(n) }
         pub fn get(self) -> T { self.0 }
     }
+    macro_rules! nonzero {
+        ($t:ty) => {
+            impl NonZero<$t> {
+                pub fn leading_zeros(self) -> u32 { self.0.leading_zeros() }
+                pub fn trailing_zeros(self) -> u32 { self.0.trailing_zeros() }
+                pub fn count_ones(self) -> NonZero<u32> { NonZero(self.0.count_ones()) }
+                pub fn checked_mul(self, other: NonZero<$t>) -> Option<NonZero<$t>> {
+                    match self.0.checked_mul(other.0) { Some(value) => Some(NonZero(value)), None => None }
+                }
+                pub fn saturating_mul(self, other: NonZero<$t>) -> NonZero<$t> { NonZero(self.0.saturating_mul(other.0)) }
+                pub fn checked_pow(self, exp: u32) -> Option<NonZero<$t>> {
+                    match self.0.checked_pow(exp) { Some(value) => Some(NonZero(value)), None => None }
+                }
+                pub fn saturating_pow(self, exp: u32) -> NonZero<$t> { NonZero(self.0.saturating_pow(exp)) }
+            }
+            impl TryFrom<$t> for NonZero<$t> {
+                type Error = TryFromIntError;
+                fn try_from(value: $t) -> Result<NonZero<$t>, TryFromIntError> {
+                    match NonZero::new(value) { Some(n) => Ok(n), None => Err(TryFromIntError(IntErrorKind::Zero)) }
+                }
+            }
+            impl From<NonZero<$t>> for $t {
+                fn from(n: NonZero<$t>) -> $t { n.0 }
+            }
+        };
+    }
+    macro_rules! nonzero_unsigned {
+        ($t:ty) => {
+            impl NonZero<$t> {
+                pub fn checked_add(self, other: $t) -> Option<NonZero<$t>> {
+                    match self.0.checked_add(other) { Some(value) => Some(NonZero(value)), None => None }
+                }
+                pub fn saturating_add(self, other: $t) -> NonZero<$t> { NonZero(self.0.saturating_add(other)) }
+                pub fn is_power_of_two(self) -> bool { self.0.is_power_of_two() }
+                pub fn ilog2(self) -> u32 { self.0.ilog2() }
+                pub fn ilog10(self) -> u32 { self.0.ilog10() }
+            }
+        };
+    }
+    macro_rules! nonzero_signed {
+        ($t:ty) => {
+            impl NonZero<$t> {
+                pub fn abs(self) -> NonZero<$t> { NonZero(self.0.abs()) }
+                pub fn checked_abs(self) -> Option<NonZero<$t>> {
+                    match self.0.checked_abs() { Some(value) => Some(NonZero(value)), None => None }
+                }
+                pub fn saturating_abs(self) -> NonZero<$t> { NonZero(self.0.saturating_abs()) }
+                pub fn wrapping_abs(self) -> NonZero<$t> { NonZero(self.0.wrapping_abs()) }
+                pub fn checked_neg(self) -> Option<NonZero<$t>> {
+                    match self.0.checked_neg() { Some(value) => Some(NonZero(value)), None => None }
+                }
+                pub fn saturating_neg(self) -> NonZero<$t> { NonZero(self.0.saturating_neg()) }
+                pub fn is_negative(self) -> bool { self.0 < 0 }
+                pub fn is_positive(self) -> bool { self.0 > 0 }
+            }
+            impl crate::ops::Neg for NonZero<$t> {
+                type Output = NonZero<$t>;
+                fn neg(self) -> NonZero<$t> { NonZero(-self.0) }
+            }
+        };
+    }
+    nonzero!(u8);
+    nonzero_unsigned!(u8);
+    nonzero!(u16);
+    nonzero_unsigned!(u16);
+    nonzero!(u32);
+    nonzero_unsigned!(u32);
+    nonzero!(u64);
+    nonzero_unsigned!(u64);
+    nonzero!(u128);
+    nonzero_unsigned!(u128);
+    nonzero!(usize);
+    nonzero_unsigned!(usize);
+    nonzero!(i8);
+    nonzero_signed!(i8);
+    nonzero!(i16);
+    nonzero_signed!(i16);
+    nonzero!(i32);
+    nonzero_signed!(i32);
+    nonzero!(i64);
+    nonzero_signed!(i64);
+    nonzero!(i128);
+    nonzero_signed!(i128);
+    nonzero!(isize);
+    nonzero_signed!(isize);
     impl<T: fmt::Debug> fmt::Debug for NonZero<T> {
         fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Debug::fmt(&self.0, f) }
     }

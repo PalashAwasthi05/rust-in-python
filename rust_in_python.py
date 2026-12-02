@@ -1122,7 +1122,7 @@ impl crate::str::FromStr for {T} {
     fn from_str(s: &str) -> Result<{T}, crate::num::ParseFloatError> { crate::intrinsics::parse_float(s) }
 }
 """
-SCALAR_STD = "pub mod num {\n    pub use crate::num_wrapping::Wrapping;\n    pub use crate::num_nonzero::NonZero;\n" + "".join(
+SCALAR_STD = "pub mod num {\n    pub use crate::num_wrapping::{Saturating, Wrapping};\n    pub use crate::num_nonzero::NonZero;\n" + "".join(
     f"    pub type NonZero{kind.capitalize()} = NonZero<{kind}>;\n" for kind in sorted(INTEGER_TYPES)) + """
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ParseIntError { kind: IntErrorKind }
@@ -1174,7 +1174,7 @@ SCALAR_STD = "pub mod num {\n    pub use crate::num_wrapping::Wrapping;\n    pub
         }
     }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct TryFromIntError(IntErrorKind);
+    pub struct TryFromIntError(pub(crate) IntErrorKind);
     impl crate::fmt::Display for TryFromIntError {
         fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
             write!(f, "out of range integral type conversion attempted")
@@ -10845,6 +10845,14 @@ class Checker:
         traits = [trait.name.text for trait in self.program.traits.values()
                   if name in trait.methods and self.implements(owner, trait.name.text)
                   and self.trait_available(owner, trait.name.text, expr.token)]
+        if not traits and isinstance(owner, AppliedType) and any(
+                isinstance(argument, TypeVariable) for argument in owner.arguments):
+            # A generic type whose arguments are still being inferred, like `NonZeroU32::try_from(n)`, takes the
+            # trait whose impls for that type provide the function.
+            traits = list(dict.fromkeys(
+                impl.trait for impl in self.program.impls
+                if impl.trait and name in impl.methods and type_head(impl.target) == owner.name
+                and self.trait_available(owner, impl.trait, expr.token)))
         if len(traits) == 1:
             return self.trait_call(expr, scope, expected, owner, traits[0], name)
         if not traits and expr.kind == "call" and expr.args and isinstance(owner, (SliceType, ArrayType)):
@@ -17947,7 +17955,8 @@ def rust_layout(interpreter, annotation):
     align = max(payload[1] for payload in payloads)
     if isinstance(annotation, AppliedType) and annotation.name == OPTION:
         inner = program.concrete_type(program.normalize(annotation.arguments[0]))
-        if (isinstance(inner, ReferenceType) or (isinstance(inner, AppliedType) and inner.name in {BOX, *RC_TYPES, VEC})
+        if (isinstance(inner, ReferenceType) or (isinstance(inner, AppliedType) and inner.name in {
+                BOX, *RC_TYPES, VEC, MODULE_SEPARATOR.join(("std", "num_nonzero", "NonZero"))})
                 or inner in {"bool", "char", STRING}):
             return rust_layout(interpreter, inner)
     if all(not ctor.fields for ctor in constructors):

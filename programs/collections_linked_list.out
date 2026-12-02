@@ -1,0 +1,15 @@
+101
+[] 0 true
+[1, 2, 3] len=3 front=Some(1) back=Some(3)
+[10, 2, 103]
+[22, 6, 208] contains 3? true contains 11? true
+[11, 3, 104, 20, 21, 22] other=[] true
+head=[11, 3, 104] tail=[20, 21, 22]
+Some(11) Some(8)
+equal=true [3, 104, 7]
+total=114
+a b c 
+["c", "b", "a"]
+None None 0
+[] true
+true
