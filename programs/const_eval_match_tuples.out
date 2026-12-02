@@ -1,0 +1,2 @@
+0
+['A', 'A', 'B', 'C'] [Ok(8), Err("too big"), Err("none")] 6

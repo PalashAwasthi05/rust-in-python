@@ -5031,7 +5031,7 @@ class Parser:
                 self.advance()
                 variadic = True
                 if not declaration:
-                    raise self.current.error("C-variadic function definitions are unstable")
+                    raise self.current.error("C-variadic function definitions are not supported")
                 break
             if method and not params and self.is_self_parameter():
                 param, mutable, annotation = self.self_parameter(lifetimes)
@@ -7332,7 +7332,8 @@ class ByteView:
         return base, plain_bytes(value, base, self.program)
 
     def child(self, field):
-        return ByteAddress(self, self.shift + field.value * plain_size(self.pointee, self.program), self.pointee)
+        return ByteAddress(view=self, offset=self.shift + field.value * plain_size(self.pointee, self.program),
+                           pointee=self.pointee)
 
     def read(self):
         size = plain_size(self.pointee, self.program)
@@ -7344,9 +7345,11 @@ class ByteView:
             self.child(Offset(index)).write(item)
 
 
-@dataclass(frozen=True)
-class ByteAddress:
-    """One `pointee` value `offset` bytes into a ByteView's underlying value."""
+@dataclass(frozen=True, kw_only=True)
+class ByteAddress(Address):
+    """One `pointee` value `offset` bytes into a ByteView's underlying value. It is an Address with no binding, so
+    references to it read and write through like any other place."""
+    binding: Binding = None
     view: ByteView
     offset: int
     pointee: object
@@ -7358,10 +7361,10 @@ class ByteAddress:
             size = plain_size(self.pointee.element, program)
             if not 0 <= index < self.pointee.length.value:
                 raise RustPanic(f"index out of bounds: the len is {self.pointee.length.value} but the index is {index}")
-            return ByteAddress(self.view, self.offset + index * size, self.pointee.element)
+            return ByteAddress(view=self.view, offset=self.offset + index * size, pointee=self.pointee.element)
         ctor, fields = plain_record(self.pointee, program)[:2]
         kind, offset = fields[ctor.index(field)]
-        return ByteAddress(self.view, self.offset + offset, kind)
+        return ByteAddress(view=self.view, offset=self.offset + offset, pointee=kind)
 
     def read(self):
         data = self.view.encoded()[1]
@@ -7379,9 +7382,11 @@ class ByteAddress:
                                             self.view.program))
 
 
-@dataclass(frozen=True)
-class ForeignAddress:
-    """A plain value or raw pointer of type `pointee` in memory that C code owns, at machine address `address`."""
+@dataclass(frozen=True, kw_only=True)
+class ForeignAddress(Address):
+    """A plain value or raw pointer of type `pointee` in memory that C code owns, at machine address `address`. It is
+    an Address with no binding, so references to it read and write through like any other place."""
+    binding: Binding = None
     address: int
     pointee: object
     program: object
@@ -7389,11 +7394,11 @@ class ForeignAddress:
     def child(self, field):
         if isinstance(self.pointee, ArrayType):
             index = field.value if field.__class__ is Offset else int(field.text)
-            return ForeignAddress(self.address + index * plain_size(self.pointee.element, self.program),
-                                  self.pointee.element, self.program)
+            return ForeignAddress(address=self.address + index * plain_size(self.pointee.element, self.program),
+                                  pointee=self.pointee.element, program=self.program)
         ctor, fields = plain_record(self.pointee, self.program)[:2]
         kind, offset = fields[ctor.index(field)]
-        return ForeignAddress(self.address + offset, kind, self.program)
+        return ForeignAddress(address=self.address + offset, pointee=kind, program=self.program)
 
     def read(self):
         import ctypes
@@ -7424,6 +7429,11 @@ def raw_pointer(value, stride=1):
         return RawPointer(value.address if isinstance(value, BoxValue) else Address(value.cell), 0, True, stride)
     if isinstance(value, int):
         return RawPointer(None, value, True, stride)
+    if isinstance(value, ForeignAddress):
+        return RawPointer(None, value.address, True, stride)
+    if isinstance(value, ByteAddress):
+        view = value.view
+        return RawPointer(ByteView(view.address, view.base, value.pointee, view.program, value.offset), 0, False, stride)
     if isinstance(value, SliceAddress):
         return RawPointer(value.address, value.start, False, stride)
     if isinstance(value, Address) and value.fields and value.fields[-1].__class__ is Offset:
@@ -15932,15 +15942,16 @@ class Interpreter:
             pointer = self.eval(args[0], scope)
             if pointer.place is None and pointer.index and pointer.index not in INTERPRETER_ADDRESSES:
                 annotation = self.program.normalize(substitute(self.program.expr_types[id(args[0])], self.type_arguments))
-                return ForeignAddress(pointer.index, self.program.concrete_type(annotation.arguments[0]), self.program)
+                return ForeignAddress(address=pointer.index, pointee=self.program.concrete_type(annotation.arguments[0]),
+                                      program=self.program)
             return pointer.target()
         if kind == "foreign_static":
             import ctypes
             annotation = self.program.concrete_type(self.program.normalize(args[0]))
             name = token.text.rsplit(MODULE_SEPARATOR, 1)[-1]
             try:
-                return ForeignAddress(ctypes.addressof(ctypes.c_char.in_dll(ctypes.CDLL(None), name)), annotation,
-                                      self.program).read()
+                return ForeignAddress(address=ctypes.addressof(ctypes.c_char.in_dll(ctypes.CDLL(None), name)),
+                                      pointee=annotation, program=self.program).read()
             except ValueError:
                 raise RustError(f"undefined foreign static {name!r}") from None
         if kind == "process_exit":
@@ -19869,7 +19880,7 @@ for _name in ("ConstPtr", "MutPtr"):
     INTRINSICS[f"{_name}.offset_from"] = lambda interpreter, result, pointer, origin: (
         (pointer.index - origin.index) // (pointer.stride if pointer.place is None else 1))
     INTRINSICS[f"{_name}.read"] = lambda interpreter, result, pointer: (
-        ForeignAddress(pointer.index, result, interpreter.program).read()
+        ForeignAddress(address=pointer.index, pointee=result, program=interpreter.program).read()
         if pointer.place is None and pointer.index and pointer.index not in INTERPRETER_ADDRESSES
         else pointer.target().read())
     INTRINSICS[f"{_name}.align_offset"] = pointer_align_offset
@@ -19946,7 +19957,21 @@ INTRINSICS["MutPtr.cast"] = ConstPtr__cast
 
 @intrinsic
 def MutPtr__write(interpreter, result, pointer, value):
+    if not pointer.single and type(pointer.place) is Address:
+        items = pointer.place.read()
+        if isinstance(items, ArrayValue) and pointer.index == items.length():
+            # Writing just past a Vec's initialized elements, as `with_capacity` followed by `set_len` code does.
+            pointer.place.write(ArrayValue((*items.items, value)))
+            return
     pointer.target().write(value)
+
+
+@intrinsic
+def rust_vec_set_len(interpreter, result, items, length):
+    current = items.read()
+    if length > current.length():
+        raise RustPanic(f"set_len({length}) beyond the {current.length()} elements written to this Vec")
+    items.write(ArrayValue(current.items[:length]))
 
 
 @intrinsic
@@ -20081,7 +20106,7 @@ def foreign_call(interpreter, function, values, variadic=()):
         symbol.restype = ctypes_type(result)
     except KeyError:
         raise RustError(f"foreign function {name!r} uses a type ctypes cannot pass") from None
-    arguments, buffers, failures = [], [], []
+    arguments, buffers, failures, outputs = [], [], [], []
     for value, kind, ctype in zip(values, kinds, symbol.argtypes):
         if isinstance(kind, FunctionType):
             def callback(*raw, value=value, kind=kind):
@@ -20098,6 +20123,12 @@ def foreign_call(interpreter, function, values, variadic=()):
             arguments.append(value)
         elif value.place is None:
             arguments.append(value.index or None)
+        elif isinstance(kind.arguments[0], AppliedType) and kind.arguments[0].name in RAW_POINTERS and value.single:
+            # A pointer to a pointer, like strtol's end pointer: C reads and writes one machine address.
+            current = value.target().read()
+            cell = ctypes.c_void_p(current.index if current.place is None else None)
+            outputs.append((value, kind, cell))
+            arguments.append(ctypes.addressof(cell))
         else:
             view, offset = value.place, 0
             if isinstance(view, ByteView):
@@ -20132,14 +20163,22 @@ def foreign_call(interpreter, function, values, variadic=()):
     for view, base, kind, buffer in buffers:
         if kind.name == MUT_POINTER:
             view.address.write(plain_value(buffer.raw, base, program))
+
+    def resolved(address, annotation):
+        """A pointer C returned, as the interpreter pointer into the argument buffer it points into, if any."""
+        for view, _, _, buffer in buffers:
+            offset = (address or 0) - ctypes.addressof(buffer)
+            if 0 <= offset < len(buffer.raw) - 1:
+                return cast_pointer(interpreter, RawPointer(ByteView(view.address, view.base, "u8", program), offset,
+                                                            False), "u8", annotation)
+        return foreign_value(interpreter, address, annotation)
+
+    for value, kind, cell in outputs:
+        if kind.name == MUT_POINTER:
+            value.target().write(resolved(cell.value, program.concrete_type(program.normalize(kind.arguments[0]))))
     if not isinstance(result, AppliedType) or result.name not in RAW_POINTERS:
         return foreign_value(interpreter, answer, result)
-    for view, base, kind, buffer in buffers:
-        offset = (answer or 0) - ctypes.addressof(buffer)
-        if 0 <= offset < len(buffer.raw) - 1:
-            return cast_pointer(interpreter, RawPointer(ByteView(view.address, view.base, "u8", program), offset, False),
-                                "u8", result)
-    return foreign_value(interpreter, answer, result)
+    return resolved(answer, result)
 
 
 @intrinsic

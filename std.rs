@@ -37,6 +37,7 @@ pub mod intrinsics {
     impl<T> Join for &[T] { type Output = Vec<T>; }
 
     pub fn iter_max<I: crate::iter::Iterator>(iter: I, last: bool) -> Option<I::Item>;
+    pub fn vec_set_len<T>(items: &mut Vec<T>, length: usize);
     pub fn iter_collect<I: crate::iter::Iterator>(iter: I) -> Vec<I::Item>;
     pub fn iter_partition<I, F, R>(iter: I, f: F) -> R;
     pub fn iter_unzip<I, R>(iter: I) -> R;
@@ -1183,6 +1184,7 @@ pub mod vec {
         pub fn resize_with<F: FnMut() -> T>(&mut self, new_len: usize, f: F);
         pub fn drain<R: crate::ops::RangeBounds>(&mut self, range: R) -> Lazy<T>;
         pub fn into_boxed_slice(self) -> Box<[T]> { crate::intrinsics::box_unsized(self) }
+        pub unsafe fn set_len(&mut self, new_len: usize) { crate::intrinsics::vec_set_len(self, new_len) }
         pub fn splice<R: crate::ops::RangeBounds, I: IntoIterator<Item = T>>(&mut self, range: R, replace_with: I) -> Lazy<T> {
             let (start, end) = crate::intrinsics::range_resolve(range, self.len());
             let tail = self.split_off(end);
@@ -1402,6 +1404,13 @@ pub mod ptr {
     }
     pub unsafe fn copy<T>(src: *const T, dst: *mut T, count: usize);
     pub unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) { unsafe { copy(src, dst, count) } }
+    pub unsafe fn swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) {
+        let mut index = 0;
+        while index < count {
+            unsafe { swap(x.add(index), y.add(index)) }
+            index += 1;
+        }
+    }
     pub unsafe fn write_bytes<T>(dst: *mut T, value: u8, count: usize) {
         let bytes = dst as *mut u8;
         let mut index = 0;
