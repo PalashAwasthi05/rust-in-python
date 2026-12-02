@@ -7218,11 +7218,23 @@ def decode_string(token, *, byte=False):
     return "".join(parts)
 
 
-@dataclass
 class Binding:
-    value: object
-    mutable: bool
-    moved: bool = False
+    __slots__ = ("value", "mutable", "moved")
+
+    def __init__(self, value, mutable, moved=False):
+        self.value = value
+        self.mutable = mutable
+        self.moved = moved
+
+    def __eq__(self, other):
+        if other.__class__ is not self.__class__:
+            return NotImplemented
+        return (self.value, self.mutable, self.moved) == (other.value, other.mutable, other.moved)
+
+    __hash__ = None
+
+    def __repr__(self):
+        return f"Binding(value={self.value!r}, mutable={self.mutable!r}, moved={self.moved!r})"
 
 
 class MovedOut:
@@ -7253,18 +7265,19 @@ def moved_path(value, item):
     return None
 
 
-@dataclass
 class Scope:
-    parent: Scope | None = None
-    bindings: dict = field(default_factory=dict)
-    owned: set = field(default_factory=set)
-    definitions: dict | None = None
-    captures: CaptureContext | None = None
+    __slots__ = ("parent", "bindings", "owned", "definitions", "captures")
 
-    def __post_init__(self):
-        self.definitions = self.parent.definitions if self.parent else {}
-        if self.parent:
-            self.captures = self.parent.captures
+    def __init__(self, parent=None, bindings=None, captures=None):
+        self.parent = parent
+        self.bindings = {} if bindings is None else bindings
+        self.owned = set()
+        if parent:
+            self.definitions = parent.definitions
+            self.captures = parent.captures
+        else:
+            self.definitions = {}
+            self.captures = captures
 
     def remember(self, token):
         frames = []
@@ -7391,10 +7404,23 @@ def iteration_item(annotation):
     return ReferenceType(element, annotation.mutable) if isinstance(annotation, ReferenceType) else element
 
 
-@dataclass(frozen=True)
 class Address:
-    binding: Binding
-    fields: tuple = ()
+    __slots__ = ("binding", "fields")
+
+    def __init__(self, binding, fields=()):
+        self.binding = binding
+        self.fields = fields
+
+    def __eq__(self, other):
+        if other.__class__ is not self.__class__:
+            return NotImplemented
+        return (self.binding, self.fields) == (other.binding, other.fields)
+
+    def __hash__(self):
+        return hash((self.binding, self.fields))
+
+    def __repr__(self):
+        return f"Address(binding={self.binding!r}, fields={self.fields!r})"
 
     def child(self, field):
         return Address(self.binding, (*self.fields, field))
@@ -7594,6 +7620,7 @@ class ByteAddress(Address):
     """One `pointee` value `offset` bytes into a ByteView's underlying value. It is an Address with no binding, so
     references to it read and write through like any other place."""
     binding: Binding = None
+    fields: tuple = ()
     view: ByteView
     offset: int
     pointee: object
@@ -7631,6 +7658,7 @@ class ForeignAddress(Address):
     """A plain value or raw pointer of type `pointee` in memory that C code owns, at machine address `address`. It is
     an Address with no binding, so references to it read and write through like any other place."""
     binding: Binding = None
+    fields: tuple = ()
     address: int
     pointee: object
     program: object
@@ -15434,6 +15462,7 @@ class Interpreter:
         self.implementations = {}
         self.custom_hashes = {}
         self.copy_types = {}
+        self.integer_literals = {}
         self.temporaries = []
         self.program = program
         self.functions = program.functions
@@ -15497,7 +15526,7 @@ class Interpreter:
     def eval_condition(self, condition, scope):
         """Evaluate an `if` or `while` condition, which drops its temporaries before the body runs."""
         mark = len(self.temporaries)
-        value = self.eval(condition, scope)
+        value = self.evaluators[condition.kind](condition, scope)
         if self.track_drops and len(self.temporaries) > mark:
             self.drop_temporaries(mark, condition)
         return value
@@ -16856,6 +16885,9 @@ class Interpreter:
         return self.evaluators[expr.kind](expr, scope)
 
     def eval_literal(self, expr, scope):
+        value = self.integer_literals.get(id(expr))
+        if value is not None:
+            return value
         kind, args = expr.kind, expr.args
         if is_str_reference(args[0]):
             return Address(Binding(args[1], False))
@@ -16867,6 +16899,7 @@ class Interpreter:
             if kind in INTEGER_BOUNDS and not INTEGER_BOUNDS[kind][0] <= value < INTEGER_BOUNDS[kind][1]:
                 # Only reachable under #![allow(overflowing_literals)]: the literal wraps.
                 value = truncate_integer(value, kind)
+            self.integer_literals[id(expr)] = value
         return value
 
     def eval_byte_string(self, expr, scope):
@@ -17043,21 +17076,23 @@ class Interpreter:
         args = expr.args
         statements, tail = args
         inner = Scope(scope)
+        evaluators = self.evaluators
+        temporaries = self.temporaries
         try:
             for statement in statements:
-                mark = len(self.temporaries)
+                mark = len(temporaries)
                 try:
-                    self.eval(statement, inner)
+                    evaluators[statement.kind](statement, inner)
                 except ProcessExit:
                     raise
                 except BaseException:
                     # `guard.method()?` returning early still drops the statement's temporaries.
-                    if self.track_drops and len(self.temporaries) > mark:
+                    if self.track_drops and len(temporaries) > mark:
                         self.drop_temporaries(mark, statement)
                     raise
-                if self.track_drops and len(self.temporaries) > mark:
+                if self.track_drops and len(temporaries) > mark:
                     self.drop_temporaries(mark, statement, inner)
-            return self.eval(tail, inner) if tail else None
+            return evaluators[tail.kind](tail, inner) if tail else None
         except Break as signal:
             if not expr.label or not handles_jump(expr, signal):
                 raise
@@ -17100,7 +17135,7 @@ class Interpreter:
         args = expr.args
         condition, yes, no = args
         branch = yes if self.eval_condition(condition, scope) else no
-        return self.eval(branch, scope) if branch else None
+        return self.evaluators[branch.kind](branch, scope) if branch else None
 
     def eval_if_chain(self, expr, scope):
         args = expr.args
@@ -17234,12 +17269,14 @@ class Interpreter:
     def eval_binary(self, expr, scope):
         token, args = expr.token, expr.args
         left, right = args
-        value = self.eval(left, scope)
-        if token.text == "&&":
-            return value and self.eval(right, scope)
-        if token.text == "||":
-            return value or self.eval(right, scope)
-        if token.text in COMPARE and id(expr) in self.program.cross_compares:
+        evaluators = self.evaluators
+        value = evaluators[left.kind](left, scope)
+        word = token.text
+        if word == "&&":
+            return value and evaluators[right.kind](right, scope)
+        if word == "||":
+            return value or evaluators[right.kind](right, scope)
+        if word in COMPARE and id(expr) in self.program.cross_compares:
             other = self.eval(right, scope)
             left_type, right_type, trait = (self.program.normalize(substitute(kind, self.type_arguments))
                                             if not isinstance(kind, str) or kind not in {"PartialEq", "PartialOrd"}
@@ -17257,13 +17294,19 @@ class Interpreter:
             if order.constructor.path.endswith("::None"):
                 return False
             return COMPARE[token.text](ordering_number(order.fields[0]), 0)
-        if token.text in COMPARE:
-            other = self.eval(right, scope)
+        if word in COMPARE:
+            other = evaluators[right.kind](right, scope)
             if value.__class__ is int and other.__class__ is int:
-                return COMPARE[token.text](value, other)
-            compared = self.compare(value, other, equality=token.text in {"==", "!="})
-            return token.text == "!=" if compared is None else COMPARE[token.text](compared, 0)
-        other = self.eval(right, scope)
+                return COMPARE[word](value, other)
+            compared = self.compare(value, other, equality=word in {"==", "!="})
+            return word == "!=" if compared is None else COMPARE[word](compared, 0)
+        other = evaluators[right.kind](right, scope)
+        if value.__class__ is int and other.__class__ is int and word in ARITHMETIC:
+            bounds = INTEGER_BOUNDS.get(self.program.expr_types[id(expr)])
+            if bounds:
+                result = ARITHMETIC[word](value, other)
+                if bounds[0] <= result < bounds[1]:
+                    return result
         try:
             return binary(token.text, value, other, token, self.program.expr_types[id(expr)], runtime=True)
         except RustPanic as panic:
