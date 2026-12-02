@@ -10798,11 +10798,11 @@ class Checker:
                             (base,) if is_box(annotation) else (base, False))
                 expr.args = (base, *bounds)
                 annotation = self.type_of(base, scope)
-            string_range = kind == "range_index" and annotation in {"str", STRING}
             while self.derefs(annotation) and not (
                     self.implements(self.resolve(annotation), MODULE_SEPARATOR.join(("std", "ops", "Index")))):
                 base, annotation = self.deref_call(base, annotation, scope, token)
                 expr.args = (base, *bounds)
+            string_range = kind == "range_index" and annotation in {"str", STRING}
             if kind == "index" and annotation != NEVER and not (
                     isinstance(annotation, (ArrayType, SliceType)) or is_vector(annotation)):
                 return self.index_call(expr, scope, base, bounds[0], annotation)
@@ -15901,8 +15901,19 @@ class Interpreter:
         if name == DEQUE:
             return Value(self.program.layout(target)[1][0], (items,))
         if name == HEAP:
-            ordered = sorted(items.items, key=functools.cmp_to_key(self.compare), reverse=True)
-            return Value(self.program.layout(target)[1][0], (ArrayValue(tuple(ordered)),))
+            heap = list(items.items)
+            for hole in reversed(range(len(heap) // 2)):
+                child = 2 * hole + 1
+                while child <= len(heap) - 2:
+                    child += self.compare(heap[child], heap[child + 1]) <= 0
+                    if self.compare(heap[hole], heap[child]) >= 0:
+                        break
+                    heap[hole], heap[child] = heap[child], heap[hole]
+                    hole, child = child, 2 * child + 1
+                else:
+                    if child == len(heap) - 1 and self.compare(heap[hole], heap[child]) < 0:
+                        heap[hole], heap[child] = heap[child], heap[hole]
+            return Value(self.program.layout(target)[1][0], (ArrayValue(tuple(heap)),))
         return items
 
     def run_for(self, expr, source, body, values, scope):
@@ -18211,7 +18222,14 @@ def method_join(interpreter, result, items, separator):
     if result == STRING:
         return text_of(separator).join(values) if not isinstance(separator, Character) else separator.join(values)
     joined = []
-    gap = items_of(separator)
+    program = interpreter.program
+    joiner, separator_type = (program.concrete_type(kind) for kind in interpreter.intrinsic_types)
+    joiner = joiner.inner if isinstance(joiner, ReferenceType) else joiner
+    element = joiner.element if isinstance(joiner, (ArrayType, SliceType)) else collection_element(joiner)
+    if isinstance(separator_type, ReferenceType) and separator_type.inner == element:
+        gap = (separator.read(),)
+    else:
+        gap = items_of(separator)
     for index, value in enumerate(values):
         if index:
             joined.extend(map(interpreter.clone_value, gap))
@@ -19884,6 +19902,23 @@ def rust_map_range(interpreter, result, value, bounds):
 
 
 @intrinsic
+def rust_map_extract_if(interpreter, result, value, bounds, keep, is_set):
+    target = map_of(value)
+    pair = element_type(result)
+
+    def extract():
+        for key, _ in interpreter.map_order(target):
+            normalized = interpreter.map_key(key)
+            if normalized not in target.entries or not in_range(interpreter, key, bounds):
+                continue
+            if is_set and interpreter.call_value(keep, shared(key)):
+                yield target.entries.pop(normalized)[0]
+            elif not is_set and interpreter.call_value(keep, shared(key), Address(MapSlot(target, normalized))):
+                yield map_tuple(interpreter, pair, *target.entries.pop(normalized))
+    return lazy(extract())
+
+
+@intrinsic
 def rust_map_debug(interpreter, result, value, formatter):
     return interpreter.builtin_fmt(map_of(value), formatter, True, result)
 
@@ -20006,6 +20041,8 @@ def rust_set_range(interpreter, result, value, bounds):
 
 @intrinsic
 def rust_lazy_elements(interpreter, result, items):
+    if isinstance(items, BoxValue):
+        items = items.read()
     if isinstance(items, (Address, SliceAddress)):
         return lazy(child(items, index) for index in range(len(items_of(items))))
     return lazy(items.items)
@@ -20017,6 +20054,25 @@ def rust_range_resolve(interpreter, result, bounds, size):
     if start is None:
         raise RustPanic(f"range end index out of range for slice of length {size}")
     return make_tuple(interpreter, result, start, stop)
+
+
+@intrinsic
+def rust_vec_extract_if(interpreter, result, items, bounds, keep):
+    start, stop = interpreter.range_bounds(bounds, len(items_of(items)))
+    if start is None:
+        raise RustPanic(f"range end index out of range for slice of length {len(items_of(items))}")
+
+    def extract():
+        index, end = start, stop
+        while index < end:
+            if interpreter.call_value(keep, child(items, index)):
+                values = items_of(items)
+                items.write(ArrayValue(values[:index] + values[index + 1:]))
+                end -= 1
+                yield values[index]
+            else:
+                index += 1
+    return lazy(extract())
 
 
 @intrinsic
@@ -20123,6 +20179,25 @@ for _function in (Rc__new, Rc__clone, Rc__strong_count, Rc__weak_count, Rc__ptr_
     intrinsic(_function)
 for _key in [key for key in INTRINSICS if key.startswith("Rc.")]:
     INTRINSICS["Arc" + _key.removeprefix("Rc")] = INTRINSICS[_key]
+
+
+@intrinsic
+def rust_rc_unsized(interpreter, result, value):
+    interpreter.track_drops = True
+    if isinstance(value, BoxValue):
+        value = value.read()
+    return RcValue(Binding(value, True), [1, 0], interpreter.program.concrete_type(result.arguments[0]))
+
+
+@intrinsic
+def rust_rc_new_cyclic(interpreter, result, data_fn):
+    interpreter.track_drops = True
+    cell, counts = Binding(None, True), [0, 1]
+    concrete = interpreter.program.concrete_type(interpreter.intrinsic_types[2])
+    weak = WeakValue(cell, counts, concrete)
+    cell.value = interpreter.call_value(data_fn, Address(Binding(weak, False)))
+    counts[0], counts[1] = 1, counts[1] - 1
+    return RcValue(cell, counts, concrete)
 
 
 @intrinsic
@@ -20432,7 +20507,8 @@ CHILDREN = {}
 
 
 @intrinsic
-def rust_process_spawn(interpreter, result, program, arguments, variables, clear, directory, stdin, stdout, stderr):
+def rust_process_spawn(interpreter, result, program, arguments, variables, clear, directory, stdin, stdout, stderr, hooks,
+                       run_hooks):
     import subprocess
     import threading
     environment = {} if clear else dict(os.environ)
@@ -20463,15 +20539,39 @@ def rust_process_spawn(interpreter, result, program, arguments, variables, clear
         release_fd(interpreter, fd)
     interpreter.stdout.flush()
     sys.stderr.flush()
+    report = os.pipe() if hooks else None
+
+    def pre_exec():
+        # Runs in the forked child, which carries a copy of the interpreter, so the Rust closures run there.
+        code = interpreter.call_value(run_hooks)
+        interpreter.stdout.flush()
+        sys.stderr.flush()
+        if code >= 0:
+            os.write(report[1], code.to_bytes(4, "little"))
+            os._exit(127)
     try:
         child = subprocess.Popen([text_of(item) for item in items_of(arguments)], executable=text_of(program),
-                                 env=environment, cwd=text_of(directory) or None, stdin=streams[0], stdout=streams[1],
-                                 stderr=streams[2])
+                                 env=environment if clear or items_of(variables) else None, cwd=text_of(directory) or None,
+                                 stdin=streams[0], stdout=streams[1], stderr=streams[2], preexec_fn=pre_exec if hooks else None)
     except OSError as failure:
         for fd in opened:
             release_fd(interpreter, fd)
             os.close(fd)
+        if report:
+            os.close(report[0])
+            os.close(report[1])
         return interpreter.variant(result, "Err", failure.errno or 0)
+    if report:
+        os.close(report[1])
+        failed = os.read(report[0], 4)
+        os.close(report[0])
+        if failed:
+            child.wait()
+            for fd in opened:
+                release_fd(interpreter, fd)
+                if fd not in streams:
+                    os.close(fd)
+            return interpreter.variant(result, "Err", int.from_bytes(failed, "little"))
     for fd in streams:
         if isinstance(fd, int) and fd in opened:
             os.close(fd)

@@ -28,6 +28,7 @@ pub(crate) mod intrinsics {
     impl Separator for &String {}
     impl<T> Separator for &[T] {}
     impl<T> Separator for &Vec<T> {}
+    impl<T> Separator for &T {}
     pub trait Join { type Output; }
     impl Join for String { type Output = String; }
     impl Join for &str { type Output = String; }
@@ -38,6 +39,7 @@ pub(crate) mod intrinsics {
 
     pub fn iter_max<I: crate::iter::Iterator>(iter: I, last: bool) -> Option<I::Item>;
     pub fn vec_set_len<T>(items: &mut Vec<T>, length: usize);
+    pub fn vec_extract_if<T, B, F, R>(items: &mut Vec<T>, range: B, filter: F) -> R;
     pub fn iter_collect<I: crate::iter::Iterator>(iter: I) -> Vec<I::Item>;
     pub fn iter_partition<I, F, R>(iter: I, f: F) -> R;
     pub fn iter_unzip<I, R>(iter: I) -> R;
@@ -79,6 +81,7 @@ pub(crate) mod intrinsics {
     pub fn map_end<M, R>(map: &M, last: bool) -> R;
     pub fn map_pop<M, R>(map: &mut M, last: bool) -> R;
     pub fn map_range<M, B, R>(map: &M, range: B) -> R;
+    pub fn map_extract_if<M, B, F, R>(map: &mut M, range: B, pred: F, set: bool) -> R;
     pub fn map_debug<M>(map: &M, f: &mut crate::fmt::Formatter) -> crate::fmt::Result;
     pub fn set_insert<S, T>(set: &mut S, value: T) -> bool;
     pub fn set_remove<S, Q: ?Sized>(set: &mut S, value: &Q) -> bool;
@@ -135,7 +138,7 @@ pub(crate) mod intrinsics {
     pub fn env_vars() -> Vec<(String, String)>;
     pub fn env_set_var(key: &str, value: Option<&str>);
     pub fn process_spawn(program: &str, args: &Vec<String>, envs: &Vec<(String, Option<String>)>, clear: bool, dir: &str,
-                         stdin: (u8, i32), stdout: (u8, i32), stderr: (u8, i32)) -> Result<(u32, i32, i32, i32), i32>;
+                         stdin: (u8, i32), stdout: (u8, i32), stderr: (u8, i32), hooks: bool, run_hooks: &mut dyn FnMut() -> i32) -> Result<(u32, i32, i32, i32), i32>;
     pub fn process_wait(pid: u32, block: bool) -> Result<i32, i32>;
     pub fn process_kill(pid: u32) -> Result<(), i32>;
     pub fn process_exec(program: &str, args: &Vec<String>, envs: &Vec<(String, Option<String>)>, clear: bool, dir: &str) -> i32;
@@ -146,6 +149,8 @@ pub(crate) mod intrinsics {
     pub fn env_args() -> crate::iter::Lazy<String>;
     pub fn env_var(key: &str) -> Option<String>;
     pub fn rc_deref<P, T: ?Sized>(rc: &P) -> &T;
+    pub fn rc_unsized<T, P>(value: T) -> P;
+    pub fn rc_new_cyclic<P, W, T, F: FnOnce(&W) -> T>(f: F) -> P;
     pub fn refcell_value<'a, T>(cell: &'a crate::cell::RefCell<T>) -> &'a mut T;
     pub fn cell_value<'a, T>(cell: &'a crate::cell::Cell<T>) -> &'a mut T;
     pub fn lazy_range<C, B, R>(items: C, range: B) -> R;
@@ -1279,14 +1284,8 @@ pub mod vec {
             let len = self.len();
             if len == 0 || !predicate(&mut self[len - 1]) { None } else { self.pop() }
         }
-        pub fn extract_if<R: crate::ops::RangeBounds, F: FnMut(&mut T) -> bool>(&mut self, range: R, mut filter: F) -> Lazy<T> {
-            let (start, mut end) = crate::intrinsics::range_resolve(range, self.len());
-            let mut extracted = Vec::new();
-            let mut i = start;
-            while i < end {
-                if filter(&mut self[i]) { extracted.push(self.remove(i)); end -= 1; } else { i += 1; }
-            }
-            crate::intrinsics::lazy_elements(extracted)
+        pub fn extract_if<R: crate::ops::RangeBounds, F: FnMut(&mut T) -> bool>(&mut self, range: R, filter: F) -> Lazy<T> {
+            crate::intrinsics::vec_extract_if(self, range, filter)
         }
         pub unsafe fn set_len(&mut self, new_len: usize) { crate::intrinsics::vec_set_len(self, new_len) }
         pub fn splice<R: crate::ops::RangeBounds, I: IntoIterator<Item = T>>(&mut self, range: R, replace_with: I) -> Lazy<T> {
@@ -2914,7 +2913,7 @@ pub mod collections {
         pub use super::LinkedList;
     }
     pub mod binary_heap {
-        pub use super::BinaryHeap;
+        pub use super::{BinaryHeap, PeekMut};
     }
 
     // Maps and sets hold a Python dict at runtime; these fields only give them a Rust type.
@@ -3068,7 +3067,13 @@ pub mod collections {
     map_methods!(HashMap, Eq + crate::hash::Hash);
     map_methods!(BTreeMap, Ord);
 
+    impl<K, V> HashMap<K, V> {
+        pub fn extract_if<F: FnMut(&K, &mut V) -> bool>(&mut self, pred: F) -> Lazy<(K, V)> { crate::intrinsics::map_extract_if(self, .., pred, false) }
+    }
+
     impl<K: Ord, V> BTreeMap<K, V> {
+        pub fn range_mut<R: RangeBounds>(&mut self, range: R) -> Lazy<(&K, &mut V)> { crate::intrinsics::map_range(self, range) }
+        pub fn extract_if<R: RangeBounds, F: FnMut(&K, &mut V) -> bool>(&mut self, range: R, pred: F) -> Lazy<(K, V)> { crate::intrinsics::map_extract_if(self, range, pred, false) }
         pub fn split_off(&mut self, key: &K) -> BTreeMap<K, V> {
             let mut tail = BTreeMap::new();
             while let Some((last, _)) = self.last_key_value() {
@@ -3154,7 +3159,12 @@ pub mod collections {
     set_methods!(HashSet, Eq + crate::hash::Hash);
     set_methods!(BTreeSet, Ord);
 
+    impl<T> HashSet<T> {
+        pub fn extract_if<F: FnMut(&T) -> bool>(&mut self, pred: F) -> Lazy<T> { crate::intrinsics::map_extract_if(self, .., pred, true) }
+    }
+
     impl<T: Ord> BTreeSet<T> {
+        pub fn extract_if<R: RangeBounds, F: FnMut(&T) -> bool>(&mut self, range: R, pred: F) -> Lazy<T> { crate::intrinsics::map_extract_if(self, range, pred, true) }
         pub fn split_off(&mut self, value: &T) -> BTreeSet<T> {
             let mut tail = BTreeSet::new();
             while let Some(last) = self.last() {
@@ -3306,57 +3316,156 @@ pub mod collections {
 
     impl<T: Ord> BinaryHeap<T> {
         pub fn new() -> BinaryHeap<T> { BinaryHeap { items: Vec::new() } }
-        pub fn with_capacity(capacity: usize) -> BinaryHeap<T> { BinaryHeap { items: Vec::new() } }
+        pub fn with_capacity(capacity: usize) -> BinaryHeap<T> { BinaryHeap { items: Vec::with_capacity(capacity) } }
         pub fn len(&self) -> usize { self.items.len() }
         pub fn is_empty(&self) -> bool { self.items.is_empty() }
         pub fn clear(&mut self) { self.items.clear() }
+        pub fn capacity(&self) -> usize { self.items.capacity() }
+        pub fn reserve(&mut self, additional: usize) { self.items.reserve(additional) }
+        pub fn shrink_to_fit(&mut self) { self.items.shrink_to_fit() }
+        pub fn as_slice(&self) -> &[T] { self.items.as_slice() }
         pub fn peek(&self) -> Option<&T> { self.items.first() }
-        pub fn push(&mut self, item: T) {
-            self.items.push(item);
-            let mut child = self.items.len() - 1;
-            while child > 0 {
-                let parent = (child - 1) / 2;
-                if self.items[child] <= self.items[parent] { break; }
-                self.items.swap(child, parent);
-                child = parent;
+        pub fn peek_mut(&mut self) -> Option<PeekMut<'_, T>> {
+            if self.items.is_empty() { return None; }
+            crate::intrinsics::track_drops();
+            Some(PeekMut { heap: self, touched: false })
+        }
+        fn sift_up(&mut self, start: usize, mut hole: usize) -> usize {
+            while hole > start {
+                let parent = (hole - 1) / 2;
+                if self.items[hole] <= self.items[parent] { break; }
+                self.items.swap(hole, parent);
+                hole = parent;
+            }
+            hole
+        }
+        fn sift_down_range(&mut self, mut hole: usize, end: usize) {
+            let mut child = 2 * hole + 1;
+            while child <= end.saturating_sub(2) {
+                if self.items[child] <= self.items[child + 1] { child += 1; }
+                if self.items[hole] >= self.items[child] { return; }
+                self.items.swap(hole, child);
+                hole = child;
+                child = 2 * hole + 1;
+            }
+            if child == end.saturating_sub(1) && self.items[hole] < self.items[child] {
+                self.items.swap(hole, child);
             }
         }
-        pub fn pop(&mut self) -> Option<T> {
-            let last = self.items.pop()?;
-            if self.items.is_empty() { return Some(last); }
-            let top = crate::mem::replace(&mut self.items[0], last);
-            let len = self.items.len();
-            let mut parent = 0;
-            loop {
-                let left = 2 * parent + 1;
-                if left >= len { break; }
-                let right = left + 1;
-                let mut largest = left;
-                if right < len && self.items[right] > self.items[left] { largest = right; }
-                if self.items[largest] <= self.items[parent] { break; }
-                self.items.swap(parent, largest);
-                parent = largest;
+        fn sift_down_to_bottom(&mut self, start: usize) {
+            let end = self.items.len();
+            let mut hole = start;
+            let mut child = 2 * hole + 1;
+            while child <= end.saturating_sub(2) {
+                if self.items[child] <= self.items[child + 1] { child += 1; }
+                self.items.swap(hole, child);
+                hole = child;
+                child = 2 * hole + 1;
             }
-            Some(top)
+            if child == end.saturating_sub(1) {
+                self.items.swap(hole, child);
+                hole = child;
+            }
+            self.sift_up(start, hole);
+        }
+        fn rebuild(&mut self) {
+            let mut n = self.items.len() / 2;
+            while n > 0 {
+                n -= 1;
+                let end = self.items.len();
+                self.sift_down_range(n, end);
+            }
+        }
+        fn rebuild_tail(&mut self, start: usize) {
+            let len = self.items.len();
+            if start == len { return; }
+            let tail_len = len - start;
+            let better_to_rebuild = if start < tail_len {
+                true
+            } else if len <= 2048 {
+                2 * len < tail_len * (usize::BITS - start.leading_zeros() - 1) as usize
+            } else {
+                2 * len < tail_len * 11
+            };
+            if better_to_rebuild {
+                self.rebuild();
+            } else {
+                for i in start..len { self.sift_up(0, i); }
+            }
+        }
+        pub fn push(&mut self, item: T) {
+            self.items.push(item);
+            let last = self.items.len() - 1;
+            self.sift_up(0, last);
+        }
+        pub fn pop(&mut self) -> Option<T> {
+            let mut item = self.items.pop()?;
+            if !self.items.is_empty() {
+                crate::mem::swap(&mut item, &mut self.items[0]);
+                self.sift_down_to_bottom(0);
+            }
+            Some(item)
         }
         pub fn into_vec(self) -> Vec<T> { self.items }
         pub fn into_sorted_vec(self) -> Vec<T> { let mut items = self.items; items.sort(); items }
-        pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) {
-            let mut items = crate::mem::take(&mut self.items);
-            items.retain(f);
-            *self = BinaryHeap::from_vec(items);
+        pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut f: F) {
+            let mut first_removed = self.items.len();
+            let mut i = 0;
+            self.items.retain(|e| {
+                let keep = f(e);
+                if !keep && i < first_removed { first_removed = i; }
+                i += 1;
+                keep
+            });
+            self.rebuild_tail(first_removed);
         }
         pub fn iter(&self) -> Lazy<&T> { crate::intrinsics::lazy_elements(&self.items) }
         pub fn drain(&mut self) -> Lazy<T> { self.items.drain(..) }
         pub fn extend<It: Iterator<Item = T>, I: IntoIterator<IntoIter = It>>(&mut self, iter: I) {
+            let start = self.items.len();
             let mut items = iter.into_iter();
-            while let Some(item) = items.next() { self.push(item); }
+            while let Some(item) = items.next() { self.items.push(item); }
+            self.rebuild_tail(start);
+        }
+        pub fn append(&mut self, other: &mut BinaryHeap<T>) {
+            if self.items.len() < other.items.len() { crate::mem::swap(self, other); }
+            let start = self.items.len();
+            self.items.append(&mut other.items);
+            self.rebuild_tail(start);
         }
         pub fn from_vec(items: Vec<T>) -> BinaryHeap<T> {
-            let mut heap = BinaryHeap::new();
-            for item in items { heap.push(item); }
+            let mut heap = BinaryHeap { items: items };
+            heap.rebuild();
             heap
         }
+    }
+    pub struct PeekMut<'a, T: Ord> { heap: &'a mut BinaryHeap<T>, touched: bool }
+    impl<'a, T: Ord> PeekMut<'a, T> {
+        pub fn pop(mut this: PeekMut<'a, T>) -> T {
+            this.touched = false;
+            this.heap.pop().unwrap()
+        }
+    }
+    impl<'a, T: Ord> crate::ops::Deref for PeekMut<'a, T> {
+        type Target = T;
+        fn deref(&self) -> &T { &self.heap.items[0] }
+    }
+    impl<'a, T: Ord> crate::ops::DerefMut for PeekMut<'a, T> {
+        fn deref_mut(&mut self) -> &mut T {
+            self.touched = true;
+            &mut self.heap.items[0]
+        }
+    }
+    impl<'a, T: Ord> Drop for PeekMut<'a, T> {
+        fn drop(&mut self) {
+            if self.touched {
+                let end = self.heap.items.len();
+                self.heap.sift_down_range(0, end);
+            }
+        }
+    }
+    impl<'a, T: Ord + fmt::Debug> fmt::Debug for PeekMut<'a, T> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.debug_tuple("PeekMut").field(&self.heap.items[0]).finish() }
     }
     impl<T: Ord> From<Vec<T>> for BinaryHeap<T> {
         fn from(items: Vec<T>) -> BinaryHeap<T> { BinaryHeap::from_vec(items) }
@@ -3384,6 +3493,7 @@ macro_rules! shared_pointer {
 
     impl<T: ?Sized> $rc<T> {
         pub fn new(value: T) -> $rc<T>;
+        pub fn new_cyclic<F: FnOnce(&$weak<T>) -> T>(data_fn: F) -> $rc<T> where T: Sized { crate::intrinsics::rc_new_cyclic::<$rc<T>, $weak<T>, T, F>(data_fn) }
         pub fn clone(this: &$rc<T>) -> $rc<T>;
         pub fn strong_count(this: &$rc<T>) -> usize;
         pub fn weak_count(this: &$rc<T>) -> usize;
@@ -3405,6 +3515,15 @@ macro_rules! shared_pointer {
     }
     impl<T> From<T> for $rc<T> {
         fn from(value: T) -> $rc<T> { $rc::new(value) }
+    }
+    impl From<&str> for $rc<str> { fn from(value: &str) -> $rc<str> { crate::intrinsics::rc_unsized(value.to_string()) } }
+    impl From<String> for $rc<str> { fn from(value: String) -> $rc<str> { crate::intrinsics::rc_unsized(value) } }
+    impl<T> From<Vec<T>> for $rc<[T]> { fn from(value: Vec<T>) -> $rc<[T]> { crate::intrinsics::rc_unsized(value) } }
+    impl<T: Clone> From<&[T]> for $rc<[T]> { fn from(value: &[T]) -> $rc<[T]> { crate::intrinsics::rc_unsized(value.to_vec()) } }
+    impl<T, const N: usize> From<[T; N]> for $rc<[T]> { fn from(value: [T; N]) -> $rc<[T]> { crate::intrinsics::rc_unsized(Vec::from(value)) } }
+    impl<T: ?Sized> From<Box<T>> for $rc<T> { fn from(value: Box<T>) -> $rc<T> { crate::intrinsics::rc_unsized(value) } }
+    impl<T> crate::iter::FromIterator<T> for $rc<[T]> {
+        fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> $rc<[T]> { crate::intrinsics::rc_unsized(iter.into_iter().collect::<Vec<T>>()) }
     }
     impl<T: ?Sized> $weak<T> {
         pub fn new() -> $weak<T>;
@@ -7260,12 +7379,13 @@ pub mod process {
         stdin: Option<Stdio>,
         stdout: Option<Stdio>,
         stderr: Option<Stdio>,
+        pub(crate) hooks: Vec<Box<dyn FnMut() -> io::Result<()> + Send + Sync>>,
     }
     impl Command {
         pub fn new<S: AsRef<OsStr>>(program: S) -> Command {
             let program = program.as_ref().to_str().unwrap().to_string();
             Command { program: program.clone(), args: vec![program], envs: Vec::new(), clear: false, dir: None,
-                      stdin: None, stdout: None, stderr: None }
+                      stdin: None, stdout: None, stderr: None, hooks: Vec::new() }
         }
         pub fn arg<S: AsRef<OsStr>>(&mut self, arg: S) -> &mut Command {
             self.args.push(arg.as_ref().to_str().unwrap().to_string());
@@ -7325,8 +7445,16 @@ pub mod process {
             let stdout = if self.stdout.is_none() { (default_out, -1) } else { modes[1] };
             let stderr = if self.stderr.is_none() { (default_out, -1) } else { modes[2] };
             let dir = match &self.dir { Some(dir) => dir.clone(), None => String::new() };
+            let hooks = &mut self.hooks;
+            let has_hooks = !hooks.is_empty();
+            let mut run_hooks = || -> i32 {
+                for hook in hooks.iter_mut() {
+                    if let Err(error) = hook() { return error.raw_os_error().unwrap_or(22); }
+                }
+                -1
+            };
             let (pid, fd_in, fd_out, fd_err) = os_result(crate::intrinsics::process_spawn(
-                &self.program, &self.args, &self.envs, self.clear, &dir, stdin, stdout, stderr))?;
+                &self.program, &self.args, &self.envs, self.clear, &dir, stdin, stdout, stderr, has_hooks, &mut run_hooks))?;
             crate::intrinsics::track_drops();
             Ok(Child {
                 pid: pid,
@@ -7599,8 +7727,13 @@ pub mod os {
             pub trait CommandExt {
                 fn arg0<S: AsRef<crate::ffi::OsStr>>(&mut self, arg: S) -> &mut Command;
                 fn exec(&mut self) -> crate::io::Error;
+                unsafe fn pre_exec<F: FnMut() -> crate::io::Result<()> + Send + Sync + 'static>(&mut self, f: F) -> &mut Command;
             }
             impl CommandExt for Command {
+                unsafe fn pre_exec<F: FnMut() -> crate::io::Result<()> + Send + Sync + 'static>(&mut self, f: F) -> &mut Command {
+                    self.hooks.push(Box::new(f));
+                    self
+                }
                 fn arg0<S: AsRef<crate::ffi::OsStr>>(&mut self, arg: S) -> &mut Command {
                     self.args[0] = arg.as_ref().to_str().unwrap().to_string();
                     self
@@ -7818,6 +7951,18 @@ pub mod array {
         type Error = Vec<T>;
         fn try_from(value: Vec<T>) -> Result<[T; N], Vec<T>> {
             if value.len() == N { Ok(collect_exact(value.into_iter())) } else { Err(value) }
+        }
+    }
+    impl<T, const N: usize> TryFrom<Box<[T]>> for Box<[T; N]> {
+        type Error = Box<[T]>;
+        fn try_from(value: Box<[T]>) -> Result<Box<[T; N]>, Box<[T]>> {
+            if value.len() == N { Ok(Box::new(collect_exact(crate::intrinsics::lazy_elements::<Box<[T]>, crate::iter::Lazy<T>>(value)))) } else { Err(value) }
+        }
+    }
+    impl<T, const N: usize> TryFrom<Vec<T>> for Box<[T; N]> {
+        type Error = Vec<T>;
+        fn try_from(value: Vec<T>) -> Result<Box<[T; N]>, Vec<T>> {
+            if value.len() == N { Ok(Box::new(collect_exact(value.into_iter()))) } else { Err(value) }
         }
     }
     impl<T: Copy, const N: usize> TryFrom<&[T]> for [T; N] {
