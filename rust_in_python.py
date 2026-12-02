@@ -8578,8 +8578,8 @@ class Checker:
             self.check_derives(name)
         self.check_implementations()
         main = self.functions.get("main")
-        # A test harness supplies its own main, so a crate built for tests needs none.
-        if main is None and "test" not in CRATE_CFG.get((), (CFG_FLAGS,))[0]:
+        # Library crates, and crates whose main a test harness supplies, need none.
+        if main is None and not self.program.library:
             raise RustError("missing fn main()")
         if main is not None and (main.params or main.type_parameters):
             raise main.name.error("main must take no arguments and cannot be generic")
@@ -21709,7 +21709,7 @@ def rust_async_suspend(interpreter, result):
 
 
 def compile_program(source, *, proc_extern=(), extern_source=(), source_path=None, edition="2021",
-                    dependencies=None, crate_name=None, config=None, metadata=()):
+                    dependencies=None, crate_name=None, config=None, metadata=(), library=False):
     """Compile one crate. Cargo builds also pass dependency crates as name -> (root, edition, trees or None),
     the crate name, per-crate cfg as crate root -> (flags, values), and rustc metadata for source dependencies
     that let rustc expand procedural macros in a crate that imports them."""
@@ -21742,6 +21742,7 @@ def compile_program(source, *, proc_extern=(), extern_source=(), source_path=Non
     modules.expand()
     program = Program(type_aliases=modules.type_aliases, statics=modules.statics, lazy_items=modules.lazy_items,
                       edition=edition)
+    program.library = library
     program.crate_name = crate_name or (Path(source_path).stem.replace("-", "_") if source_path else "rust_out")
     program.tests = {MODULE_SEPARATOR.join(path): attributes for path, attributes in modules.tests.items()}
     program.add_prelude()
@@ -22051,8 +22052,7 @@ def cargo_rustc(package, build, compiled):
     output = build / (f"lib{package.lib_name}.{extension}" if package.proc_macro else f"lib{package.lib_name}.rmeta")
     args = ["rustc", f"--edition={package.edition}", "--crate-name", package.lib_name, "-L", f"dependency={build}",
             "--crate-type", "proc-macro" if package.proc_macro else "lib", "--cap-lints", "allow", "-o", output]
-    if not package.proc_macro:
-        args.append("--emit=metadata")
+    args.extend(("--extern", "proc_macro") if package.proc_macro else ("--emit=metadata",))
     for feature in sorted(package.enabled):
         args.extend(("--cfg", f'feature="{feature}"'))
     for key in sorted(package.active):
@@ -22110,20 +22110,22 @@ def cargo_crate(package, root, crate_name, workspace_root, *, test=False, with_l
     label = cargo_label(root, workspace_root)
     return compile_program(Path(label).read_text(encoding="utf-8"), proc_extern=macros, source_path=label,
                            edition=package.edition, dependencies=dependencies, crate_name=crate_name,
-                           config=config, metadata=metadata)
+                           config=config, metadata=metadata, library=test or root == package.lib)
 
 
 def cargo_tests(program, filters, *, exact=False, ignored="skip"):
-    """Run a crate's #[test] functions one at a time and print libtest's report; return whether all passed."""
-    names = sorted((key.replace(MODULE_SEPARATOR, "::"), key) for key in program.tests)
+    """Run a crate's #[test] functions one at a time and print libtest's report; return whether all passed.
+    A proc-macro crate, which cannot run here, has no program and must have no tests."""
+    tests = program.tests if program is not None else {}
+    names = sorted((key.replace(MODULE_SEPARATOR, "::"), key) for key in tests)
     selected = [(name, key) for name, key in names
                 if not filters or any(name == part if exact else part in name for part in filters)]
     if ignored == "only":
-        selected = [(name, key) for name, key in selected if "ignore" in program.tests[key]]
+        selected = [(name, key) for name, key in selected if "ignore" in tests[key]]
     print(f"\nrunning {len(selected)} test{'' if len(selected) == 1 else 's'}")
     passed, failures, skipped = 0, [], 0
     for name, key in selected:
-        attributes = program.tests[key]
+        attributes = tests[key]
         expected = attributes.get("should_panic")
         title = f"test {name}{' - should panic' if expected else ''} ... "
         if "ignore" in attributes and ignored == "skip":
@@ -22237,6 +22239,7 @@ def cargo_main(argv):
         cargo_activate(package, {"features": own, "default-features": not args.no_default_features})
     compiled = {}
     invocation = Path.cwd()
+    testing = command == "test"
     if command == "run":
         candidates = [(package, name, path) for package in selected for name, path in package.bins
                       if args.bin in {None, name}]
@@ -22259,22 +22262,22 @@ def cargo_main(argv):
         with_lib = package.lib is not None and not package.proc_macro
         everything = not (args.lib or args.bin or args.test)
         if package.lib is not None and (everything or args.lib):
-            if package.proc_macro:
-                print(f"note: skipping the tests of proc-macro crate {package.name}", file=sys.stderr)
-            else:
-                targets.append((package, "unittests", package.lib, package.lib_name, False, "--lib"))
+            if package.proc_macro and testing and re.search(r"#\[\s*test\s*\]", package.lib.read_text(encoding="utf-8")):
+                raise RustError(f"the tests of proc-macro crate {package.name!r} cannot run in the interpreter")
+            targets.append((package, "unittests", package.lib, package.lib_name, False, "--lib"))
         for name, path in package.bins:
             if everything or args.bin == name:
                 targets.append((package, "unittests", path, name.replace("-", "_"), with_lib, f"--bin {name}"))
         for name, path in package.tests:
             if everything and command == "test" or name in args.test:
                 targets.append((package, "tests", path, name.replace("-", "_"), with_lib, f"--test {name}"))
-    testing = command == "test"
     programs = []
     os.chdir(workspace_root)
     try:
         for package, kind, path, crate, with_lib, flag in targets:
-            programs.append(cargo_crate(package, path, crate, workspace_root, test=testing, with_lib=with_lib,
+            programs.append(cargo_rustc(package, workspace_root / "target" / "rust-in-python", compiled) and None
+                            if package.proc_macro and path == package.lib else
+                            cargo_crate(package, path, crate, workspace_root, test=testing, with_lib=with_lib,
                                         compiled=compiled))
     finally:
         os.chdir(invocation)
@@ -22299,7 +22302,7 @@ def cargo_main(argv):
             print(f"error: test failed, to rerun pass `{flag}`", file=sys.stderr)
             return 101
     for package in selected:
-        if package.lib is not None and not package.proc_macro and not (args.bin or args.test):
+        if package.lib is not None and not (args.bin or args.test):
             print(f"   Doc-tests {package.lib_name}", file=sys.stderr, flush=True)
             if re.search(r"^\s*//[/!].*```", package.lib.read_text(encoding="utf-8"), re.M):
                 print("note: documentation tests are not run", file=sys.stderr)
