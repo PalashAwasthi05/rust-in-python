@@ -2473,16 +2473,34 @@ def is_static_reference(annotation):
     return isinstance(annotation, ReferenceType) and not annotation.mutable and annotation.lifetime == "'static"
 
 
-def contained_references(annotation):
-    """The references a value type such as Option<&T>, Result<&T, E>, or (&A, &B) holds in its type arguments."""
+def contained_references(annotation, seen=()):
+    """The references a value type such as Option<&T>, Result<&T, E>, (&A, &B), [&T; N], or a program's own
+    struct or enum with reference fields holds in its type arguments and fields."""
     if isinstance(annotation, ReferenceType):
         yield annotation
-    elif isinstance(annotation, AppliedType):
+        return
+    if isinstance(annotation, AppliedType):
         for argument in annotation.arguments:
-            yield from contained_references(argument)
+            yield from contained_references(argument, seen)
     elif isinstance(annotation, TupleType):
         for element in annotation.elements:
-            yield from contained_references(element)
+            yield from contained_references(element, seen)
+    elif isinstance(annotation, ArrayType):
+        yield from contained_references(annotation.element, seen)
+    name = annotation.name if isinstance(annotation, AppliedType) else annotation
+    if isinstance(name, str) and name in REFERENCE_HOLDERS and name not in seen:
+        parameters, fields = REFERENCE_HOLDERS[name]
+        arguments = dict(zip(parameters, annotation.arguments)) if isinstance(annotation, AppliedType) else {}
+        for field in fields:
+            # Lifetimes are erased from struct types, so a field's reference is marked as borrowing from an unnamed
+            # lifetime.
+            for reference in contained_references(substitute(field, arguments), (*seen, name)):
+                yield reference if reference.lifetime == "'static" else replace(reference, lifetime=ERASED_LIFETIME)
+
+
+# The program's own structs and enums with reference fields, by name: their type parameters and field types.
+REFERENCE_HOLDERS = {}
+ERASED_LIFETIME = "'<erased>"
 
 
 @dataclass(frozen=True)
@@ -2516,7 +2534,7 @@ def borrowing_iterator(annotation):
 
 def holds_references(annotation):
     """Whether a value type that is not itself a reference, like Option<&mut T> or (&A, usize), holds borrows."""
-    return isinstance(annotation, (AppliedType, TupleType)) and any(
+    return isinstance(annotation, (AppliedType, TupleType, ArrayType, str)) and any(
         reference.lifetime != "'static" for reference in contained_references(annotation))
 
 
@@ -3094,6 +3112,8 @@ def token_position(token):
 
 
 TYPE_BOUNDS = set()
+# Type parameters bounded by 'static, like thread::spawn's F: 'static.
+STATIC_PARAMETERS = set()
 ARGS_ITEM = "@args"
 SUPERTRAITS = {
     "Copy": {"Clone"}, "Eq": {"PartialEq"}, "PartialOrd": {"PartialEq"},
@@ -4549,6 +4569,8 @@ class Parser:
                 if self.accept(":"):
                     parameter.bounds.update(self.trait_bounds(bindings=parameter.associated_bindings,
                                                             signature=lifetimes))
+                    if self.static_bound:
+                        STATIC_PARAMETERS.add(parameter)
                 if self.accept("="):
                     self.parameter_defaults[name] = self.type_name()
             else:
@@ -4627,6 +4649,7 @@ class Parser:
 
     def trait_bounds(self, *, bindings=None, signature=None, outer_lifetimes=()):
         bounds = set()
+        self.static_bound = False
         outer_signature = (signature or {}) | {lifetime.name: set() for lifetime in outer_lifetimes}
         while True:
             if self.accept("?"):
@@ -4636,6 +4659,7 @@ class Parser:
                     break
                 continue
             if is_lifetime(self.current.text):
+                self.static_bound = self.static_bound or self.current.text == "'static"
                 self.advance()
                 if not self.accept("+"):
                     break
@@ -4807,6 +4831,8 @@ class Parser:
                 else:
                     parameter.bounds.update(self.trait_bounds(bindings=parameter.associated_bindings,
                                                               signature=lifetimes, outer_lifetimes=quantified))
+                    if self.static_bound:
+                        STATIC_PARAMETERS.add(parameter)
             else:
                 raise lhs.error(f"unknown type parameter {lhs.text}")
             if not self.accept(","):
@@ -11272,6 +11298,12 @@ class Ownership:
         self.program = program
         self.loops = []
         self.guarded = set()
+        REFERENCE_HOLDERS.clear()
+        for name, (token, constructors) in program.types.items():
+            fields = tuple(kind for ctor in constructors for _, kind in ctor.fields)
+            if not in_std(token) and any(isinstance(leaf, ReferenceType) for field in fields
+                                         for leaf in type_leaves(field)):
+                REFERENCE_HOLDERS[name] = (program.type_parameters.get(name, ()), fields)
         self.guard_borrows = ()
         self.guard_tests = ()
 
@@ -11687,6 +11719,15 @@ class Ownership:
                         extend_to.owned.add(local)
             return self.start_loan(cursor, place, mutable, expr.token, expiring=expiring,
                                    two_phase=two_phase and expr.auto_borrow)
+        root = place_root(expr)
+        if expr.kind == "field" and root.kind == "name" and holds_references(self.annotation(root)):
+            # A reference copied out of a field of a local like `(1, &x)` or `Holder { r: &x }` holds its loan.
+            try:
+                local = scope.find(root.token)
+            except RustError:
+                local = None
+            if local is not None and local.loan:
+                return self.lower(expr, scope, cursor, consume=False), local.loan
         if expr.kind != "name":
             # References copied out of places the checker does not model are not tracked.
             return self.static_loan(self.lower(expr, scope, cursor, consume=False), expr.token,
@@ -11796,6 +11837,7 @@ class Ownership:
     def lower_call(self, expr, scope, cursor):
         token, args = expr.token, expr.args
         result_type = self.annotation(expr)
+        constructor = expr.kind == "call" and self.program.constructors.get(token.text) is not None
         temporaries = []
         held = []
         if expr.kind == "indirect_call":
@@ -11825,7 +11867,21 @@ class Ownership:
         expected, _ = self.program.call_types[id(expr)]
         passed = {}
         for index, (expr, annotation) in enumerate(zip(args, expected)):
-            if isinstance(annotation, ReferenceType) and self.annotation(expr) != NEVER:
+            if (function and index < len(function.params) and function.params[index][2] in STATIC_PARAMETERS
+                    and self.annotation(expr) != NEVER):
+                # An argument for a parameter bounded by 'static, like thread::spawn's closure, may hold no borrow
+                # of a local.
+                actual = self.annotation(expr)
+                if isinstance(actual, FunctionType) and actual.closure:
+                    cursor, loan = self.lower_closure(expr, scope, cursor)
+                elif isinstance(actual, ReferenceType):
+                    cursor, loan = self.lower_reference(expr, scope, cursor)
+                else:
+                    cursor, loan = self.lower_holding(expr, scope, cursor)
+                if loan:
+                    cursor, holder = self.keep_loan(cursor, loan, expr.token)
+                    cursor = self.emit(cursor, "static_reference", holder, expr.token)
+            elif isinstance(annotation, ReferenceType) and self.annotation(expr) != NEVER:
                 cursor, loan = self.lower_reference(
                     expr, scope, cursor, reborrow=annotation, two_phase=annotation.mutable
                 )
@@ -11885,6 +11941,10 @@ class Ownership:
             # Option<&T>::ok_or, map, or as_deref pass the borrow of a by-value argument on to their result.
             mutable = any(reference.mutable for reference in contained_references(result_type))
             return cursor, self.merge_loans(tuple(held), mutable, from_call=True)
+        if constructor and function is None and passed and holds_references(result_type):
+            # A variant or tuple struct built from borrows, like `Some(&mut x)`, holds their loans.
+            loans = tuple(passed.values())
+            return cursor, self.merge_loans(loans, any(loan.mutable for loan in loans), from_call=True)
         return cursor, None
 
     def store_argument_loans(self, function, args, passed, scope, cursor, token):
@@ -11919,9 +11979,33 @@ class Ownership:
         return self.emit(cursor, "attach", Place(local), token,
                          loan=self.merge_loans(tuple(stored), any(loan.mutable for loan in stored), from_call=True))
 
-    def lower_holding(self, expr, scope, cursor):
+    def lower_holding(self, expr, scope, cursor, *, extend_to=None):
         """Lower a value that holds references without being one, like Option<&T>, with the loan it carries."""
         value = ungroup(expr)
+        if value.kind in {"tuple", "array", "record"} and not (value.kind == "record" and value.args[1]):
+            # An aggregate built from borrows, like `(1, &mut x)` or `Holder { r: &x }`, holds their loans.
+            if value.kind == "record":
+                template = self.program.constructors.get(value.token.text)
+                declared = dict(template.fields) if template else {}
+                parts = [(item, declared.get(name.text)) for name, item in value.args[0]]
+            else:
+                parts = [(item, None) for item in value.args]
+            holders = []
+            for item, expected in parts:
+                annotation = self.annotation(item)
+                if isinstance(annotation, ReferenceType) and not is_static_reference(expected):
+                    cursor, loan = self.lower_reference(item, scope, cursor, extend_to=extend_to)
+                elif holds_references(annotation):
+                    cursor, loan = self.lower_holding(item, scope, cursor, extend_to=extend_to)
+                else:
+                    cursor, loan = self.lower_stored_value(item, expected, scope, cursor), None
+                if loan:
+                    cursor, holder = self.keep_loan(cursor, loan, item.token)
+                    holders.append(holder)
+            for holder in holders:
+                cursor = self.emit(cursor, "read", holder, value.token)
+            loans = tuple(holder.local.loan for holder in holders)
+            return cursor, self.merge_loans(loans, any(loan.mutable for loan in loans), from_call=True)
         if value.kind == "name":
             cursor = self.lower(expr, scope, cursor)
             try:
@@ -11953,7 +12037,10 @@ class Ownership:
                 regions.setdefault(annotation.lifetime or index, []).append(index)
         inputs = set()
         for reference in references:
-            if reference.lifetime is None:
+            if reference.lifetime == ERASED_LIFETIME and function.lifetimes:
+                # A struct result like Token<'a> may borrow from a named lifetime the erased type no longer shows.
+                continue
+            if reference.lifetime in {None, ERASED_LIFETIME}:
                 if receiver:
                     inputs.add(0)
                 elif sum(map(len, regions.values())) == 1:
@@ -12335,7 +12422,7 @@ class Ownership:
             cursor, loan = self.lower_closure(right, scope, cursor)
             self.assigned_loan = loan
             return cursor, loan and [origin.local for origin in loan.regions()]
-        if holds_references(self.annotation(right)) and right.kind not in {"name", "tuple", "struct", "array"}:
+        if holds_references(self.annotation(right)) and right.kind != "name":
             cursor, loan = self.lower_holding(right, scope, cursor)
             self.assigned_loan = loan
             return cursor, loan and [origin.local for origin in loan.regions()]
@@ -12349,7 +12436,7 @@ class Ownership:
             if loan and loan.expiring:
                 # Assignment does not extend a temporary's lifetime: the reference dangles once it ends.
                 return cursor, list(loan.expiring)
-        elif right.kind in {"try", "enum_method", "if", "if_chain", "match", "block"} and isinstance(
+        elif right.kind in {"try", "enum_method", "if", "if_chain", "match", "block", "field"} and isinstance(
                 self.annotation(right), ReferenceType):
             cursor, loan = self.lower_reference(right, scope, cursor)
             self.assigned_loan = loan
@@ -12623,6 +12710,9 @@ class Ownership:
                 cursor, loan = self.lower_call(call, scope, cursor)
                 if loan and not all(self.carries_result_loan(source, loan.mutable) for source in sources):
                     loan = None
+            elif (call.kind in {"tuple", "array", "record"} and holds_references(self.annotation(expr))
+                  and all(source.kind == "bind" for source in sources)):
+                cursor, loan = self.lower_holding(call, scope, cursor, extend_to=extend_to)
             else:
                 cursor = self.lower(expr, scope, cursor)
             references = [kind for source in sources for kind, _ in self.program.patterns[id(source)][1].values()
@@ -18261,6 +18351,7 @@ def rust_green_local(interpreter, result, key):
 def compile_program(source, *, proc_extern=(), extern_source=(), source_path=None, edition="2021"):
     PROJECTION_BOUNDS.clear()
     TYPE_BOUNDS.clear()
+    STATIC_PARAMETERS.clear()
     OVERFLOWING_LITERALS[0] = False
     ALLOWED_LINTS.clear()
     UNSAFE_FUNCTIONS.clear()

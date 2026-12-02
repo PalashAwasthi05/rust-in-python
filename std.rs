@@ -3653,7 +3653,7 @@ pub mod thread {
         fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("JoinHandle { .. }") }
     }
 
-    pub fn spawn<T, F: FnOnce() -> T>(f: F) -> JoinHandle<T> where F: Send, T: Send {
+    pub fn spawn<T, F: FnOnce() -> T>(f: F) -> JoinHandle<T> where F: Send + 'static, T: Send + 'static {
         JoinHandle { id: crate::green::green_spawn::<F, T>(f, String::new(), false), name: None, marker: PhantomData }
     }
     pub fn sleep(duration: crate::time::Duration) { crate::green::green_sleep(duration.as_nanos()) }
@@ -3686,7 +3686,7 @@ pub mod thread {
         pub fn new() -> Builder { Builder { name: None, stack_size: None } }
         pub fn name(self, name: String) -> Builder { Builder { name: Some(name), stack_size: self.stack_size } }
         pub fn stack_size(self, size: usize) -> Builder { Builder { name: self.name, stack_size: Some(size) } }
-        pub fn spawn<T, F: FnOnce() -> T>(self, f: F) -> crate::io::Result<JoinHandle<T>> where F: Send, T: Send {
+        pub fn spawn<T, F: FnOnce() -> T>(self, f: F) -> crate::io::Result<JoinHandle<T>> where F: Send + 'static, T: Send + 'static {
             let named = self.name.is_some();
             let name = self.name.clone().unwrap_or_default();
             Ok(JoinHandle { id: crate::green::green_spawn::<F, T>(f, name, named), name: self.name, marker: PhantomData })
