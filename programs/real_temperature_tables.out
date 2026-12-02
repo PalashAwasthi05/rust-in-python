@@ -1,0 +1,45 @@
+0
+       F |        C
+---------+---------
+     -40 |   -40.00
+      -4 |   -20.00
+      32 |     0.00
+      68 |    20.00
+     104 |    40.00
+     140 |    60.00
+     176 |    80.00
+     212 |   100.00
+-273.15C = -459.67F (rt -273.150)
+ -40.00C =  -40.00F (rt -40.000)
+   0.00C =   32.00F (rt 0.000)
+  36.60C =   97.88F (rt 36.600)
+ 100.00C =  212.00F (rt 100.000)
+[0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377]
+fib(90) = 2880067194370816120
+fib(93) = None
+fib(94) = None
+largest n with fib in u64: Some(92)
+On the first day of Christmas my true love sent to me:
+A partridge in a pear tree.
+
+On the second day of Christmas my true love sent to me:
+Two turtle doves,
+And a partridge in a pear tree.
+
+On the twelfth day of Christmas my true love sent to me:
+Twelve drummers drumming,
+Eleven pipers piping,
+Ten lords a-leaping,
+Nine ladies dancing,
+Eight maids a-milking,
+Seven swans a-swimming,
+Six geese a-laying,
+Five gold rings,
+Four calling birds,
+Three French hens,
+Two turtle doves,
+And a partridge in a pear tree.
+
+total gifts: 364
+1.2345e3 1.2E-4 2.34e16
++3.1 -002.500 1000.0    |

@@ -1,0 +1,31 @@
+0
+Point occupies 16 bytes on the stack
+Rectangle occupies 32 bytes on the stack
+Boxed point occupies 8 bytes on the stack
+Boxed rectangle occupies 8 bytes on the stack
+Boxed box occupies 8 bytes on the stack
+Unboxed point occupies 16 bytes on the stack 0.0
+Vector: [1, 2, 3] len 3 second 2 pop Some(4)
+0:1 1:2 2:3 [3, 6, 9] [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+Words in reverse: dog lazy the over jumps fox brown quick the
+Used characters: a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z
+Alice says: I like dogs / Bob says: I like cats
+I'm writing Rust! ℝ Escapes don't work here: \x3F \u{211D} And then I said: "There is no escape!" [116, 104, 105, 115]
+And the same as text: 'あ' Some(12354)
+4 / 2 = 2
+1 / 0 failed!
+Some(0.0) unwraps to 0.0
+Calling Daniel: We're sorry, the call cannot be completed as dialed. Please hang up and try again.
+Calling Ashley: Hello, this is Mr. Awesome's Pizza. My name is Fred. What can I get for you today?
+Calling Daniel: Hi! Who is this again?
+Calling Katie: Hi! Who is this again?
+Calling Robert: Hi! Who is this again?
+insert 4 again: false
+Union: [1, 2, 3, 4, 5] Difference: [1] Intersection: [2, 3, 4] Symmetric: [1, 5]
+Reference Count of rc_a: 1
+Reference Count of rc_b: 2
+rc_a and rc_b are equal: true
+Length of the value inside rc_a: 11 true
+Reference Count of rc_a: 1
+unwrapped "Rc examples"
+0:"the same apple" 1:"the same apple" 2:"the same apple" 3:"the same apple" 4:"the same apple" strong=1

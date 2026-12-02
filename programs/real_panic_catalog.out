@@ -1,0 +1,53 @@
+101
+           add: panicked with &str: attempt to add with overflow
+           sub: panicked with &str: attempt to subtract with overflow
+           mul: panicked with &str: attempt to multiply with overflow
+           neg: panicked with &str: attempt to negate with overflow
+           shl: panicked with &str: attempt to shift left with overflow
+           shr: panicked with &str: attempt to shift right with overflow
+      div zero: panicked with &str: attempt to divide by zero
+      rem zero: panicked with &str: attempt to calculate the remainder with a divisor of zero
+  div overflow: panicked with &str: attempt to divide with overflow
+  rem overflow: panicked with &str: attempt to calculate the remainder with overflow
+           abs: panicked with &str: attempt to negate with overflow
+           pow: panicked with &str: attempt to exponentiate with overflow
+        u8 add: panicked with &str: attempt to add with overflow
+     usize sub: panicked with &str: attempt to subtract with overflow
+       i64 mul: panicked with &str: attempt to multiply with overflow
+       cast ok: ok 44
+         index: panicked with String: index out of bounds: the len is 3 but the index is 5
+     array idx: panicked with String: index out of bounds: the len is 2 but the index is 2
+     slice end: panicked with String: range end index 10 out of range for slice of length 3
+   slice order: panicked with String: slice index starts at 2 but ends at 1
+  str boundary: panicked with String: end byte index 2 is not a char boundary; it is inside 'é' (bytes 1..3 of string)
+          none: panicked with &str: called `Option::unwrap()` on a `None` value
+        expect: panicked with String: value should be present
+    err unwrap: panicked with String: called `Result::unwrap()` on an `Err` value: ParseIntError { kind: InvalidDigit }
+    err expect: panicked with String: parse failed: ParseIntError { kind: Empty }
+    unwrap_err: panicked with String: called `Result::unwrap_err()` on an `Ok` value: 3
+        remove: panicked with String: removal index (is 5) should be < len (is 3)
+        insert: panicked with String: insertion index (is 9) should be <= len (is 3)
+   swap_remove: panicked with String: swap_remove index (is 0) should be < len (is 0)
+      split_at: panicked with &str: mid > len
+     map index: panicked with String: no entry found for key
+    borrow_mut: panicked with String: RefCell already borrowed
+        borrow: panicked with String: RefCell already mutably borrowed
+      explicit: panicked with &str: custom 42 message
+       literal: panicked with &str: just a literal
+   unreachable: panicked with &str: internal error: entered unreachable code: state 7
+          todo: panicked with &str: not yet implemented
+ unimplemented: panicked with &str: not implemented: not yet: soon
+        assert: panicked with &str: math is very broken
+  assert plain: panicked with &str: assertion failed: black_box(false)
+     assert_eq: panicked with String: assertion `left == right` failed
+  left: 2
+ right: 3
+     assert_ne: panicked with String: assertion `left != right` failed: should differ
+  left: "a"
+ right: "a"
+   chunks zero: panicked with &str: chunk size must be non-zero
+  step_by zero: panicked with &str: assertion failed: step != 0
+    from_digit: panicked with &str: from_digit: radix is too high (maximum 36)
+    checked ok: ok -1
+     panic_any: panicked with unknown payload
+done; cell = 5

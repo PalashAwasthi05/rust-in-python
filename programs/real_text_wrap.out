@@ -1,0 +1,38 @@
+0
+width 24:
+|The   quick   brown  fox|
+|jumps over the lazy dog.|
+|Pack  my  box  with five|
+|dozen    liquor    jugs!|
+|Sphinx  of black quartz,|
+|judge  my  vow.  Ünïcödé|
+|wörds  count  by  chars,|
+|not bytes.| <
+width 40:
+|The  quick brown fox jumps over the lazy|
+|dog.  Pack my box with five dozen liquor|
+|jugs!  Sphinx  of black quartz, judge my|
+|vow.  Ünïcödé  wörds count by chars, not|
+|bytes.| <
+Khoor, Zruog! abc
+Round Trip
+"A man, a plan, a canal: Panama" palindrome? true
+"No 'x' in Nixon" palindrome? true
+"Rust" palindrome? false
+"Ésope reste ici et se repose" palindrome? false
+3ab2c5de
+3é ñ
+[(1, 'é'), (8, 'ö')]
+Some(7) Some(6)
+Héllo Wörld
+["lots", "of", "space"]
+[Some(("a", "1")), Some(("b", "2")), None, Some(("c", "3"))]
+2
+["three", "one two"]
+["tic", "tac-toe"]
+true STRASSE
+["line one", "line two", "", "line four"]
+         äöü|     中文     |x           |
+"cba"
+hello 8 Some('!') '¡'
+"hl" true

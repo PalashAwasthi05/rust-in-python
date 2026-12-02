@@ -1,0 +1,20 @@
+0
+called function()
+called my_mod::function()
+called my_mod::indirect_access(), that
+> called my_mod::private_function()
+called my_mod::nested::function()
+called public_function_in_my_mod, that
+> called my_mod::nested::public_function_in_nested()
+> called my_mod::nested::public_function_in_super_mod()
+called my_mod::public_function_in_crate()
+called my::function()
+called my::function()
+called my::cool::function()
+called function()
+called cool::function()
+The open box contains: public information
+The closed box contains: [1, 2]
+Vec2 { x: 2.6666666666666665, y: 1.0 } 5.0000 Vec2 { x: 0.0, y: 0.0 }
+count = 4
+real_rbe_modules_visibility

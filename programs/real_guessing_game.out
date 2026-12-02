@@ -1,0 +1,48 @@
+0
+== session 1 ==
+Guess the number!
+Please input your guess.
+You guessed: 50
+Too big!
+Please input your guess.
+You guessed: 25
+Too small!
+Please input your guess.
+  'abc' is not a number: invalid digit found in string
+Please input your guess.
+You guessed: 37
+Too small!
+Please input your guess.
+  '' is not a number: cannot parse integer from empty string
+Please input your guess.
+You guessed: 43
+Too big!
+Please input your guess.
+You guessed: 42
+You win!
+Solved in 5 attempts
+== session 2 ==
+Guess the number!
+Please input your guess.
+You guessed: 1
+Too small!
+Please input your guess.
+You guessed: 2
+Too small!
+Please input your guess.
+  '-3' is not a number: invalid digit found in string
+Please input your guess.
+  '3.5' is not a number: invalid digit found in string
+Please input your guess.
+You guessed: 10
+Too big!
+Out of guesses; attempts were [1, 2, 10]
+Gave up
+== session 3 ==
+Guess the number!
+Please input your guess.
+You guessed: 100
+You win!
+Solved in 1 attempt
+captured 7 lines, result Some(2)
+last line: Some("You win!")

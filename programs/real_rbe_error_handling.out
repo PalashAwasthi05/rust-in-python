@@ -1,0 +1,20 @@
+0
+The first doubled is 84
+Error: invalid first item to double (empty=true, parse=false)
+Error: invalid digit found in string (empty=false, parse=true)
+The first doubled is 84
+Error: please use a vector with at least one element
+Error: the provided string could not be parsed as int
+  Caused by: invalid digit found in string
+Some(Ok(84)) None Some(Err(ParseIntError { kind: InvalidDigit }))
+Ok(Some(84)) Ok(None) Err(ParseIntError { kind: InvalidDigit })
+Ok(20) Err(ParseIntError { kind: InvalidDigit })
+Results: [93, 18]
+Numbers: [93, 18]
+Errors: [ParseIntError { kind: InvalidDigit }]
+Results: Err(ParseIntError { kind: InvalidDigit })
+Numbers: [93, 18]
+Errors: [ParseIntError { kind: InvalidDigit }]
+a plain string error / "a plain string error"
+"owned"
+Some(93) Ok(93)

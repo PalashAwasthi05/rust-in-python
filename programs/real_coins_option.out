@@ -1,0 +1,28 @@
+0
+Lucky penny!
+State quarter from Alaska!
+State quarter from Delaware!
+State quarter from Alabama!
+Lucky penny!
+total = 92 cents = $0.92
+quarter: Alaska
+quarter: Delaware
+quarter: Alabama
+non-quarters: 4
+Alaska is relatively new.
+Delaware is pretty old, for America!
+Alabama is pretty old, for America!
+Some(5) Some(6) None
+The maximum is configured to be 3
+reroll
+[Alabama, Alaska, Delaware]
+Some(Alaska)
+Some(None) Some(255)
+Some(250)
+Some((250, 'a')) Ok(250)
+Dime
+Some(Dime) None
+None Some(Nickel) true
+pennies: 2
+Lucky penny!
+1

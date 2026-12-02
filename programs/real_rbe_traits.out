@@ -1,0 +1,19 @@
+0
+Dolly pauses briefly... baaaaah!
+Dolly gets a haircut!
+Dolly pauses briefly... baaaaah?
+Dolly is already naked...
+first 10 fibs: [0, 1, 1, 2, 3, 5, 8, 13, 21, 34]
+skip 40: [102334155, 165580141, 267914296, 433494437, 701408733, 1134903170]
+count until overflow: 46
+Some(0) Some(1) Some(2) None
+[1, 2, 3, 4, 5, 1, 2]
+original: Unit copy: Unit
+clone: Pair(1, 2)
+My name is Ada and I attend MIT. My favorite language is Rust. My Git username is ada_l
+rustacean 28
+21.5°C true true
+baaaaah!
+rustacean is 28
+[0, 2, 8, 34, 144, 610] 0|5|55|610
+[0, 1, 1, 2, 3, 5, 8, 13] [21, 34, 55, 89] last=Some(89) nth=Some(6765)

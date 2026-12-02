@@ -1,0 +1,10 @@
+101
+batch 0: sum 6
+batch 1: panicked (each item must be a number: ParseIntError { kind: InvalidDigit })
+batch 2: sum 15
+collected [(0, 6), (2, 15)]
+mutex poisoned? false
+join is_err: true
+poisoned: true
+lock error: poisoned lock: another task failed inside / inner 0
+in Some("worker-7")

@@ -1,0 +1,9 @@
+0
+[draft] ""
+[pending] ""
+[pending] ""
+[draft] ""
+[published] "I ate a salad for lunch today, and soup"
+[published] "I ate a salad for lunch today, and soup"
+Typed states are checked at compile time
+draft:0, pending:0, published:7, published:7

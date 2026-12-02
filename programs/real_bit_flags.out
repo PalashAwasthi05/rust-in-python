@@ -1,0 +1,31 @@
+0
+rw- Perms(0b110) --x --x
+true true
+ 755: rwxr-xr-x
+ 640: rw-r-----
+   0: ---------
+ 778: error "778": invalid digit found in string
+1000: error "1000": out of range
+  -1: error "-1": invalid digit found in string
+[0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4]
+gray: 000 001 011 010 110 111 101 100
+0b10110000000000000000000000010100
+ones=5 lz=0 tz=2 lo=1
+0x14b 0x2800000D 0o13
+false Some(32) None
+64 40
+15 -4 1073741820
+Ok(-255) Ok(5)
+Err(ParseIntError { kind: InvalidDigit })
+00101000 01010010
+0x8000000000020009 [0, 3, 17, 63]
+[78, 56, 34, 12] "2018915346" 32767
+[ff, 10, 1]
+(
+    Perms(0b001),
+    171,
+)
+70
+18 -1
+None (144, true)
+1
