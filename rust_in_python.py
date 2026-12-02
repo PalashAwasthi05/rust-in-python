@@ -16506,33 +16506,36 @@ class Interpreter:
         return self.statics[name]
 
     def address(self, expr, scope):
-        expr = ungroup(expr)
-        if expr.kind == "static_item":
+        kind = expr.kind
+        while kind == "group":
+            expr = expr.args[0]
+            kind = expr.kind
+        if kind == "name":
+            ctor = self.program.constructors.get(expr.token.text)
+            if not ctor or ctor.style != "unit":
+                return Address(scope.find(expr.token))
+        elif kind == "index":
+            base, index = expr.args
+            root = self.address(base, scope)
+            offset = self.evaluators[index.kind](index, scope)
+            return root.child(Offset(offset))
+        elif kind == "field":
+            base, name = expr.args
+            return self.address(base, scope).child(name)
+        elif kind == "deref":
+            return self.evaluators[expr.args[0].kind](expr.args[0], scope)
+        if kind == "static_item":
             return Address(self.statics[expr.token.text])
-        if expr.kind == "lazy_static":
+        if kind == "lazy_static":
             return Address(self.lazy_static(expr.token.text))
-        if expr.kind == "box_deref":
+        if kind == "box_deref":
             value = self.eval(expr.args[0], scope)
             annotation = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
             if isinstance(annotation, DynType):
                 concrete = self.program.concrete_type(value.concrete)
                 return DynAddress(value.address, concrete)
             return value.address
-        if expr.kind == "name":
-            ctor = self.program.constructors.get(expr.token.text)
-            if not ctor or ctor.style != "unit":
-                return Address(scope.find(expr.token))
-        if expr.kind == "deref":
-            return self.eval(expr.args[0], scope)
-        if expr.kind == "field":
-            base, name = expr.args
-            return self.address(base, scope).child(name)
-        if expr.kind == "index":
-            base, index = expr.args
-            root = self.address(base, scope)
-            offset = self.eval(index, scope)
-            return root.child(Offset(offset))
-        if expr.kind == "range_index":
+        if kind == "range_index":
             base, first, last, inclusive = expr.args
             root = self.address(base, scope)
             stored = root.read()
@@ -17239,7 +17242,7 @@ class Interpreter:
     def eval_assign(self, expr, scope):
         token, args = expr.token, expr.args
         left, right = args
-        value = self.eval(right, scope)
+        value = self.evaluators[right.kind](right, scope)
         try:
             address = self.address(left, scope)
             if self.track_drops and token.text == "=" and isinstance(address, Address):
@@ -17253,8 +17256,15 @@ class Interpreter:
                     self.drop_value(address.read())
             if token.text != "=":
                 current = address.read()
+                word = token.text[:-1]
+                if current.__class__ is int and value.__class__ is int and word in ARITHMETIC:
+                    bounds = INTEGER_BOUNDS.get(self.program.expr_types[id(left)])
+                    result = ARITHMETIC[word](current, value)
+                    if bounds and bounds[0] <= result < bounds[1]:
+                        address.write(result)
+                        return None
                 try:
-                    value = binary(token.text[:-1], current, value, token,
+                    value = binary(word, current, value, token,
                                    self.program.expr_types[id(left)], runtime=True)
                 except RustPanic as panic:
                     self.relocate_panic(panic, expression_start(expr))
