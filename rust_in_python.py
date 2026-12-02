@@ -20,12 +20,15 @@ from dataclasses import replace as dataclass_replace
 from decimal import Decimal
 from fractions import Fraction
 import functools
+import gc
+import hashlib
 import itertools
 import json
 import math
 import operator
 import os
 from pathlib import Path
+import pickle
 import re
 import signal
 import string
@@ -330,6 +333,9 @@ class OpaqueFragment:
     token: Token
     fragment: str
     items: tuple
+
+
+FAST_REPLACE.update((TokenGroup, OpaqueFragment))
 
 
 def token_trees(tokens):
@@ -1302,13 +1308,33 @@ def integer_conversions():
             "    use crate::num::TryFromIntError;\n    " + "\n    ".join(lines) + "\n}\n")
 
 
+RUN_GC_THRESHOLDS = gc.get_threshold()
+COMPILE_GC_THRESHOLD = 50_000
 STD_SOURCE = Path(__file__).with_name("std.rs").read_text(encoding="utf-8") + SCALAR_STD + integer_conversions()
 
 
 @functools.lru_cache(maxsize=None)
 def std_token_trees(edition):
-    """The standard library's token trees, lexed once per edition and process: tokens and trees are immutable."""
-    return token_trees(lex(STD_SOURCE, edition=edition, source_file="<std>"))[0]
+    """The standard library's token trees, lexed once per edition and process: tokens and trees are immutable.
+    They are also pickled to the user cache directory, keyed on the interpreter source, the standard library,
+    the edition, the Python version and the module name the classes pickle under, so later runs skip lexing;
+    an unreadable or unwritable cache is ignored."""
+    digest = hashlib.sha256(b"\0".join((Path(__file__).read_bytes(), STD_SOURCE.encode(), edition.encode(),
+                                         sys.version.encode(), __name__.encode()))).hexdigest()[:32]
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "rust-in-python" / f"std-{digest}.pickle"
+    try:
+        return pickle.loads(cache.read_bytes())
+    except Exception:
+        pass
+    trees = token_trees(lex(STD_SOURCE, edition=edition, source_file="<std>"))[0]
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        partial = cache.with_name(f"{cache.name}.{os.getpid()}")
+        partial.write_bytes(pickle.dumps(trees, protocol=pickle.HIGHEST_PROTOCOL))
+        os.replace(partial, cache)
+    except (OSError, pickle.PicklingError, RecursionError):
+        pass
+    return trees
 
 ITERATOR = MODULE_SEPARATOR.join(("std", "iter", "Iterator"))
 INTO_ITERATOR = MODULE_SEPARATOR.join(("std", "iter", "IntoIterator"))
@@ -4028,6 +4054,8 @@ class Program:
     default_variants: dict = field(default_factory=dict)
     traits: dict = field(default_factory=dict)
     impls: list = field(default_factory=list)
+    impls_by_trait: dict = field(default_factory=dict)
+    impls_indexed: int = 0
     call_functions: dict = field(default_factory=dict)
     dispatches: dict = field(default_factory=dict)
     traits_in_scope: dict = field(default_factory=dict)
@@ -4362,9 +4390,11 @@ class Program:
         key = (annotation, trait, arguments_wanted)
         if key in seen:
             return None
-        for impl in self.impls:
-            if impl.trait != trait:
-                continue
+        if self.impls_indexed != len(self.impls):
+            self.impls_by_trait, self.impls_indexed = {}, len(self.impls)
+            for impl in self.impls:
+                self.impls_by_trait.setdefault(impl.trait, []).append(impl)
+        for impl in self.impls_by_trait.get(trait, ()):
             arguments = {}
             matched = match_types(impl.target, annotation, impl.parameters, arguments)
             if matched and arguments_wanted is not None:
@@ -21458,6 +21488,7 @@ def rust_async_suspend(interpreter, result):
 
 
 def compile_program(source, *, proc_extern=(), extern_source=(), source_path=None, edition="2021"):
+    gc.set_threshold(COMPILE_GC_THRESHOLD, *RUN_GC_THRESHOLDS[1:])
     PROJECTION_BOUNDS.clear()
     TYPE_BOUNDS.clear()
     STATIC_PARAMETERS.clear()
@@ -21509,6 +21540,7 @@ def compile_program(source, *, proc_extern=(), extern_source=(), source_path=Non
     Ownership(program).check()
     program.normalized = {}
     program.layouts = {}
+    gc.set_threshold(*RUN_GC_THRESHOLDS)
     return program
 
 
