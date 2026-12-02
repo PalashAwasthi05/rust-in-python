@@ -46,7 +46,8 @@ class RustError(Exception):
 
 CONST_RUNTIME_ONLY = ("unsupported constant expression", "unsupported statement in a constant block",
                       "constant bindings require an immutable scalar value", "constant block requires a result",
-                      "scalar constant conditionals require an else branch", "const functions currently require")
+                      "scalar constant conditionals require an else branch", "const functions currently require",
+                      "recursive const functions are unsupported")
 
 
 def const_runtime_only(error):
@@ -328,7 +329,14 @@ def token_trees(tokens):
             stack.pop()
             stack[-1][1].append(TokenGroup(opening, tuple(items), token))
         else:
-            stack[-1][1].append(token)
+            items = stack[-1][1]
+            if token.text == "fn" and items and tree_text(items[-1]) == "async" or (
+                    token.text == "fn" and len(items) > 1 and tree_text(items[-1]) == "unsafe"
+                    and tree_text(items[-2]) == "async"):
+                # `async fn` parses as a plain function whose body becomes an async block.
+                del items[-1 if tree_text(items[-1]) == "async" else -2]
+                ASYNC_FUNCTIONS.add(token_position(token))
+            items.append(token)
     raise AssertionError("missing end of input")
 
 
@@ -1287,6 +1295,11 @@ WEAK = MODULE_SEPARATOR.join(("std", "rc", "Weak"))
 ARC = MODULE_SEPARATOR.join(("std", "sync", "Arc"))
 ARC_WEAK = MODULE_SEPARATOR.join(("std", "sync", "Weak"))
 RC_TYPES = {RC, ARC}
+PIN = MODULE_SEPARATOR.join(("std", "pin", "Pin"))
+FUTURE = MODULE_SEPARATOR.join(("std", "future", "Future"))
+ASYNC_BLOCK = MODULE_SEPARATOR.join(("std", "future", "async_block"))
+AWAIT_FUTURE = MODULE_SEPARATOR.join(("std", "future", "await_future"))
+INTO_FUTURE = MODULE_SEPARATOR.join(("std", "future", "into_future"))
 # Send and Sync for std types whose implementation here (single-threaded, built on Rc and RefCell) would give the
 # wrong answer structurally: each entry is False or the traits every type argument needs.
 AUTO_TRAIT_RULES = {
@@ -1524,6 +1537,7 @@ class Modules:
         self.statics = {}
         self.const_functions = {}
         self.active_const_functions = set()
+        self.const_methods = set()
         self.type_aliases = {}
         self.alias_names = set()
         self.lazy_items = {}
@@ -2771,6 +2785,436 @@ def resolve_const_operands(expression, resolve, *, defer_const=False):
 
 
 @dataclass(frozen=True)
+class ConstAggregate:
+    kind: str
+    items: tuple
+    fields: tuple | None = None
+
+    def item(self, name, token):
+        if self.fields is not None and name in self.fields:
+            return self.fields.index(name)
+        if self.fields is None and name.isdigit() and int(name) < len(self.items):
+            return int(name)
+        raise token.error("unsupported constant expression")
+
+
+CONST_UNIT = ConstAggregate("tuple", ())
+CONST_EVAL_STEP_LIMIT = 500_000
+
+
+class ConstEvaluator:
+    """Runs const fn calls, loops, and mutable locals in constant contexts the way rustc's const evaluator does."""
+
+    def __init__(self, parser):
+        self.parser = parser
+        self.generics = {}
+        self.steps = 0
+        self.functions = {}
+
+    def step(self, token):
+        self.steps += 1
+        if self.steps > CONST_EVAL_STEP_LIMIT:
+            raise token.error("constant evaluation is taking a long time")
+
+    def conform(self, value, annotation, token):
+        annotation = substitute(annotation, self.generics)
+        if isinstance(value, ConstValue) and annotation in CONST_VALUE_TYPES:
+            if annotation in INTEGER_TYPES:
+                if type(value.value) is not int:
+                    raise token.error(f"expected a {annotation} constant")
+                lower, upper = INTEGER_BOUNDS[annotation]
+                if not lower <= value.value < upper:
+                    raise token.error("this arithmetic operation will overflow")
+            elif annotation in FLOAT_TYPES and type(value.value) is int:
+                raise token.error(f"expected a {annotation} constant")
+            elif annotation in FLOAT_TYPES:
+                return ConstValue(rounded_float(value.value, annotation), annotation)
+            return replace(value, kind=annotation)
+        if isinstance(value, ConstAggregate) and isinstance(annotation, ArrayType) and value.kind == "array":
+            return replace(value, items=tuple(self.conform(item, annotation.element, token) for item in value.items))
+        if isinstance(value, ConstAggregate) and isinstance(annotation, TupleType) and value.kind == "tuple":
+            return replace(value, items=tuple(self.conform(item, kind, token)
+                                              for item, kind in zip(value.items, annotation.elements)))
+        return value
+
+    def scalar(self, expr, hint=None, locals=None):
+        if any(not isinstance(value, (ConstValue, ConstAggregate)) for value in (locals or {}).values()):
+            raise expr.token.error("unsupported constant expression")
+        value = self.eval(expr, [dict(locals or {})], hint)
+        if not isinstance(value, ConstValue):
+            raise expr.token.error("unsupported constant expression")
+        return value
+
+    def lookup(self, env, token):
+        for scope in reversed(env):
+            if token.key in scope:
+                return scope
+        return None
+
+    def bind(self, pattern, value, scope):
+        pattern = ungroup(pattern)
+        kind, token = pattern.kind, pattern.token
+        if kind == "wild" or kind == "rest":
+            return True
+        if kind == "bind":
+            scope[token.key] = value
+            return True
+        if kind == "pattern_binding":
+            if not self.bind(pattern.args[1], value, scope):
+                return False
+            return self.bind(pattern.args[0], value, scope)
+        if kind == "literal":
+            if pattern.args[0] == "()":
+                return True
+            return isinstance(value, ConstValue) and value.value == pattern.args[1]
+        if kind == "pattern_range":
+            first, last, inclusive = pattern.args
+            number = ordinal(value.value)
+            if first is not None and number < ordinal(first.args[1]):
+                return False
+            return last is None or number < ordinal(last.args[1]) + int(inclusive)
+        if kind == "or":
+            return any(self.bind(alternative, value, scope) for alternative in pattern.args)
+        if kind in {"pattern_anonymous_tuple", "pattern_array"} and isinstance(value, ConstAggregate):
+            items = pattern.args
+            if any(ungroup(item).kind == "rest" for item in items):
+                raise token.error("unsupported constant expression")
+            return len(items) == len(value.items) and all(self.bind(item, part, scope)
+                                                          for item, part in zip(items, value.items))
+        if kind == "pattern_record" and isinstance(value, ConstAggregate) and value.kind == token.text:
+            fields, _ = pattern.args
+            return all(self.bind(item, value.items[value.item(name.text, name)], scope) for name, item in fields)
+        raise token.error("unsupported constant expression")
+
+    def assign(self, place, value, env):
+        place = ungroup(place)
+        if place.kind == "name":
+            scope = self.lookup(env, place.token)
+            if scope is None:
+                raise place.token.error("unsupported constant expression")
+            scope[place.token.key] = value
+            return
+        if place.kind in {"field", "index"}:
+            base, selector = place.args
+            aggregate = self.eval(base, env)
+            if not isinstance(aggregate, ConstAggregate):
+                raise place.token.error("unsupported constant expression")
+            if place.kind == "field":
+                position = aggregate.item(selector.text if isinstance(selector, Token) else str(selector), place.token)
+            else:
+                position = self.position(aggregate, self.eval(selector, env, "usize"), place.token)
+            items = list(aggregate.items)
+            items[position] = value
+            self.assign(base, replace(aggregate, items=tuple(items)), env)
+            return
+        raise place.token.error("unsupported constant expression")
+
+    def position(self, aggregate, index, token):
+        if aggregate.kind != "array" or not isinstance(index, ConstValue) or type(index.value) is not int:
+            raise token.error("unsupported constant expression")
+        if not 0 <= index.value < len(aggregate.items):
+            raise token.error(f"index out of bounds: the length is {len(aggregate.items)} "
+                              f"but the index is {index.value}")
+        return index.value
+
+    def arithmetic(self, word, left, right, token, hint):
+        if word in COMPARE:
+            return ConstValue(COMPARE[word](left.value, right.value), "bool")
+        if left.boolean and right.boolean and word in BITWISE:
+            return ConstValue(BITWISE[word](left.value, right.value), "bool")
+        if word in SHIFTS:
+            kind = left.kind or (hint if hint in INTEGER_TYPES else None)
+        else:
+            kind = left.kind or right.kind or (hint if hint in NUMBER_TYPES else None)
+        floating = isinstance(left.value, float)
+        try:
+            value = binary(word, left.value, right.value, token,
+                           kind or ("f64" if floating else "i128"), runtime=True)
+        except RustPanic:
+            suffix = f"_{kind or 'i32'}"
+            if word in SHIFTS:
+                direction = "left" if word == "<<" else "right"
+                raise token.error(f"attempt to shift {direction} by `{right.value}_{right.kind or 'i32'}`, "
+                                  f"which would overflow") from None
+            if word == "/" and right.value == 0:
+                raise token.error(f"division by zero: attempt to divide `{left.value}{suffix}` by zero") from None
+            if word == "%" and right.value == 0:
+                raise token.error(f"division by zero: attempt to calculate the remainder of `{left.value}{suffix}` "
+                                  f"with a divisor of zero") from None
+            raise token.error(f"attempt to compute `{left.value}{suffix} {word} {right.value}{suffix}`, "
+                              f"which would overflow") from None
+        return ConstValue(value, kind)
+
+    def call(self, expr, env):
+        token = expr.token
+        if token.text not in self.parser.modules.const_functions:
+            raise token.error("unsupported constant expression")
+        if token.text not in self.functions:
+            self.functions[token.text] = self.parser.modules.read_const_function(token.text)
+        parser, function = self.functions[token.text]
+        if len(expr.args) != len(function.params):
+            raise token.error(f"expected {len(function.params)} const function arguments")
+        generics = {}
+        supplied = tuple(substitute(argument, self.generics) for argument in expr.type_arguments or ())
+        for parameter, argument in zip(function.type_parameters, supplied):
+            if parameter.const_type:
+                if not isinstance(argument, ConstValue):
+                    raise token.error("unsupported constant expression")
+                generics[parameter] = replace(argument, kind=parameter.const_type)
+        if any(parameter.const_type and parameter not in generics for parameter in function.type_parameters):
+            raise token.error("unsupported constant expression")
+        arguments = [self.eval(argument, env, substitute(kind, generics) if kind in CONST_VALUE_TYPES else None)
+                     for argument, (_, _, kind) in zip(expr.args, function.params)]
+        self.step(token)
+        outer = self.parser, self.generics
+        self.parser, self.generics = parser, generics
+        try:
+            scope = {name.key: self.conform(argument, kind, name)
+                     for argument, (name, _, kind) in zip(arguments, function.params) if name.text != "_"}
+            try:
+                value = self.eval(function.body, [scope], function.result)
+            except Return as signal:
+                value = signal.args[0]
+            return self.conform(value, function.result, function.name)
+        finally:
+            self.parser, self.generics = outer
+
+    def eval(self, expr, env, hint=None):
+        expr = ungroup(expr)
+        kind, token, args = expr.kind, expr.token, expr.args
+        if kind == "literal":
+            if args[0] == "()":
+                return CONST_UNIT
+            if args[0] not in CONST_VALUE_TYPES:
+                raise token.error("unsupported constant expression")
+            value = args[1]
+            if args[0] in FLOAT_TYPES:
+                value = float_literal_value(value, hint if expr.unsuffixed and hint in FLOAT_TYPES else args[0], token)
+            return ConstValue(value, None if expr.unsuffixed else args[0])
+        if kind == "name":
+            scope = self.lookup(env, token)
+            if scope is None:
+                return self.parser.const_expression(expr, hint)
+            value = scope[token.key]
+            if not isinstance(value, (ConstValue, ConstAggregate)):
+                raise token.error("unsupported constant expression")
+            return value
+        if kind in {"const_value", "static_item"}:
+            value = substitute(args[0], self.generics)
+            if not isinstance(value, ConstValue):
+                raise token.error("unsupported constant expression")
+            return value
+        if kind in {"lazy_const", "lazy_static"}:
+            item = args[0]
+            if item.mutable:
+                raise token.error("unsupported constant expression")
+            outer = self.generics
+            self.generics = {}
+            try:
+                return self.conform(self.eval(item.expression, [{}], item.annotation), item.annotation, item.name)
+            finally:
+                self.generics = outer
+        if kind == "inline_const":
+            return self.eval(args[0], env, hint)
+        if kind in {"block", "loop", "while"}:
+            try:
+                if kind == "block":
+                    statements, tail = args
+                    inner = [*env, {}]
+                    for statement in statements:
+                        self.eval(statement, inner)
+                    return CONST_UNIT if tail is None else self.eval(tail, inner, hint)
+                while True:
+                    self.step(token)
+                    if kind == "while":
+                        condition = self.eval(args[0], env, "bool")
+                        if not condition.value:
+                            return CONST_UNIT
+                    try:
+                        self.eval(args[-1], env)
+                    except Continue as signal:
+                        label = signal.args[0]
+                        if label is not None and (expr.label is None or label.text != expr.label.text):
+                            raise
+            except Break as signal:
+                label = signal.args[0]
+                if (label is None and kind == "block") or (
+                        label is not None and (expr.label is None or label.text != expr.label.text)):
+                    raise
+                return CONST_UNIT if signal.args[1] is None else signal.args[1]
+        if kind in {"let", "parameter_let"}:
+            pattern, annotation, initializer, otherwise = args
+            if initializer is None:
+                if pattern.kind != "bind":
+                    raise token.error("unsupported constant expression")
+                env[-1][pattern.token.key] = None
+                return None
+            value = self.conform(self.eval(initializer, env, annotation), annotation, token)
+            scope = {}
+            if not self.bind(pattern, value, scope):
+                if otherwise is None:
+                    raise token.error("unsupported constant expression")
+                self.eval(otherwise, env)
+            env[-1].update(scope)
+            return None
+        if kind == "discard":
+            self.eval(args[0], env)
+            return None
+        if kind == "if":
+            condition, yes, no = args
+            if self.eval(condition, env, "bool").value:
+                return self.eval(yes, env, hint)
+            return self.eval(no, env, hint) if no is not None else CONST_UNIT
+        if kind == "match":
+            scrutinee, arms = args
+            value = self.eval(scrutinee, env)
+            for pattern, guard, body in arms:
+                scope = {}
+                if self.bind(pattern, value, scope):
+                    inner = [*env, scope]
+                    if guard is None or self.eval(guard, inner, "bool").value:
+                        return self.eval(body, inner, hint)
+            raise token.error("unsupported constant expression")
+        if kind == "return":
+            raise Return(self.eval(args[0], env) if args[0] is not None else CONST_UNIT)
+        if kind == "break":
+            raise Break(expr.label, self.eval(args[0], env) if args[0] is not None else None)
+        if kind == "continue":
+            raise Continue(expr.label)
+        if kind == "assign":
+            left, right = args
+            if token.text == "=":
+                self.assign(left, self.eval(right, env), env)
+                return None
+            current = self.eval(left, env)
+            value = self.eval(right, env, None if token.text in {"<<=", ">>="} else current.kind)
+            self.assign(left, self.arithmetic(token.text[:-1], current, value, token, current.kind), env)
+            return None
+        if kind == "binary":
+            word = token.text
+            if word in {"&&", "||"}:
+                left = self.eval(args[0], env, "bool")
+                if left.value == (word == "||"):
+                    return left
+                return self.eval(args[1], env, "bool")
+            operand_hint = None if word in COMPARE else hint
+            left = self.eval(args[0], env, operand_hint)
+            right = self.eval(args[1], env, None if word in SHIFTS else left.kind if isinstance(left, ConstValue)
+                              else operand_hint)
+            if (isinstance(left, ConstValue) and left.kind is None and isinstance(right, ConstValue)
+                    and word not in SHIFTS):
+                left = replace(left, kind=right.kind)
+            if word in {"==", "!="} and isinstance(left, ConstAggregate) and isinstance(right, ConstAggregate):
+                return ConstValue((left == right) == (word == "=="), "bool")
+            if not isinstance(left, ConstValue) or not isinstance(right, ConstValue):
+                raise token.error("unsupported constant expression")
+            return self.arithmetic(word, left, right, token, hint)
+        if kind == "unary" and token.text in {"-", "!"}:
+            value = self.eval(args[0], env, hint)
+            if not isinstance(value, ConstValue):
+                raise token.error("unsupported constant expression")
+            width = value.kind or (hint if hint in CONST_VALUE_TYPES else None)
+            if token.text == "!":
+                return ConstValue(complement(value.value, width or ("bool" if value.boolean else "i128")), value.kind)
+            if isinstance(value.value, float):
+                return ConstValue(-value.value, value.kind)
+            if width in INTEGER_TYPES and not INTEGER_BOUNDS[width][0] <= -value.value < INTEGER_BOUNDS[width][1]:
+                raise token.error(f"attempt to negate `{value.value}_{width}`, which would overflow")
+            return ConstValue(-value.value, value.kind)
+        if kind == "cast":
+            operand, target = args
+            if target not in CONST_VALUE_TYPES:
+                raise token.error("unsupported constant expression")
+            value = self.eval(operand, env)
+            if not isinstance(value, ConstValue):
+                raise token.error("unsupported constant expression")
+            return ConstValue(convert_scalar(value.value, target), target)
+        if kind == "tuple":
+            return ConstAggregate("tuple", tuple(self.eval(item, env) for item in args))
+        if kind == "array":
+            element = hint.element if isinstance(hint, ArrayType) else None
+            return ConstAggregate("array", tuple(self.eval(item, env, element) for item in args))
+        if kind == "array_repeat":
+            value, count = args
+            count = substitute(count, self.generics)
+            if not isinstance(count, ConstValue):
+                raise token.error("unsupported constant expression")
+            return ConstAggregate("array", (self.eval(value, env, hint.element if isinstance(hint, ArrayType)
+                                                      else None),) * count.value)
+        if kind == "record":
+            explicit, update = args
+            values = {name.text: self.eval(value, env) for name, value in explicit}
+            if update:
+                base = self.eval(update, env)
+                if not isinstance(base, ConstAggregate) or base.kind != token.text:
+                    raise token.error("unsupported constant expression")
+                values = dict(zip(base.fields, base.items)) | values
+            return ConstAggregate(token.text, tuple(values.values()), tuple(values))
+        if kind == "field":
+            aggregate = self.eval(args[0], env)
+            if not isinstance(aggregate, ConstAggregate):
+                raise token.error("unsupported constant expression")
+            name = args[1].text if isinstance(args[1], Token) else str(args[1])
+            return aggregate.items[aggregate.item(name, token)]
+        if kind == "index":
+            aggregate = self.eval(args[0], env)
+            if not isinstance(aggregate, ConstAggregate):
+                raise token.error("unsupported constant expression")
+            return aggregate.items[self.position(aggregate, self.eval(args[1], env, "usize"), token)]
+        if kind == "method":
+            receiver, *arguments = args
+            value = self.eval(receiver, env)
+            if token.text in {"len", "is_empty"} and not arguments and isinstance(value, ConstAggregate):
+                if value.kind != "array":
+                    raise token.error("unsupported constant expression")
+                return ConstValue(len(value.items) if token.text == "len" else not value.items,
+                                  "usize" if token.text == "len" else "bool")
+            if not isinstance(value, ConstValue) or type(value.value) is not int or value.kind not in INTEGER_TYPES:
+                raise token.error("unsupported constant expression")
+            operands = [self.eval(argument, env) for argument in arguments]
+            width, number = INTEGER_WIDTHS[value.kind], value.value
+            if token.text in {"wrapping_add", "wrapping_sub", "wrapping_mul"} and len(operands) == 1:
+                word = {"wrapping_add": "+", "wrapping_sub": "-", "wrapping_mul": "*"}[token.text]
+                return ConstValue(truncate_integer(ARITHMETIC[word](number, operands[0].value), value.kind), value.kind)
+            if token.text == "pow" and len(operands) == 1:
+                result = number ** operands[0].value
+                if not INTEGER_BOUNDS[value.kind][0] <= result < INTEGER_BOUNDS[value.kind][1]:
+                    raise token.error("evaluation panicked: attempt to multiply with overflow")
+                return ConstValue(result, value.kind)
+            unsigned = number % (1 << width)
+            results = {"count_ones": bin(unsigned).count("1"),
+                       "leading_zeros": width - unsigned.bit_length(),
+                       "trailing_zeros": (unsigned & -unsigned).bit_length() - 1 if unsigned else width,
+                       "is_power_of_two": number > 0 and number & (number - 1) == 0,
+                       "abs": abs(number)}
+            if token.text not in results or operands:
+                raise token.error("unsupported constant expression")
+            if token.text == "abs" and abs(number) >= INTEGER_BOUNDS[value.kind][1]:
+                raise token.error("evaluation panicked: attempt to negate with overflow")
+            result_kind = {"abs": value.kind, "is_power_of_two": "bool"}.get(token.text, "u32")
+            return ConstValue(results[token.text], result_kind)
+        if kind == "call":
+            return self.call(expr, env)
+        if kind == "panic":
+            if not args:
+                message = PANIC_PREFIXES.get(token.text, "explicit panic")
+            else:
+                template, *values = args
+                template = ungroup(template)
+                if template.kind != "literal" or template.args[0] != STATIC_STR:
+                    raise token.error("unsupported constant expression")
+                pieces = re.split(r"(\{\{|\}\}|\{\})", template.args[1])
+                values = iter(ungroup(value).args[1]
+                              if ungroup(value).kind == "literal" and ungroup(value).args[0] == STATIC_STR
+                              else self.eval(value, env).value for value in values)
+                rendered = "".join({"{{": "{", "}}": "}"}.get(piece) or (
+                    display(next(values), False) if piece == "{}" else piece) for piece in pieces)
+                message = rendered if token.text == "panic" else f"{PANIC_PREFIXES[token.text]}: {rendered}"
+            raise token.error(f"evaluation panicked: {message}")
+        raise token.error("unsupported constant expression")
+
+
+@dataclass(frozen=True)
 class TupleType:
     elements: tuple
 
@@ -3136,6 +3580,7 @@ ALLOWED_LINTS = set()
 UNSAFE_FUNCTIONS = set()
 # Positions of tokens inside an unsafe block or function, where calling an `unsafe fn` is allowed.
 UNSAFE_TOKENS = set()
+ASYNC_FUNCTIONS = set()
 
 
 def token_position(token):
@@ -3413,6 +3858,9 @@ class Program:
                 # An `impl Iterator` is IntoIterator with the same Item.
                 return self.normalize(AssociatedType(owner, "Item", ITERATOR), seen)
             if (annotation.item == "IntoIter" and annotation.trait in {None, INTO_ITERATOR}
+                    and isinstance(owner, OpaqueType) and ITERATOR in owner.bounds):
+                return owner
+            if (annotation.item == "IntoIter" and annotation.trait in {None, INTO_ITERATOR}
                     and not isinstance(owner, (TypeParameter, TypeVariable, AssociatedType, OpaqueType))
                     and self.implementation(owner, INTO_ITERATOR) is None):
                 builtin = self.builtin_iterator_type(owner)
@@ -3471,9 +3919,25 @@ class Program:
         if isinstance(annotation, AppliedType):
             return AppliedType(annotation.name, tuple(self.normalize(arg, seen) for arg in annotation.arguments))
         if isinstance(annotation, OpaqueType):
-            return replace(annotation, arguments=tuple(self.normalize(arg, seen) for arg in annotation.arguments),
-                           bindings=tuple((binding.map_arguments(functools.partial(self.normalize, seen=seen)),
-                                           self.normalize(kind, seen)) for binding, kind in annotation.bindings))
+            annotation = replace(annotation, arguments=tuple(self.normalize(arg, seen) for arg in annotation.arguments),
+                                 bindings=tuple((binding.map_arguments(functools.partial(self.normalize, seen=seen)),
+                                                 self.normalize(kind, seen)) for binding, kind in annotation.bindings))
+            if not annotation.function.startswith("@trait:"):
+                return annotation
+            # A trait method's `impl Trait` is the return type of the implementing method once Self is known.
+            prefix, _, method = annotation.function.rpartition(":")
+            trait = self.traits[prefix.removeprefix("@trait:")]
+            declared = trait.methods[method]
+            given = dict(zip(declared.type_parameters, annotation.arguments))
+            owner = given[trait.self_type]
+            found = None if isinstance(owner, (TypeParameter, TypeVariable)) else self.implementation(
+                owner, trait.name.text, arguments_wanted=tuple(given[parameter] for parameter in trait.parameters) or None)
+            if not found or method not in found[0].methods:
+                return annotation
+            impl, arguments = found
+            function = impl.methods[method]
+            arguments.update(zip(function.method_parameters, (given[parameter] for parameter in declared.method_parameters)))
+            return self.normalize(substitute(function.result, arguments), seen)
         if isinstance(annotation, TupleType):
             return TupleType(tuple(self.normalize(kind, seen) for kind in annotation.elements))
         if isinstance(annotation, ArrayType):
@@ -3485,6 +3949,9 @@ class Program:
     def concrete_type(self, annotation):
         seen = set()
         while isinstance(annotation, OpaqueType):
+            if annotation.function.startswith("@trait:") and (implemented := self.normalize(annotation)) != annotation:
+                annotation = implemented
+                continue
             function = self.functions[annotation.function]
             if annotation in seen:
                 raise function.name.error("cannot resolve recursive opaque return type")
@@ -4214,13 +4681,15 @@ class Parser:
                 self.impl_item(program, token)
                 continue
             constant = self.accept("const")
-            unsafe = token_position(self.expect("fn")) in UNSAFE_FUNCTIONS
+            keyword = self.expect("fn")
+            unsafe = token_position(keyword) in UNSAFE_FUNCTIONS
             name = self.declare_token(self.identifier())
             if name.text in program.functions:
                 raise name.error(f"duplicate function {name.text!r}")
             self.unsafe_depth += unsafe
             try:
-                function = self.function(name, declaration=self.in_std or bool(foreign))
+                function = self.function(name, declaration=self.in_std or bool(foreign),
+                                         asynchronous=token_position(keyword) in ASYNC_FUNCTIONS)
             finally:
                 self.unsafe_depth -= unsafe
             if constant:
@@ -4234,7 +4703,7 @@ class Parser:
     def in_std(self):
         return bool(self.unit and self.unit.path[:1] == STD_ROOT)
 
-    def function(self, name, *, method=False, declaration=False):
+    def function(self, name, *, method=False, declaration=False, asynchronous=False):
         outer_parameters = self.type_parameters
         outer_lifetimes = self.lifetime_scope
         lifetimes, parameters = self.generic_parameters()
@@ -4263,14 +4732,15 @@ class Parser:
         result = "()"
         if self.accept("->"):
             if opaque := self.accept("impl"):
-                if self.current_trait is not None:
-                    raise opaque.error("opaque return types in trait methods are unsupported")
                 bindings = {}
                 bounds = self.trait_bounds(bindings=bindings, signature=lifetimes)
                 result = OpaqueType(name.text, frozenset(bounds), tuple(self.type_parameters.values()),
                                     tuple(bindings.items()))
             else:
                 result = self.type_name(signature=lifetimes)
+        if asynchronous:
+            result = OpaqueType(name.text, frozenset({FUTURE}), tuple(self.type_parameters.values()),
+                                ((AssociatedBinding(FUTURE, "Output"), result),))
         self.sized_receiver = False
         self.method_outer_parameters = set(outer_parameters) - set(parameters) if method else set()
         self.method_where_bounds = []
@@ -4292,6 +4762,8 @@ class Parser:
                 raise pattern_bindings[0].token.error("parameter patterns require a function body")
             statements, tail = body.args
             body.args = ([*pattern_bindings, *statements], tail)
+        if asynchronous and body is not None:
+            body = Expr("block", body.token, ([], Expr("async", body.token, (body, True, result.bindings[0][1]))))
         function = Function(name, params, result, body, return_inputs, tuple(self.type_parameters.values()),
                             method_parameters=tuple(parameters.values()) if method else (),
                             lifetimes=lifetimes, self_sized=sized_receiver)
@@ -4312,6 +4784,13 @@ class Parser:
         expression = self.expression()
         if (annotation not in CONST_VALUE_TYPES or mutable) and self.modules is not None:
             # Non-scalar constants are re-evaluated at each use; statics are initialized once on first use.
+            if not mutable and not self.in_std:
+                evaluator = ConstEvaluator(self)
+                try:
+                    evaluator.conform(evaluator.eval(expression, [{}], annotation), annotation, name)
+                except RustError as error:
+                    if not const_runtime_only(error):
+                        raise
             self.expect(";")
             self.modules.lazy_items[name.text] = LazyItem(name, "static" if static else "const", annotation,
                                                           expression, mutable)
@@ -4391,11 +4870,13 @@ class Parser:
             if borrowed:
                 raise name.error("an explicitly typed receiver cannot also use '&self' syntax")
             annotation = self.type_name(signature=lifetimes)
-            allowed = (annotation == self.self_type
-                       or isinstance(annotation, ReferenceType) and annotation.inner == self.self_type
-                       or is_box(annotation) and annotation.arguments[0] == self.self_type)
-            if not allowed:
-                raise name.error("receiver type must be Self, a reference to Self, or Box<Self>")
+            pointee = annotation.arguments[0] if isinstance(annotation, AppliedType) and annotation.name == PIN else annotation
+            if pointee != self.self_type and isinstance(pointee, ReferenceType):
+                pointee = pointee.inner
+            if pointee != self.self_type and isinstance(pointee, AppliedType) and pointee.name in {BOX, *RC_TYPES}:
+                pointee = pointee.arguments[0]
+            if pointee != self.self_type:
+                raise name.error("receiver type must be Self, a reference to Self, or Self behind Box, Rc, Arc, or Pin")
         elif borrowed:
             annotation = ReferenceType(annotation, mutable, lifetime.text if lifetime else None)
         return name, mutable and not borrowed, annotation
@@ -4495,14 +4976,14 @@ class Parser:
                 self.expect(";")
                 continue
             constant = self.accept("const")
-            if constant and self.current.text in {"fn", "unsafe"}:
+            const_method = bool(constant) and self.current.text in {"fn", "unsafe"}
+            if const_method:
                 # A `const fn` method behaves like any other method at run time.
                 constant = None
             unsafe = self.current.text == "unsafe" and self.peek() == "fn"
             if unsafe:
                 self.advance()
-            if not constant:
-                self.expect("fn")
+            asynchronous = not constant and token_position(self.expect("fn")) in ASYNC_FUNCTIONS
             name = self.identifier()
             if name.text in methods:
                 raise name.error(f"duplicate method {name.text!r}")
@@ -4533,12 +5014,15 @@ class Parser:
             else:
                 self.unsafe_depth += unsafe
                 try:
-                    function = self.function(internal, method=True, declaration=declaration or self.in_std)
+                    function = self.function(internal, method=True, declaration=declaration or self.in_std,
+                                             asynchronous=asynchronous)
                 finally:
                     self.unsafe_depth -= unsafe
                 function.unsafe = unsafe
             function.visible_from = visible
             methods[name.text] = function
+            if const_method and self.modules is not None:
+                self.modules.const_methods.add(internal.text)
             if function.body is not None or (self.in_std and not declaration):
                 program.functions[internal.text] = function
         return methods, associated
@@ -5167,6 +5651,9 @@ class Parser:
                 left = Expr("field", dot, (left, replace(name, text=first)))
                 dot = replace(name, text=".", column=name.column + len(first))
                 name = replace(name, text=second, column=dot.column + 1)
+            if name.text == "await" and self.edition != "2015":
+                left = Expr("await", name, (left,))
+                continue
             if not (is_identifier(name.text) or re.fullmatch(r'0|[1-9][0-9]*', name.text)):
                 raise name.error("expected a field name or tuple field index")
             name = replace(name, text=identifier_text(name.text)) if name.text.startswith("r#") else name
@@ -5289,6 +5776,15 @@ class Parser:
             return Expr("vector", token, tuple(elements))
         if word in {"|", "||"} or word == "move" and self.current.text in {"|", "||"}:
             return self.closure(token, self.advance().text if word == "move" else word)
+        if word == "async" and self.edition != "2015" and (
+                self.current.text in {"{", "|", "||"} or self.current.text == "move" and self.peek() in {"{", "|", "||"}):
+            by_move = bool(self.accept("move"))
+            if self.current.text == "{":
+                return Expr("async", token, (self.block(), by_move, None))
+            closure = self.closure(replace(token, text="move" if by_move else "async"), self.advance().text)
+            params, declared, body, by_move = closure.args
+            closure.args = (params, None, Expr("async", token, (body, True, declared)), by_move)
+            return closure
         if word == "<":
             owner = self.type_name()
             if self.accept(">"):
@@ -5694,6 +6190,12 @@ class Parser:
         if expr.kind == "call" and expr.qualified is None and expr.type_arguments is None:
             if self.modules is None or expr.token.text not in self.modules.const_functions:
                 raise expr.token.error("constant evaluation requires a const function")
+            if not defer_const:
+                try:
+                    return ConstEvaluator(self).scalar(expr, hint, locals)
+                except RustError as error:
+                    if not const_runtime_only(error):
+                        raise
             parser, function = self.modules.read_const_function(expr.token.text)
             if (len(expr.args) != len(function.params) or function.type_parameters
                     or any(kind not in CONST_VALUE_TYPES for _, _, kind in function.params)):
@@ -5708,6 +6210,12 @@ class Parser:
                 # Loops and mutable locals are evaluated by running the function at first use.
                 raise expr.token.error("unsupported constant expression") from error
         if expr.kind == "block":
+            if not defer_const and self.modules is not None:
+                try:
+                    return ConstEvaluator(self).scalar(expr, hint, locals)
+                except RustError as error:
+                    if not const_runtime_only(error):
+                        raise
             statements, tail = expr.args
             if tail is None:
                 raise expr.token.error("constant block requires a result")
@@ -5864,6 +6372,8 @@ class Parser:
                         and (not left.kind or not right.kind or left.kind == right.kind)):
                     return ConstValue(binary(word, left.value, right.value, expr.token,
                                              kind or hint or "i32"), kind)
+        if not defer_const and expr.kind != "name" and self.modules is not None:
+            return ConstEvaluator(self).scalar(expr, hint, locals)
         raise expr.token.error("unsupported constant expression")
 
     def record_fields(self, parse_value, shorthand):
@@ -7205,6 +7715,8 @@ class Checker:
         self.deref_sources = {}
         self.pretyped = {}
         self.std_string_search = False
+        self.in_async = False
+        self.async_bodies = set()
 
     def pin_all_projections(self):
         """Record the trait of each `T::Item` on a type parameter, so substitution keeps it unambiguous."""
@@ -7282,20 +7794,23 @@ class Checker:
             if not isinstance(expr, Expr) or expr.kind == "closure":
                 return
             kind, word = expr.kind, expr.token.text
+            if kind == "for":
+                raise expr.token.error(f"cannot use `for` loop in {context}")
             target = self.program.call_functions.get(id(expr))
             dispatch = self.program.dispatches.get(id(expr))
             if (kind == "string" and word.endswith("String::from")) or kind in {"box", "format"} or (
                     kind in {"vector", "vector_repeat"} and word == "@vec" and expr.args):
                 shown = {"box": "Box::new", "format": "format!", "vector": "vec!",
                          "vector_repeat": "vec!"}.get(kind, "String::from")
-                raise expr.token.error(f"cannot call non-const function {shown!r} in {item.kind}s")
+                raise expr.token.error(f"cannot call non-const function {shown!r} in {context}")
             if kind in {"call", "method"} and dispatch is not None and dispatch[0]:
                 raise expr.token.error(f"cannot call non-const method {dispatch[2]!r} of trait "
-                                       f"{dispatch[0].replace(MODULE_SEPARATOR, '::')} in {item.kind}s")
+                                       f"{dispatch[0].replace(MODULE_SEPARATOR, '::')} in {context}")
             if (kind == "call" and isinstance(target, Function) and target.name.source_file != "<std>"
                     and self.program.functions.get(target.name.text) is target
-                    and target.name.text not in self.modules.const_functions):
-                raise expr.token.error(f"cannot call non-const function {word!r} in {item.kind}s")
+                    and target.name.text not in self.modules.const_functions
+                    and target.name.text not in self.modules.const_methods):
+                raise expr.token.error(f"cannot call non-const function {word!r} in {context}")
             visit(expr.args)
 
         for item in self.modules.lazy_items.values():
@@ -7306,7 +7821,13 @@ class Checker:
                 raise item.name.error(f"`{item.annotation}` cannot be shared between threads safely")
             if item.kind == "static" and item.name.expansion_site:
                 continue
+            context = f"{item.kind}s"
             visit(item.expression)
+        context = "constant functions"
+        for function in self.program.functions.values():
+            if function.name.source_file != "<std>" and (function.name.text in self.modules.const_functions
+                                                         or function.name.text in self.modules.const_methods):
+                visit(function.body)
 
     def check_function(self, function):
         self.check_bounds(function.type_parameters, function.name)
@@ -7324,6 +7845,7 @@ class Checker:
             scope.bindings[name.key] = Binding(annotation, mutable)
         self.check_type(function.result, function.name, allow_never=True)
         self.result = function.result
+        self.in_async = False
         opaque = isinstance(self.result, OpaqueType)
         if opaque:
             self.result = TypeVariable("opaque return type", function.name)
@@ -7500,7 +8022,7 @@ class Checker:
                     self.check_type(kind, impl.token)
                 resolved = self.resolve(kind)
                 if (isinstance(resolved, AssociatedType) and resolved.item == name
-                        and resolved.owner == impl.target):
+                        and resolved.owner == impl.target and resolved.trait in {None, impl.trait}):
                     raise impl.token.error("associated type cannot resolve to itself")
                 if (isinstance(resolved, ReferenceType) and resolved.lifetime != "'static"
                         and impl.token.module[:1] != STD_ROOT and resolved.lifetime is None
@@ -7538,6 +8060,17 @@ class Checker:
                 actual_types = tuple(self.resolve(kind) for _, _, kind in method.params)
                 required_result = self.resolve(substitute(required.result, bindings))
                 actual_result = self.resolve(method.result)
+                if isinstance(required.result, OpaqueType):
+                    for bound in sorted(required.result.bounds):
+                        self.obligation(actual_result, bound, method.name)
+                    for binding, expected in substitute(required.result, bindings).bindings:
+                        if binding.item == CALL_ITEM:
+                            self.require_callable(actual_result, expected, method.name)
+                        elif binding.item != ARGS_ITEM:
+                            trait_name = self.program.associated_trait(binding.bound, binding.item)
+                            self.require_associated_equality(binding.project(actual_result, trait_name), expected,
+                                                             method.name)
+                    required_result = actual_result
                 required_signature = self.effective_function(required, required_types, required_result)
                 actual_signature = self.effective_function(method, actual_types, actual_result)
                 if impl.token.module[:1] == STD_ROOT:
@@ -7563,7 +8096,11 @@ class Checker:
         if self.has_receiver(function) and isinstance(types[0], ReferenceType) and not result.lifetime:
             inputs = (0,)
         else:
-            inputs = Parser.return_inputs(function.name, params, result, function.lifetimes)
+            try:
+                inputs = Parser.return_inputs(function.name, params, result, function.lifetimes)
+            except RustError:
+                # A projection like `F::Output` can name a reference whose lifetime the caller chose.
+                inputs = ()
         return replace(function, params=params, result=result, return_inputs=inputs)
 
     def resolve(self, annotation, *, defer_const=False):
@@ -7584,9 +8121,10 @@ class Checker:
         if isinstance(annotation, AppliedType):
             return AppliedType(annotation.name, tuple(self.resolve(arg) for arg in annotation.arguments))
         if isinstance(annotation, OpaqueType):
-            return replace(annotation, arguments=tuple(self.resolve(arg) for arg in annotation.arguments),
-                           bindings=tuple((binding.map_arguments(self.resolve), self.resolve(kind))
-                                          for binding, kind in annotation.bindings))
+            resolved = replace(annotation, arguments=tuple(self.resolve(arg) for arg in annotation.arguments),
+                               bindings=tuple((binding.map_arguments(self.resolve), self.resolve(kind))
+                                              for binding, kind in annotation.bindings))
+            return self.program.normalize(resolved) if resolved.function.startswith("@trait:") else resolved
         if isinstance(annotation, TupleType):
             return TupleType(tuple(map(self.resolve, annotation.elements)))
         if isinstance(annotation, ArrayType):
@@ -8117,7 +8655,8 @@ class Checker:
             while parts:
                 part = parts.pop()
                 if isinstance(part, OpaqueType):
-                    visit(part.function)
+                    if part.function in witnesses:
+                        visit(part.function)
                     for argument in part.arguments:
                         parts.extend(self.type_parts(argument))
                 elif isinstance(part, FunctionType):
@@ -8284,7 +8823,7 @@ class Checker:
                 if method.self_sized:
                     continue
                 if (method.associated_const or method.method_parameters or not self.has_receiver(method)
-                        or self.mentions_self(method.result, trait.self_type)
+                        or isinstance(method.result, OpaqueType) or self.mentions_self(method.result, trait.self_type)
                         or any(self.mentions_self(kind, trait.self_type) for _, _, kind in method.params[1:])):
                     raise token.error(f"{name} is not dyn-compatible")
         given = dict(annotation.bindings)
@@ -8812,12 +9351,20 @@ class Checker:
             self.check_dyn_conversion(result.arguments[0], expected.arguments[0], expr.token)
             result = expected
         elif (isinstance(result, AppliedType) and isinstance(expected, AppliedType) and result.name == expected.name
-              and result.name in POINTER_TYPES and result != expected):
+              and (result.name in POINTER_TYPES or ungroup(expr).kind in {"call", "record"}) and result != expected):
             # `Rc<RefCell<T>>` to `Rc<RefCell<dyn Trait>>`: unsize the last field's `?Sized` parameter.
             unsized = self.nested_unsizing(self.resolve(result.arguments[0]), self.resolve(expected.arguments[0]))
             if unsized is not None:
                 self.check_dyn_conversion(*unsized, expr.token)
                 result = expected
+        elif (isinstance(result, AppliedType) and isinstance(expected, AppliedType) and result.name == expected.name == PIN
+              and is_box(self.resolve(result.arguments[0])) and is_box(self.resolve(expected.arguments[0]))
+              and isinstance(self.resolve(self.resolve(expected.arguments[0]).arguments[0]), DynType)
+              and not isinstance(self.resolve(self.resolve(result.arguments[0]).arguments[0]), DynType)):
+            # Pin<Box<T>> unsizes to Pin<Box<dyn Trait>> as its pointer does.
+            self.check_dyn_conversion(self.resolve(result.arguments[0]).arguments[0],
+                                      self.resolve(expected.arguments[0]).arguments[0], expr.token)
+            result = expected
         result = self.coerce_reference(expr, result, expected, scope)
         self.program.expr_types[id(expr)] = result
         return result
@@ -8835,7 +9382,8 @@ class Checker:
                 continue
             if found is not None:
                 return None
-            if isinstance(right, DynType) and "?Sized" in parameter.bounds and not isinstance(left, DynType):
+            if isinstance(right, DynType) and ("?Sized" in parameter.bounds or actual.name == BOX) and not isinstance(
+                    left, DynType):
                 found = (left, right)
             else:
                 found = self.nested_unsizing(left, right)
@@ -9054,6 +9602,23 @@ class Checker:
         kind, token, args = expr.kind, expr.token, expr.args
         if kind == "closure":
             return self.closure_type(expr, scope, expected)
+        if kind == "async":
+            # An async block is a future that runs its body, as a closure, when first polled.
+            body, by_move, declared = args
+            closure = Expr("closure", token, ([], declared, body, by_move))
+            self.async_bodies.add(id(closure))
+            expr.kind, expr.args = "group", (Expr("call", replace(token, text=ASYNC_BLOCK), (closure,)),)
+            return self.check_expr(expr, scope, expected)
+        if kind == "await":
+            if not self.in_async:
+                raise token.error("`await` is only allowed inside `async` functions and blocks")
+            future = args[0]
+            actual = self.type_of(future, scope)
+            self.pretyped[id(future)] = actual
+            if not self.implements(self.resolve(actual), FUTURE):
+                future = Expr("call", replace(token, text=INTO_FUTURE), (future,))
+            expr.kind, expr.args = "group", (Expr("call", replace(token, text=AWAIT_FUTURE), (future,)),)
+            return self.check_expr(expr, scope, expected)
         if kind == "indirect_call":
             callee = self.type_of(args[0], scope)
             return self.indirect_type(expr, scope, expected, callee)
@@ -10176,12 +10741,12 @@ class Checker:
         if result is None:
             result = TypeVariable("closure result", expr.token)
             self.variables.append(result)
-        previous_result, previous_loops = self.result, self.loops
-        self.result, self.loops = result, []
+        previous_result, previous_loops, previous_async = self.result, self.loops, self.in_async
+        self.result, self.loops, self.in_async = result, [], id(expr) in self.async_bodies
         try:
             actual = self.type_of(body, local, result)
         finally:
-            self.result, self.loops = previous_result, previous_loops
+            self.result, self.loops, self.in_async = previous_result, previous_loops, previous_async
         self.require_argument(actual, result, expr.token)
         if actual == NEVER and isinstance(self.resolve(result), TypeVariable):
             self.require(result, "()", expr.token)
@@ -10349,6 +10914,23 @@ class Checker:
         probe = base
         if isinstance(base, TypeVariable) and (base.integer_literal or base.float_literal):
             probe = "f64" if base.float_literal else "i32"
+        if isinstance(base, AppliedType) and base.name in {PIN, *RC_TYPES}:
+            # Receivers like `self: Pin<&mut Self>` or `self: Arc<Self>` are found before the pointer's own traits.
+            for trait in self.program.traits.values():
+                method = trait.methods.get(name)
+                if method is None or not self.has_receiver(method):
+                    continue
+                probes = (actual,) if isinstance(actual, ReferenceType) else (
+                    actual, ReferenceType(actual, False), ReferenceType(actual, True))
+                matched = next((matched for probe in probes for matched in [{}]
+                                if match_types(method.params[0][2], self.resolve(probe), (trait.self_type,), matched)),
+                               {})
+                if (trait.self_type in matched and self.implements(matched[trait.self_type], trait.name.text)
+                        and self.trait_available(matched[trait.self_type], trait.name.text, expr.token)):
+                    receiver = matched[trait.self_type]
+                    self.require_impl_associated_bounds(receiver, trait.name.text, expr.token)
+                    bindings = self.trait_bindings(trait, receiver, expr)
+                    return self.receiver_call(expr, scope, expected, method, bindings, actual)
         candidates = [trait for trait in self.program.traits.values()
                       if name in trait.methods and self.has_receiver(trait.methods[name])
                       and self.implements(probe, trait.name.text)
@@ -15285,7 +15867,17 @@ class Interpreter:
                 receiver = self.program.normalize(substitute(receiver, self.type_arguments))
                 wanted = tuple(self.program.normalize(substitute(kind, self.type_arguments)) for kind in wanted)
                 if isinstance(receiver, DynType):
-                    receiver = values[0].concrete
+                    holder = values[0]
+                    while type(holder) is Address:
+                        holder = holder.read()
+                    if isinstance(holder, Value) and holder.constructor.path == PIN:
+                        # A pinned trait object, as in `Pin<Box<dyn Future>>`, dispatches on its pointee.
+                        pointer = holder.fields[0]
+                        receiver = pointer.concrete
+                        if isinstance(pointer, DynAddress) and holder is values[0]:
+                            values = (Value(holder.constructor, (pointer.address,)), *values[1:])
+                    else:
+                        receiver = holder.concrete
                     if isinstance(values[0], DynAddress):
                         values = (values[0].address, *values[1:])
                 receiver = self.program.concrete_type(receiver)
@@ -19238,6 +19830,138 @@ def rust_error_text(interpreter, result, code):
     return os.strerror(code)
 
 
+class AsyncCancelled(BaseException):
+    """Unwinds a suspended async body whose future was dropped, so its live locals drop as they would in Rust."""
+
+
+class AsyncTask:
+    """An async block's body running as a coroutine: a Python thread that runs only while its future is polled.
+
+    Polling hands the thread the baton and waits until the body finishes or awaits a future that is still
+    pending; the poll then returns Pending, and the next poll resumes the body inside that await.
+    """
+
+    STACK_SIZE = 64 * 1024 * 1024
+
+    def __init__(self, interpreter, closure):
+        import threading
+        self.threading = threading
+        self.interpreter = interpreter
+        self.closure = closure
+        self.thread = None
+        self.resume = threading.Semaphore(0)
+        self.suspended = threading.Semaphore(0)
+        self.context = None
+        self.outcome = None
+        self.finished = False
+        self.cancelled = False
+
+    def save(self):
+        interpreter = self.interpreter
+        return (interpreter.temporaries, interpreter.type_arguments, getattr(interpreter, "intrinsic_types", None),
+                getattr(interpreter, "intrinsic_receiver", None), getattr(interpreter, "async_task", None))
+
+    def restore(self, state):
+        interpreter = self.interpreter
+        (interpreter.temporaries, interpreter.type_arguments, interpreter.intrinsic_types,
+         interpreter.intrinsic_receiver, interpreter.async_task) = state
+
+    def poll(self, context):
+        if self.finished:
+            raise RustPanic("`async fn` resumed after completion")
+        self.context = context
+        state = self.save()
+        self.interpreter.async_task = self
+        if self.thread is None:
+            previous = self.threading.stack_size()
+            self.threading.stack_size(self.STACK_SIZE)
+            try:
+                self.thread = self.threading.Thread(target=self.run, args=(state,), daemon=True)
+                self.thread.start()
+            finally:
+                self.threading.stack_size(previous)
+        else:
+            self.resume.release()
+        self.suspended.acquire()
+        self.restore(state)
+        outcome, self.outcome = self.outcome, None
+        if outcome is None:
+            return None
+        self.finished = True
+        done, value = outcome
+        if not done:
+            raise value
+        return value
+
+    def run(self, state):
+        interpreter = self.interpreter
+        self.restore(([], *state[1:4], self))
+        try:
+            value = interpreter.call_value(self.closure)
+            if interpreter.track_drops:
+                interpreter.drop_value(self.closure)
+            self.outcome = (True, value)
+        except BaseException as error:
+            self.outcome = (False, error)
+        self.closure = None
+        self.suspended.release()
+
+    def suspend(self):
+        state = self.save()
+        self.suspended.release()
+        self.resume.acquire()
+        self.restore(state)
+        if self.cancelled:
+            raise AsyncCancelled
+
+    def cancel(self):
+        if self.thread is None or self.finished:
+            return
+        self.cancelled = self.finished = True
+        state = self.save()
+        self.interpreter.async_task = self
+        self.resume.release()
+        self.suspended.acquire()
+        self.restore(state)
+        outcome, self.outcome = self.outcome, None
+        if not outcome[0] and not isinstance(outcome[1], AsyncCancelled):
+            raise outcome[1]
+
+
+@intrinsic
+def rust_async_poll(interpreter, result, future, context):
+    tasks = interpreter.__dict__.setdefault("async_tasks", {})
+    ident = future.child(Token("task", 0, 0)).read()
+    if not ident:
+        body = future.child(Token("body", 0, 0))
+        ident = interpreter.async_count = getattr(interpreter, "async_count", 0) + 1
+        tasks[ident] = AsyncTask(interpreter, body.read())
+        body.write(MOVED_OUT)
+        future.child(Token("task", 0, 0)).write(ident)
+    task = tasks[ident]
+    value = task.poll(context)
+    if value is None and not task.finished:
+        return interpreter.variant(result, "Pending")
+    return interpreter.variant(result, "Ready", value)
+
+
+@intrinsic
+def rust_async_cancel(interpreter, result, ident):
+    task = interpreter.__dict__.get("async_tasks", {}).pop(ident, None)
+    if task is not None:
+        task.cancel()
+
+
+@intrinsic
+def rust_async_context(interpreter, result):
+    return interpreter.async_task.context
+
+
+@intrinsic
+def rust_async_suspend(interpreter, result):
+    interpreter.async_task.suspend()
+
+
 def compile_program(source, *, proc_extern=(), extern_source=(), source_path=None, edition="2021"):
     PROJECTION_BOUNDS.clear()
     TYPE_BOUNDS.clear()
@@ -19245,6 +19969,7 @@ def compile_program(source, *, proc_extern=(), extern_source=(), source_path=Non
     ALLOWED_LINTS.clear()
     UNSAFE_FUNCTIONS.clear()
     UNSAFE_TOKENS.clear()
+    ASYNC_FUNCTIONS.clear()
     ALLOWED_LINTS.update(re.findall(r"\b(?:arithmetic_overflow|unconditional_panic)\b", source))
     if edition not in RUST_EDITIONS:
         raise RustError(f"unsupported Rust edition {edition!r}")

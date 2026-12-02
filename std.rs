@@ -1902,6 +1902,24 @@ pub mod ops {
     pub trait IndexMut<Idx>: Index<Idx> { fn index_mut(&mut self, index: Idx) -> &mut Self::Output; }
     pub trait Deref { type Target: ?Sized; fn deref(&self) -> &Self::Target; }
     pub trait DerefMut: Deref { fn deref_mut(&mut self) -> &mut Self::Target; }
+    impl<T: ?Sized> Deref for &T {
+        type Target = T;
+        fn deref(&self) -> &T { *self }
+    }
+    impl<T: ?Sized> Deref for &mut T {
+        type Target = T;
+        fn deref(&self) -> &T { &**self }
+    }
+    impl<T: ?Sized> DerefMut for &mut T {
+        fn deref_mut(&mut self) -> &mut T { &mut **self }
+    }
+    impl<T: ?Sized> Deref for Box<T> {
+        type Target = T;
+        fn deref(&self) -> &T { &**self }
+    }
+    impl<T: ?Sized> DerefMut for Box<T> {
+        fn deref_mut(&mut self) -> &mut T { &mut **self }
+    }
     pub trait Drop { fn drop(&mut self); }
 
     #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -3944,6 +3962,210 @@ pub mod thread {
     }
     impl<T: 'static> fmt::Debug for LocalKey<T> {
         fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("LocalKey { .. }") }
+    }
+}
+
+pub mod pin {
+    use crate::fmt;
+    use crate::ops::{Deref, DerefMut};
+
+    pub struct Pin<P> { pointer: P }
+    impl<P: Deref> Pin<P> {
+        pub fn new(pointer: P) -> Pin<P> { Pin { pointer: pointer } }
+        pub unsafe fn new_unchecked(pointer: P) -> Pin<P> { Pin { pointer: pointer } }
+        pub fn into_inner(pin: Pin<P>) -> P { pin.pointer }
+        pub unsafe fn into_inner_unchecked(pin: Pin<P>) -> P { pin.pointer }
+        pub fn as_ref(&self) -> Pin<&P::Target> { Pin { pointer: self.pointer.deref() } }
+    }
+    impl<P: DerefMut> Pin<P> {
+        pub fn as_mut(&mut self) -> Pin<&mut P::Target> { Pin { pointer: self.pointer.deref_mut() } }
+        pub fn set(&mut self, value: P::Target) { *self.pointer.deref_mut() = value; }
+    }
+    impl<'a, T: ?Sized> Pin<&'a mut T> {
+        pub fn get_mut(self) -> &'a mut T { self.pointer }
+        pub unsafe fn get_unchecked_mut(self) -> &'a mut T { self.pointer }
+        pub unsafe fn map_unchecked_mut<U: ?Sized, F: FnOnce(&mut T) -> &mut U>(self, f: F) -> Pin<&'a mut U> {
+            Pin { pointer: f(self.pointer) }
+        }
+        pub fn into_ref(self) -> Pin<&'a T> { Pin { pointer: &*self.pointer } }
+    }
+    impl<'a, T: ?Sized> Pin<&'a T> {
+        pub fn get_ref(self) -> &'a T { self.pointer }
+    }
+    macro_rules! pin {
+        ($value:expr $(,)?) => { ::std::pin::Pin::new(&mut { $value }) };
+    }
+    pub use pin;
+    impl<T> Box<T> {
+        pub fn pin(x: T) -> Pin<Box<T>> { Pin { pointer: Box::new(x) } }
+        pub fn into_pin(boxed: Box<T>) -> Pin<Box<T>> { Pin { pointer: boxed } }
+    }
+    impl<P: Deref> Deref for Pin<P> {
+        type Target = P::Target;
+        fn deref(&self) -> &P::Target { self.pointer.deref() }
+    }
+    impl<P: DerefMut> DerefMut for Pin<P> {
+        fn deref_mut(&mut self) -> &mut P::Target { self.pointer.deref_mut() }
+    }
+    impl<P: Clone> Clone for Pin<P> {
+        fn clone(&self) -> Pin<P> { Pin { pointer: self.pointer.clone() } }
+    }
+    impl<P: fmt::Debug> fmt::Debug for Pin<P> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { self.pointer.fmt(f) }
+    }
+    impl<P: fmt::Display> fmt::Display for Pin<P> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { self.pointer.fmt(f) }
+    }
+}
+
+pub mod future {
+    use crate::marker::PhantomData;
+    use crate::ops::DerefMut;
+    use crate::pin::Pin;
+    use crate::task::{Context, Poll};
+
+    pub trait Future {
+        type Output;
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output>;
+    }
+    pub trait IntoFuture {
+        type Output;
+        type IntoFuture: Future;
+        fn into_future(self) -> Self::IntoFuture;
+    }
+    impl<F: Future> IntoFuture for F {
+        type Output = <F as Future>::Output;
+        type IntoFuture = F;
+        fn into_future(self) -> F { self }
+    }
+    impl<F: Future + ?Sized> Future for &mut F {
+        type Output = F::Output;
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+            unsafe { Pin::new_unchecked(&mut **self.get_mut()) }.poll(cx)
+        }
+    }
+    impl<F: Future + ?Sized> Future for Box<F> {
+        type Output = F::Output;
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+            unsafe { Pin::new_unchecked(&mut **self.get_mut()) }.poll(cx)
+        }
+    }
+    impl<P: DerefMut> Future for Pin<P> where P::Target: Future {
+        type Output = <P::Target as Future>::Output;
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<<P::Target as Future>::Output> {
+            self.get_mut().as_mut().poll(cx)
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct Ready<T>(Option<T>);
+    impl<T> Future for Ready<T> {
+        type Output = T;
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<T> {
+            Poll::Ready(self.get_mut().0.take().expect("`Ready` polled after completion"))
+        }
+    }
+    impl<T> Ready<T> {
+        pub fn into_inner(self) -> T { self.0.expect("Called `into_inner()` on `Ready` after completion") }
+    }
+    pub fn ready<T>(t: T) -> Ready<T> { Ready(Some(t)) }
+
+    #[derive(Debug)]
+    pub struct Pending<T> { marker: PhantomData<T> }
+    impl<T> Future for Pending<T> {
+        type Output = T;
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<T> { Poll::Pending }
+    }
+    pub fn pending<T>() -> Pending<T> { Pending { marker: PhantomData } }
+
+    pub struct PollFn<F> { f: F }
+    impl<T, F: FnMut(&mut Context<'_>) -> Poll<T>> Future for PollFn<F> {
+        type Output = T;
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> { (self.get_mut().f)(cx) }
+    }
+    pub fn poll_fn<T, F: FnMut(&mut Context<'_>) -> Poll<T>>(f: F) -> PollFn<F> { PollFn { f: f } }
+
+    // An async block or async fn body: a closure run as a coroutine the first time the future is polled.
+    pub struct AsyncBlock<T, F> { body: F, task: usize, marker: PhantomData<T> }
+    impl<T, F: FnOnce() -> T> Future for AsyncBlock<T, F> {
+        type Output = T;
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> { async_poll::<T, F>(self.get_mut(), cx) }
+    }
+    impl<T, F> Drop for AsyncBlock<T, F> {
+        fn drop(&mut self) { async_cancel(self.task); }
+    }
+    pub fn async_block<T, F: FnOnce() -> T>(body: F) -> AsyncBlock<T, F> {
+        AsyncBlock { body: body, task: 0, marker: PhantomData }
+    }
+    pub fn into_future<I: IntoFuture>(value: I) -> I::IntoFuture { value.into_future() }
+    pub fn await_future<F: Future>(future: F) -> F::Output {
+        let mut future = future;
+        loop {
+            match unsafe { Pin::new_unchecked(&mut future) }.poll(async_context()) {
+                Poll::Ready(value) => return value,
+                Poll::Pending => async_suspend(),
+            }
+        }
+    }
+    fn async_poll<T, F>(future: &mut AsyncBlock<T, F>, cx: &mut Context<'_>) -> Poll<T>;
+    fn async_context<'a>() -> &'a mut Context<'a>;
+    fn async_suspend();
+    fn async_cancel(task: usize);
+}
+
+pub mod task {
+    use crate::fmt;
+    use crate::sync::Arc;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum Poll<T> { Ready(T), Pending }
+    impl<T> Poll<T> {
+        pub fn map<U, F: FnOnce(T) -> U>(self, f: F) -> Poll<U> {
+            match self { Poll::Ready(t) => Poll::Ready(f(t)), Poll::Pending => Poll::Pending }
+        }
+        pub fn is_ready(&self) -> bool { match self { Poll::Ready(_) => true, Poll::Pending => false } }
+        pub fn is_pending(&self) -> bool { !self.is_ready() }
+    }
+    impl<T> From<T> for Poll<T> {
+        fn from(t: T) -> Poll<T> { Poll::Ready(t) }
+    }
+
+    pub trait Wake {
+        fn wake(self: Arc<Self>);
+        fn wake_by_ref(self: &Arc<Self>) { self.clone().wake(); }
+    }
+
+    pub struct Waker { inner: Option<Arc<dyn Wake>> }
+    static NOOP: Waker = Waker { inner: None };
+    impl Waker {
+        pub fn noop() -> &'static Waker { &NOOP }
+        pub fn wake(self) { if let Some(inner) = self.inner { inner.wake(); } }
+        pub fn wake_by_ref(&self) { if let Some(inner) = &self.inner { inner.wake_by_ref(); } }
+        pub fn will_wake(&self, other: &Waker) -> bool {
+            match (&self.inner, &other.inner) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        }
+    }
+    impl Clone for Waker {
+        fn clone(&self) -> Waker { Waker { inner: self.inner.clone() } }
+    }
+    impl fmt::Debug for Waker {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("Waker { .. }") }
+    }
+    impl<W: Wake + Send + Sync + 'static> From<Arc<W>> for Waker {
+        fn from(waker: Arc<W>) -> Waker { Waker { inner: Some(waker) } }
+    }
+
+    pub struct Context<'a> { waker: &'a Waker }
+    impl<'a> Context<'a> {
+        pub fn from_waker(waker: &'a Waker) -> Context<'a> { Context { waker: waker } }
+        pub fn waker(&self) -> &'a Waker { self.waker }
+    }
+    impl<'a> fmt::Debug for Context<'a> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("Context { waker: Waker { .. } }") }
     }
 }
 

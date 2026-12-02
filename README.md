@@ -52,12 +52,12 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - Immutable `'static` references in records, tuples, arrays, and supported generic values
 - Reference returns, lifetime elision, named lifetime bounds, and immutable `'static` references
 - Generic functions, structs, and enums with inferred and explicit type arguments, associated-type constraints, and argument-position `impl Trait`
-- Opaque owned return types in free functions and inherent methods with `-> impl Trait` and associated-type bindings
+- Opaque owned return types in free functions, inherent methods, and trait methods (each impl with its own type, defaults included) with `-> impl Trait` and associated-type bindings
 - Type aliases in type positions, including lifetime, type, and const parameters
 - Built-in trait bounds for copying, cloning, formatting, comparing, and constructing defaults
 - User-defined traits, supertraits, inherent and trait `impl` blocks, default methods, and associated items
 - Const generic parameters and fixed-size arrays with length inference, indexing, repeat literals, and patterns
-- Scalar `const fn` calls, inline const blocks, and conditional constant expressions
+- `const fn` evaluated at compile time with recursion, loops, mutable locals, early return, `match`, and struct, array, and tuple values, in const items, statics, array lengths, const generic arguments, and inline const blocks
 - Immutable scalar `static` items with shared borrows and macro-expanded initializers
 - Borrowed slices, array-to-slice coercion, range indexing, and patterns on dereferenced slices
 - `Vec<T>`, `vec!`, indexing, slice views, and basic vector mutation
@@ -99,6 +99,10 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - `mem::transmute` between same-sized plain types, rejected at compile time when the sizes differ
 - `extern "C"` and `unsafe extern "C"` blocks whose functions run from the C library through ctypes, with scalar, pointer, and C string arguments, plus `extern "C" fn` definitions and pointer types
 - `c"..."` C string literals
+- `async fn`, including methods, `async` and `async move` blocks, async closures, and `.await` on futures and `IntoFuture` values, with `await` outside an async body rejected
+- Lazy futures: an async body runs only when polled, suspends at an `.await` whose future is pending, and drops its live locals when an unfinished future is dropped
+- `async fn` in traits, with default bodies and per-impl overrides, called through generic bounds
+- Hand-written `Future` impls with `self: Pin<&mut Self>` receivers, `self: Arc<Self>` and `self: &Arc<Self>` receivers, and block_on loops and task-queue executors over `Pin<Box<dyn Future>>`
 
 ## What the standard library has
 
@@ -122,6 +126,7 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - `std::mem` layout queries that follow rustc's rules for primitives, arrays, tuples, reordered and `#[repr(C)]` structs, `#[repr(u8)]`-style enums, unions, and pointer niches, plus `MaybeUninit` and `ManuallyDrop`
 - `std::ffi` with the `c_int`-style aliases, `CString`, `CStr`, `NulError`, `OsString`, and `OsStr`, and `std::os::raw`
 - `std::net` with `TcpListener`, `TcpStream`, `UdpSocket`, `SocketAddr`, `IpAddr`, `Ipv4Addr`, and `Ipv6Addr` parsing and display, and `ToSocketAddrs` for strings and `(host, port)` pairs. Blocking socket calls let other threads run, so a server thread and a client on the main thread can talk
+- `std::future` (`Future`, `IntoFuture`, `ready`, `pending`, `poll_fn`), `std::pin` (`Pin`, `pin!`, `Box::pin`), and `std::task` (`Context`, `Poll`, `Waker` with `Waker::noop`, and `Wake` for `Arc` wakers)
 
 ## Match something
 
@@ -318,7 +323,7 @@ The move checker tracks record and tuple-struct fields separately and treats enu
 
 The borrow checker is strict where it can trace a reference and permissive where it cannot. References stored inside tuples, vectors, structs, and maps, references returned without a traceable input, references produced by closures, and the results of interior mutability like `RefCell::borrow_mut` are not tracked. Programs that rustc accepts run. Some programs that rustc rejects for those reasons also run.
 
-Generic bodies are checked against their declared trait bounds. Const parameters support integer widths, `bool`, and `char`. Dependent const expressions cover checked arithmetic and comparisons with structural matching, plus Rust's unit-array bound syntax. Recursion and mutation in constant evaluation remain open.
+Generic bodies are checked against their declared trait bounds. Const parameters support integer widths, `bool`, and `char`. Dependent const expressions cover checked arithmetic and comparisons with structural matching, plus Rust's unit-array bound syntax. Constant evaluation reports overflow, division by zero, out-of-bounds indexing, and panics as compile errors and stops runaway loops after 500,000 steps; `const fn` methods and enum values in constant contexts still run at first use.
 
 Trait objects support shared and mutable references, `Box`, and `Rc`. Generic associated types support type, const, and lifetime parameters. Higher-ranked equalities can tie a projected reference to its receiver's borrow. Trait specialization and inference for unconstrained lending projections remain open.
 
