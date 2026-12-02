@@ -54,6 +54,7 @@ pub mod intrinsics {
     pub fn range_inclusive_next<A>(range: &mut crate::ops::RangeInclusive<A>) -> Option<A>;
     pub fn range_from_next<A>(range: &mut crate::ops::RangeFrom<A>) -> Option<A>;
     pub fn range_nth<A>(range: &mut crate::ops::Range<A>, n: usize) -> Option<A>;
+    pub fn range_inclusive_nth<A>(range: &mut crate::ops::RangeInclusive<A>, n: usize) -> Option<A>;
     pub fn compare<T>(left: &T, right: &T) -> i32;
     pub fn parse_int<T>(text: &str) -> Result<T, crate::num::ParseIntError>;
     pub fn try_integer<S, T>(value: S) -> Result<T, crate::num::TryFromIntError>;
@@ -405,6 +406,7 @@ pub mod iter {
         fn into_iter(self) -> Self::IntoIter;
     }
 
+    #[derive(Clone)]
     pub struct StepBy<I> { iter: I, step: usize, first: bool }
     impl<I: Iterator> Iterator for StepBy<I> {
         type Item = I::Item;
@@ -427,6 +429,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Chain<A, B> { first: Option<A>, second: B }
     impl<A: Iterator, B: Iterator<Item = A::Item>> Iterator for Chain<A, B> {
         type Item = A::Item;
@@ -456,6 +459,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Zip<A, B> { a: A, b: B }
     impl<A: Iterator, B: Iterator> Iterator for Zip<A, B> {
         type Item = (A::Item, B::Item);
@@ -477,6 +481,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Map<I, F> { iter: I, f: F }
     impl<B, I: Iterator, F: FnMut(I::Item) -> B> Iterator for Map<I, F> {
         type Item = B;
@@ -489,6 +494,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Filter<I, P> { iter: I, predicate: P }
     impl<I: Iterator, P: FnMut(&I::Item) -> bool> Iterator for Filter<I, P> {
         type Item = I::Item;
@@ -501,6 +507,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct FilterMap<I, F> { iter: I, f: F }
     impl<B, I: Iterator, F: FnMut(I::Item) -> Option<B>> Iterator for FilterMap<I, F> {
         type Item = B;
@@ -513,6 +520,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Enumerate<I> { iter: I, count: usize }
     impl<I: Iterator> Iterator for Enumerate<I> {
         type Item = (usize, I::Item);
@@ -526,6 +534,9 @@ pub mod iter {
     }
 
     pub struct Peekable<I: Iterator> { iter: I, peeked: Option<Option<I::Item>> }
+    impl<I: Iterator + Clone> Clone for Peekable<I> where I::Item: Clone {
+        fn clone(&self) -> Self { Peekable { iter: self.iter.clone(), peeked: self.peeked.clone() } }
+    }
     impl<I: Iterator> Iterator for Peekable<I> {
         type Item = I::Item;
         fn size_hint(&self) -> (usize, Option<usize>) {
@@ -577,6 +588,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct SkipWhile<I, P> { iter: I, done: bool, predicate: P }
     impl<I: Iterator, P: FnMut(&I::Item) -> bool> Iterator for SkipWhile<I, P> {
         type Item = I::Item;
@@ -592,6 +604,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct TakeWhile<I, P> { iter: I, done: bool, predicate: P }
     impl<I: Iterator, P: FnMut(&I::Item) -> bool> Iterator for TakeWhile<I, P> {
         type Item = I::Item;
@@ -607,6 +620,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct MapWhile<I, P> { iter: I, done: bool, predicate: P }
     impl<B, I: Iterator, P: FnMut(I::Item) -> Option<B>> Iterator for MapWhile<I, P> {
         type Item = B;
@@ -622,6 +636,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Skip<I> { iter: I, n: usize }
     impl<I: Iterator> Iterator for Skip<I> {
         type Item = I::Item;
@@ -638,6 +653,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Take<I> { iter: I, n: usize }
     impl<I: Iterator> Iterator for Take<I> {
         type Item = I::Item;
@@ -658,6 +674,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Scan<I, St, F> { iter: I, f: F, state: St }
     impl<B, I: Iterator, St, F: FnMut(&mut St, I::Item) -> Option<B>> Iterator for Scan<I, St, F> {
         type Item = B;
@@ -669,6 +686,9 @@ pub mod iter {
     }
 
     pub struct FlatMap<I, U: IntoIterator, F> { iter: I, f: F, front: Option<U::IntoIter> }
+    impl<I: Clone, U: IntoIterator, F: Clone> Clone for FlatMap<I, U, F> where U::IntoIter: Clone {
+        fn clone(&self) -> Self { FlatMap { iter: self.iter.clone(), f: self.f.clone(), front: self.front.clone() } }
+    }
     impl<I: Iterator, U: IntoIterator, F: FnMut(I::Item) -> U> Iterator for FlatMap<I, U, F> {
         type Item = <U::IntoIter as Iterator>::Item;
         fn next(&mut self) -> Option<<U::IntoIter as Iterator>::Item> {
@@ -682,6 +702,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Lazy<T> { items: Vec<T> }
     impl<I: Iterator + ?Sized> Iterator for &mut I {
         type Item = I::Item;
@@ -702,6 +723,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Fuse<I> { iter: Option<I> }
     impl<I: Iterator> Iterator for Fuse<I> {
         type Item = I::Item;
@@ -721,6 +743,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Inspect<I, F> { iter: I, f: F }
     impl<I: Iterator, F: FnMut(&I::Item)> Iterator for Inspect<I, F> {
         type Item = I::Item;
@@ -734,6 +757,9 @@ pub mod iter {
 
     // Rev walks a DoubleEndedIterator from the back; other iterators are buffered on first use.
     pub struct Rev<I: Iterator> { iter: I, buffer: Option<Vec<I::Item>> }
+    impl<I: Iterator + Clone> Clone for Rev<I> where I::Item: Clone {
+        fn clone(&self) -> Self { Rev { iter: self.iter.clone(), buffer: self.buffer.clone() } }
+    }
     impl<I: Iterator> Iterator for Rev<I> {
         type Item = I::Item;
         fn next(&mut self) -> Option<I::Item> {
@@ -754,6 +780,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Empty<T> { items: Vec<T> }
     impl<T> Iterator for Empty<T> {
         type Item = T;
@@ -762,6 +789,7 @@ pub mod iter {
     }
     pub fn empty<T>() -> Empty<T> { Empty { items: Vec::new() } }
 
+    #[derive(Clone)]
     pub struct Once<T> { item: Option<T> }
     impl<T> Iterator for Once<T> {
         type Item = T;
@@ -773,6 +801,7 @@ pub mod iter {
     }
     pub fn once<T>(value: T) -> Once<T> { Once { item: Some(value) } }
 
+    #[derive(Clone)]
     pub struct Repeat<T> { item: T }
     impl<T: Clone> Iterator for Repeat<T> {
         type Item = T;
@@ -783,6 +812,7 @@ pub mod iter {
 
     pub fn repeat_n<T: Clone>(value: T, count: usize) -> Take<Repeat<T>> { repeat(value).take(count) }
 
+    #[derive(Clone)]
     pub struct FromFn<F> { f: F }
     impl<T, F: FnMut() -> Option<T>> Iterator for FromFn<F> {
         type Item = T;
@@ -790,6 +820,7 @@ pub mod iter {
     }
     pub fn from_fn<T, F: FnMut() -> Option<T>>(f: F) -> FromFn<F> { FromFn { f: f } }
 
+    #[derive(Clone)]
     pub struct Successors<T, F> { next: Option<T>, f: F }
     impl<T, F: FnMut(&T) -> Option<T>> Iterator for Successors<T, F> {
         type Item = T;
@@ -806,6 +837,7 @@ pub mod iter {
         Successors { next: first, f: succ }
     }
 
+    #[derive(Clone)]
     pub struct RepeatWith<F> { f: F }
     impl<T, F: FnMut() -> T> Iterator for RepeatWith<F> {
         type Item = T;
@@ -1813,6 +1845,11 @@ pub mod fmt {
         }
     }
 
+    impl Write for Formatter {
+        fn write_str(&mut self, s: &str) -> Result { Formatter::write_str(self, s) }
+        fn write_char(&mut self, c: char) -> Result { Formatter::write_char(self, c) }
+    }
+
     // What format_args! builds: the formatted text, written verbatim by both Display and Debug.
     #[derive(Clone)]
     pub struct Arguments<'a> { text: String, life: crate::marker::PhantomData<&'a str> }
@@ -1980,6 +2017,7 @@ pub mod ops {
             (n, Some(n))
         }
         fn next(&mut self) -> Option<A> { crate::intrinsics::range_inclusive_next(self) }
+        fn nth(&mut self, n: usize) -> Option<A> { crate::intrinsics::range_inclusive_nth(self, n) }
     }
     impl<A: Copy> Iterator for RangeFrom<A> {
         type Item = A;
@@ -2396,8 +2434,8 @@ pub mod char {
         pub fn to_ascii_lowercase(&self) -> char;
         pub fn make_ascii_uppercase(&mut self);
         pub fn make_ascii_lowercase(&mut self);
-        pub fn to_uppercase(self) -> crate::iter::Lazy<char>;
-        pub fn to_lowercase(self) -> crate::iter::Lazy<char>;
+        pub fn to_uppercase(self) -> ToUppercase { ToUppercase(char_case_mapping(self, true)) }
+        pub fn to_lowercase(self) -> ToLowercase { ToLowercase(char_case_mapping(self, false)) }
         pub fn eq_ignore_ascii_case(&self, other: &char) -> bool;
         pub fn len_utf8(self) -> usize;
         pub fn from_u32(i: u32) -> Option<char>;
@@ -2432,6 +2470,29 @@ pub mod char {
         }
     }
     impl crate::convert::From<char> for u128 { fn from(value: char) -> u128 { value as u128 } }
+    fn char_case_mapping(c: char, upper: bool) -> crate::iter::Lazy<char>;
+    macro_rules! case_mapping {
+        ($($name:ident)*) => {$(
+            #[derive(Clone)]
+            pub struct $name(crate::iter::Lazy<char>);
+            impl Iterator for $name {
+                type Item = char;
+                fn size_hint(&self) -> (usize, Option<usize>) { let n = self.0.len(); (n, Some(n)) }
+                fn next(&mut self) -> Option<char> { self.0.next() }
+            }
+            impl DoubleEndedIterator for $name {
+                fn next_back(&mut self) -> Option<char> { self.0.next_back() }
+            }
+            impl ExactSizeIterator for $name {}
+            impl crate::fmt::Display for $name {
+                fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+                    for c in self.0.clone() { write!(f, "{}", c)?; }
+                    Ok(())
+                }
+            }
+        )*};
+    }
+    case_mapping!(ToUppercase ToLowercase);
     pub fn from_u32(i: u32) -> Option<char> { char::from_u32(i) }
     pub fn from_digit(num: u32, radix: u32) -> Option<char> { char::from_digit(num, radix) }
 
@@ -3065,6 +3126,9 @@ pub mod collections {
     }
     impl<T: Ord> From<Vec<T>> for BinaryHeap<T> {
         fn from(items: Vec<T>) -> BinaryHeap<T> { BinaryHeap::from_vec(items) }
+    }
+    impl<T: Ord, const N: usize> From<[T; N]> for BinaryHeap<T> {
+        fn from(items: [T; N]) -> BinaryHeap<T> { BinaryHeap::from_vec(Vec::from(items)) }
     }
     impl<T> IntoIterator for BinaryHeap<T> {
         type Item = T;

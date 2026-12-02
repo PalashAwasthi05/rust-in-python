@@ -1362,8 +1362,8 @@ BUILTIN_OPERATORS.update({MODULE_SEPARATOR.join(("std", "ops", trait + "Assign")
 BUILTIN_METHOD_ARITIES = {name: 1 for name in (
     "is_some", "is_none", "is_ok", "is_err", "unwrap", "len", "is_empty", "to_string", "to_owned", "clone",
     "abs", "sqrt", "is_nan", "is_finite", "chars", "bytes", "iter", "into_iter", "trim", "to_uppercase",
-    "to_lowercase", "as_str", "pop")}
-BUILTIN_METHOD_ARITIES.update({"expect": 2, "unwrap_or": 2, "push": 2, "push_str": 2, "contains": 2})
+    "to_lowercase", "as_str", "as_mut_str", "as_slice", "as_mut_slice", "clear", "pop")}
+BUILTIN_METHOD_ARITIES.update({"expect": 2, "unwrap_or": 2, "push": 2, "push_str": 2, "contains": 2, "truncate": 2})
 PRELUDE_OWNERS = {MODULE_SEPARATOR.join(parts) for parts in (
     ("core", "option", "Option"), ("core", "result", "Result"), ("alloc", "vec", "Vec"), ("alloc", "string", "String"),
     ("alloc", "boxed", "Box"))}
@@ -9717,7 +9717,10 @@ class Checker:
                 raise token.error("? requires a function returning the same enum family")
             if actual.name == RESULT:
                 source, target = self.resolve(actual.arguments[1]), self.resolve(enclosing.arguments[1])
-                if isinstance(source, TypeVariable) or isinstance(target, TypeVariable) or source == target:
+                # `s.parse()?` whose parsed type is still being inferred leaves the error type open until then.
+                pending = isinstance(source, AssociatedType) and isinstance(self.resolve(source.owner), TypeVariable)
+                if not pending and (isinstance(source, TypeVariable) or isinstance(target, TypeVariable)
+                                    or source == target):
                     self.require(source, target, token)
                 else:
                     self.error_conversions.append((source, target, token, expr))
@@ -11694,6 +11697,13 @@ class Checker:
                    for method in [trait.methods[name]]}
         if len(arities) == 1:
             return arities.pop()
+        if owner in self.program.types:
+            # A blanket impl's method named through an implementing type, like `Celsius::to_string`.
+            arities = {len(trait.methods[name].params) for trait in self.program.traits.values()
+                       if name in trait.methods and not trait.methods[name].associated_const
+                       and self.implements(owner, trait.name.text)}
+            if len(arities) == 1:
+                return arities.pop()
         if owner in self.parameters:
             for bound in self.program.trait_closure(self.parameters[owner].bounds):
                 trait = self.program.traits.get(bound)
@@ -17009,6 +17019,23 @@ def rust_range_inclusive_next(interpreter, result, address):
 
 
 @intrinsic
+def rust_range_inclusive_nth(interpreter, result, address, n):
+    value = address.read()
+    start, end, exhausted = value.fields
+    if isinstance(start, Character):
+        for _ in range(n):
+            rust_range_inclusive_next(interpreter, result, address)
+        return rust_range_inclusive_next(interpreter, result, address)
+    if exhausted or start > end:
+        return option(interpreter, result)
+    if start + n >= end:
+        address.write(Value(value.constructor, (end, end, True)))
+        return option(interpreter, result, end) if start + n == end else option(interpreter, result)
+    address.write(Value(value.constructor, (start + n + 1, end, False)))
+    return option(interpreter, result, start + n)
+
+
+@intrinsic
 def rust_range_from_next(interpreter, result, address):
     value = address.read()
     start, = value.fields
@@ -17419,18 +17446,17 @@ ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 @intrinsic
 def method_to_uppercase(interpreter, result, text):
-    value = text_of(text)
-    if isinstance(value, Character):
-        return lazy(map(Character, value.upper()))
-    return value.upper()
+    return text_of(text).upper()
 
 
 @intrinsic
 def method_to_lowercase(interpreter, result, text):
-    value = text_of(text)
-    if isinstance(value, Character):
-        return lazy(map(Character, value.lower()))
-    return value.lower()
+    return text_of(text).lower()
+
+
+@intrinsic
+def rust_char_case_mapping(interpreter, result, character, upper):
+    return lazy(map(Character, character.upper() if upper else character.lower()))
 
 
 @intrinsic
