@@ -1,0 +1,17 @@
+101
+Stats { count: 5, sum: 468, max: 250 } mean=Some(93.6)
+None
+checksum 69
+checksum 162
+5! = 120
+10! = 3628800
+12! = 479001600
+None
+(0, true)
+Some(-32767)
+at 0: count=0 sum=0
+at 50: count=50 sum=147
+at 100: count=100 sum=295
+at 150: count=150 sum=444
+at 200: count=200 sum=594
+at 250: count=250 sum=745

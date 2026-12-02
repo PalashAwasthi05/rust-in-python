@@ -1,0 +1,29 @@
+0
+intermediate sums [187, 157, 154, 177]
+Final sum result: 675
+[0, 1, 2]
+after all senders dropped: Err(RecvError)
+./a/b/c/package.tgz Some("tgz") Some("package") Some("./a/b/c")
+[".", "a", "b", "c", "package.tgz"]
+true true Ok("lib/libfoo.so.1")
+["/usr/local/lib/libfoo.so.1", "/usr/local/lib", "/usr/local", "/usr", "/"]
+"notes/today.md" notes/today.txt
+hello.txt contains:
+Hello, world!
+Second line
+third line 3
+appended
+
+  1: Hello, world!
+  2: Second line
+  3: third line 3
+  4: appended
+couldn't open missing.txt: No such file or directory (os error 2) (NotFound)
+sub contains ["a.txt", "b.txt"]
+size of a.txt = 48
+b exists false c exists true
+cleaned up: true
+add 5
+error: bad number "x5": invalid digit found in string
+error: usage: prog <cmd> <n> (got 0 args)
+error: usage: prog <cmd> <n> (got 3 args)

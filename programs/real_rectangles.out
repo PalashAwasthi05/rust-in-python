@@ -1,0 +1,27 @@
+0
+rect1 is Rectangle { width: 60, height: 50 }
+rect1 is Rectangle {
+    width: 60,
+    height: 50,
+}
+area 3000 perimeter 220
+tuple area 1500
+The rectangle has a nonzero width; it is 60
+Can rect1 hold rect2? true
+Can rect1 hold rect3? false
+Rectangle { width: 21, height: 21 } area=441
+   1x1         1
+  10x40      400
+  21x21      441
+  60x45     2700
+  60x50     3000
+[
+    60,
+    60,
+    21,
+    10,
+    1,
+], sorted in true operations
+biggest perimeter: Rectangle { width: 60, height: 50 }
+[(0, 2), (0, 3), (0, 4), (1, 2), (1, 3), (1, 4), (2, 4), (3, 4)]
+true

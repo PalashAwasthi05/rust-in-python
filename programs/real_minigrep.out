@@ -1,0 +1,28 @@
+0
+--- Some("to") ignore_case=false
+Are you nobody, too?
+How dreary to be somebody!
+(2 matches in Some(true))
+--- Some("to") ignore_case=true
+Are you nobody, too?
+How dreary to be somebody!
+To tell your name the livelong day
+To an admiring bog!
+(4 matches in Some(true))
+--- Some("body") ignore_case=false
+I'm nobody! Who are you?
+Are you nobody, too?
+How dreary to be somebody!
+(3 matches in Some(true))
+--- Some("FROG") ignore_case=true
+How public, like a frog
+(1 matches in Some(true))
+--- Some("zebra") ignore_case=true
+(0 matches in Some(true))
+--- None ignore_case=false
+Problem parsing arguments: Didn't get a query string
+--- Some("x") ignore_case=false
+Problem parsing arguments: Didn't get a file path
+--- Some("x") ignore_case=false
+Application error: No such file or directory (os error 2)
+exists after cleanup: false

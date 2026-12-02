@@ -1,0 +1,13 @@
+12
+[1, 2, 3]: Clean (code 0)
+  report == SUCCESS? true
+[5, 5000, 7000]: Warnings(2) (code 12)
+  report == SUCCESS? false
+[-1, 4, -9]: failed (code 4)
+  1. item 0 is negative (-1)
+  2. item 2 is negative (-9)
+[]: Clean (code 0)
+  report == SUCCESS? true
+worst code 12
+drop inner
+exiting with 12

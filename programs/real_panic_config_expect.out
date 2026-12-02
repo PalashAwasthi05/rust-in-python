@@ -1,0 +1,4 @@
+101
+Settings { threads: 8, name: "fast", ratio: 0.75 }
+Settings { threads: 1, name: "spaced", ratio: 0.001 }
+parsing bad config...

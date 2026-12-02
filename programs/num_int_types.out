@@ -34,7 +34,7 @@ true
 Greater
 true
 Ok(255)
-Err("out of range integral type conversion attempted")
+Err("number too small to fit in target type")
 70000
 -5
 7
