@@ -1,0 +1,6 @@
+0
+i32 vec of describable bytes strings
+Ok(42)
+wrapped: number too large to fit in target type
+wrapped: invalid digit found in string
+(7, 8)

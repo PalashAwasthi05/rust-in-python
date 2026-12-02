@@ -3881,6 +3881,10 @@ def overlapping_types(first, second):
         return len(first.elements) == len(second.elements) and all(
             overlapping_types(a, b) for a, b in zip(first.elements, second.elements)
         )
+    if isinstance(first, ReferenceType) and isinstance(second, ReferenceType):
+        return first.mutable == second.mutable and overlapping_types(first.inner, second.inner)
+    if isinstance(first, SliceType) and isinstance(second, SliceType):
+        return overlapping_types(first.element, second.element)
     return first == second
 
 
@@ -8409,6 +8413,8 @@ class Checker:
         self.trait_obligations = []
         self.pending_selections = []
         self.error_conversions = []
+        self.constant_bindings = {}
+        self.constant_names = {}
         self.mutable_places = set()
         self.deref_sources = {}
         self.pretyped = {}
@@ -8634,9 +8640,42 @@ class Checker:
             declaration = self.program.types.get(name) if isinstance(name, str) else None
             return declaration is not None and declaration[0].module[:1] != STD_ROOT
 
-        verdicts = [local(kind) for kind in (impl.target, *impl.trait_arguments)]
-        # Impls over bare type parameters are left alone rather than risk rejecting valid blanket impls.
-        return None not in verdicts and not any(verdicts)
+        for kind in (impl.target, *impl.trait_arguments):
+            verdict = local(kind)
+            if verdict:
+                return None
+            if verdict is None:
+                while isinstance(kind, ReferenceType) or is_box(kind):
+                    kind = kind.inner if isinstance(kind, ReferenceType) else kind.arguments[0]
+                return (f"type parameter `{kind}` must be used as an argument to some local type "
+                        f"(e.g., `MyStruct<{kind}>`)")
+        return "only traits defined in the current crate can be implemented for types defined outside of the crate"
+
+    def disjoint_by_bounds(self, general, specific):
+        '''Whether 'impl<X: Local> T for Vec<X>' cannot cover 'impl T for Vec<String>': the concrete type fails a
+        bound that no other crate can add, because the bound's trait or the type is local.'''
+        found = {}
+        templates = (general.target, *self.program.trait_arguments(general.trait, general.trait_arguments,
+                                                                   general.target))
+        actuals = (specific.target, *self.program.trait_arguments(specific.trait, specific.trait_arguments,
+                                                                  specific.target))
+        if not all(template is None or actual is None or match_types(template, actual, general.parameters, found)
+                   for template, actual in zip(templates, actuals)):
+            return False
+        for parameter, value in found.items():
+            if not isinstance(parameter, TypeParameter) or any(
+                    isinstance(part, TypeParameter) for part in type_leaves(value)):
+                continue
+            name = value.name if isinstance(value, AppliedType) else value
+            declaration = self.program.types.get(name) if isinstance(name, str) else None
+            local_type = declaration is not None and declaration[0].module[:1] != STD_ROOT
+            for bound in parameter.bounds:
+                definition = self.program.traits.get(bound)
+                local_trait = definition is not None and definition.name.module[:1] != STD_ROOT
+                if (local_trait or local_type) and bound not in {"?Sized", "Sized"} and not self.program.implements(
+                        value, bound):
+                    return True
+        return False
 
     def check_implementations(self):
         for trait in self.program.traits.values():
@@ -8671,9 +8710,8 @@ class Checker:
                 name = owner.name if isinstance(owner, AppliedType) else owner
                 if name in {OPTION, RESULT} or name not in self.program.types:
                     raise impl.token.error("Termination can only be implemented for a type defined in this crate")
-            if impl.trait is not None and impl.token.module[:1] != STD_ROOT and self.orphan(impl):
-                raise impl.token.error("only traits defined in the current crate can be implemented for types "
-                                       "defined outside of the crate")
+            if impl.trait is not None and impl.token.module[:1] != STD_ROOT and (message := self.orphan(impl)):
+                raise impl.token.error(message)
             target_parameters = set(self.type_parts(impl.target))
             for argument in impl.trait_arguments:
                 target_parameters.update(type_leaves(argument))
@@ -8693,7 +8731,9 @@ class Checker:
                         overlapping_types(first, second) for first, second in zip(
                             self.program.trait_arguments(impl.trait, previous.trait_arguments, previous.target),
                             self.program.trait_arguments(impl.trait, impl.trait_arguments, impl.target))):
-                    if impl.trait or previous.methods.keys() & impl.methods.keys():
+                    if (impl.trait or previous.methods.keys() & impl.methods.keys()) and not any(
+                            self.disjoint_by_bounds(general, specific) for general, specific in ((previous, impl),
+                                                                                                (impl, previous))):
                         raise impl.token.error("conflicting implementations")
             if impl.trait is None or impl.trait in {"Send", "Sync"} and not impl.methods:
                 continue
@@ -9130,6 +9170,10 @@ class Checker:
             if not literal and (isinstance(annotation, TypeVariable) or trait in TRAIT_MODULES or not any(
                     isinstance(part, TypeVariable) for part in type_leaves(annotation))):
                 continue
+            if isinstance(annotation, TypeVariable) and self.builtin_trait_arguments("i32", trait, ()):
+                # Every integer type has the built-in impl too, so an extra impl like 'Mul<Duration> for u32'
+                # leaves the literal ambiguous until it falls back to i32, as in rustc.
+                continue
             impls = [impl for impl in self.program.impls if impl.trait == trait
                      and may_match_types(impl.target, annotation, impl.parameters)]
             if len(impls) != 1 or literal and any(isinstance(part, TypeParameter) for part in type_leaves(impls[0].target)):
@@ -9256,7 +9300,10 @@ class Checker:
             source, target = self.resolve(source), self.resolve(target)
             if source == target:
                 continue
-            if self.program.implementation(target, CONVERT_FROM, arguments_wanted=(source,)) is None:
+            if self.program.implementation(target, CONVERT_FROM, arguments_wanted=(source,)) is None and not (
+                    isinstance(target, TypeParameter) and any(
+                        binding.item == ARGS_ITEM and binding.bound == CONVERT_FROM and expected == TupleType((source,))
+                        for binding, expected in target.associated_bindings.items())):
                 raise token.error(f"? cannot convert {source} into {target}")
             self.program.try_conversions[id(expr)] = (source, target)
         for receiver, trait, arguments, token in self.trait_obligations:
@@ -9305,6 +9352,10 @@ class Checker:
             return None
         if expr.kind == "literal" and type(expr.args[1]) is int:
             return expr.args[1]
+        if expr.kind == "name" and id(expr) in self.constant_names:
+            return self.constant_integer(self.constant_names[id(expr)])
+        if expr.kind == "name" and expr.token.text in {f"{annotation}::MIN", f"{annotation}::MAX"}:
+            return INTEGER_BOUNDS[annotation][expr.token.text.endswith("MAX")] - expr.token.text.endswith("MAX")
         if expr.kind == "unary" and expr.token.text == "-":
             value = self.constant_integer(expr.args[0])
             return None if value is None else -value
@@ -9331,18 +9382,25 @@ class Checker:
                     raise expr.token.error("this operation will panic at runtime: index out of bounds: "
                                            f"the length is {length.value} but the index is {index}")
                 continue
-            if expr.kind != "binary":
-                continue
             annotation = self.program.expr_types.get(id(expr))
-            if annotation not in INTEGER_TYPES:
+            if expr.kind == "unary" and annotation in INTEGER_TYPES and "arithmetic_overflow" not in ALLOWED_LINTS:
+                if self.constant_integer(expr.args[0]) == INTEGER_BOUNDS[annotation][0]:
+                    raise expr.token.error(f"this arithmetic operation will overflow: attempt to negate "
+                                           f"`{annotation}::MIN`, which would overflow")
+                continue
+            if expr.kind != "binary" or annotation not in INTEGER_TYPES:
                 continue
             right = self.constant_integer(expr.args[1])
             if right is None:
                 continue
             if word in {"/", "%"}:
+                action = "divide" if word == "/" else "calculate the remainder of"
                 if right == 0 and "unconditional_panic" not in ALLOWED_LINTS:
-                    action = "divide" if word == "/" else "calculate the remainder of"
                     raise expr.token.error(f"this operation will panic at runtime: attempt to {action} by zero")
+                if (right == -1 and self.constant_integer(expr.args[0]) == INTEGER_BOUNDS[annotation][0]
+                        and "unconditional_panic" not in ALLOWED_LINTS):
+                    raise expr.token.error(f"this operation will panic at runtime: attempt to {action} "
+                                           f"`{annotation}::MIN` by -1, which would overflow")
                 continue
             if "arithmetic_overflow" in ALLOWED_LINTS:
                 continue
@@ -10649,6 +10707,8 @@ class Checker:
                     return self.constant_type(expr, scope, expected)
             binding = self.local_binding(scope, token)
             if binding is not None:
+                if id(binding) in self.constant_bindings:
+                    self.constant_names[id(expr)] = self.constant_bindings[id(binding)][1]
                 captures = CaptureContext.of_capture(scope, token)
                 if captures is not None:
                     captures.uses[token.key] = captures.uses.get(token.key, 0) + 1
@@ -10831,6 +10891,8 @@ class Checker:
                 if parameter and (name in scope.bindings or name in scope.parent.bindings):
                     raise token.error(f"duplicate parameter {token.binding(name).text!r}")
                 scope.bindings[name] = Binding(kind, mutable)
+                if source.kind == "bind" and not mutable and value is not None and not parameter:
+                    self.constant_bindings[id(scope.bindings[name])] = (scope.bindings[name], value)
             return NEVER if actual == NEVER else "()"
         if kind == "discard":
             value, requires_unit = args
@@ -10909,6 +10971,8 @@ class Checker:
             if actual in INTEGER_TYPES:
                 if token.text == "-" and INTEGER_BOUNDS[actual][0] == 0:
                     raise token.error(f"cannot negate {actual} with '-'")
+                if token.text == "-" and token.source_file != "<std>":
+                    self.constant_lints.append((expr, None))
                 return actual
             if isinstance(actual, TypeVariable):
                 self.unary_operands.append((actual, token))
@@ -11618,8 +11682,8 @@ class Checker:
             representative = "f64" if base.float_literal else "i32"
             if not any(name in trait.methods and self.implements(representative, trait_name)
                        for trait_name, trait in self.program.traits.items()):
-                self.require(base, representative, expr.token)
-                base = representative
+                kind = "float" if base.float_literal else "integer"
+                raise expr.token.error(f"can't call method `{name}` on ambiguous numeric type `{{{kind}}}`")
         if base in FLOAT_TYPES and name in {*FLOAT_PREDICATES, "abs", "sqrt"} and not rest and expr.type_arguments is None:
             if isinstance(actual, ReferenceType):
                 original = Expr("deref", original.token, (original, False))
@@ -12312,9 +12376,14 @@ class Checker:
                     continue
                 found = {}
                 declared = self.program.trait_arguments(trait, impl.trait_arguments, impl.target)
-                if loose_match(impl.target, receiver, impl.parameters, found) and all(
-                        template is None or loose_match(template, argument, impl.parameters, found)
-                        for template, argument in zip(declared, arguments)):
+                if all(template is None or loose_match(template, argument, impl.parameters, found)
+                       for template, argument in zip(declared, arguments)) and loose_match(
+                        impl.target, receiver, impl.parameters, found) and not any(
+                        (isinstance(value, (SliceType, DynType)) or value == "str") and "?Sized" not in parameter.bounds
+                        or not any(isinstance(part, TypeVariable) for part in type_leaves(value))
+                        and not all(self.implements(value, bound) for bound in parameter.bounds if bound != "?Sized")
+                        for parameter, value in found.items() if isinstance(parameter, TypeParameter)
+                        and not parameter.const_type):
                     matches.append((impl, declared))
             if len(matches) != 1:
                 self.pending_selections.append(entry)
@@ -12754,16 +12823,19 @@ class Checker:
     def literal_compare(self, left, right, trait, token):
         """`price == 499` with `impl PartialEq<i64> for Cents`: the literal takes the one numeric type compared with."""
         left, right = self.resolve(left), self.resolve(right)
-        if (not isinstance(right, TypeVariable) or not (right.integer_literal or right.float_literal)
-                or isinstance(left, TypeVariable) or left in PRIMITIVES):
+        flipped = isinstance(left, TypeVariable) and not isinstance(right, TypeVariable)
+        literal, other = (left, right) if flipped else (right, left)
+        if (not isinstance(literal, TypeVariable) or not (literal.integer_literal or literal.float_literal)
+                or isinstance(other, TypeVariable) or other in PRIMITIVES):
             return
-        if not isinstance(left, (str, AppliedType)) or self.program.layout(left) is None:
+        if not isinstance(other, (str, AppliedType)) or self.program.layout(other) is None:
             return
-        numbers = FLOAT_TYPES if right.float_literal else INTEGER_TYPES
+        numbers = FLOAT_TYPES if literal.float_literal else INTEGER_TYPES
         matches = [kind for kind in numbers
-                   if self.program.implementation(left, trait, arguments_wanted=(kind,)) is not None]
+                   if (self.program.implementation(kind, trait, arguments_wanted=(other,)) if flipped
+                       else self.program.implementation(other, trait, arguments_wanted=(kind,))) is not None]
         if len(matches) == 1:
-            self.require(right, matches[0], token)
+            self.require(literal, matches[0], token)
 
     def binary_type(self, token, left, right):
         word = token.text
