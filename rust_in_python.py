@@ -14,7 +14,7 @@ References in aggregates and the standard library are outside its scope.
 from __future__ import annotations
 
 import argparse
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass, field, fields as dataclass_fields
 from dataclasses import replace as dataclass_replace
 from decimal import Decimal
@@ -15441,6 +15441,9 @@ class Interpreter:
         self.type_arguments = {}
         self.statics = {name: Binding(value.value, False) for name, value in program.statics.items()}
         self.green_scheduler = None
+        self.evaluators = defaultdict(lambda: self.eval_uncommon, {
+            kind: getattr(self, name) for kind, name in COMMON_EVAL_KINDS.items()})
+        self.evaluators.update(dict.fromkeys(UNCOMMON_EVAL_KINDS, self.eval_uncommon))
         # Set by the first foreign call: () when C writes straight to the real standard output, else the temporary
         # file standing in for file descriptor 1, the saved descriptor, and how much of the file was read.
         self.foreign_output = None
@@ -16846,480 +16849,554 @@ class Interpreter:
         return self.eval(expr, scope, True)
 
     def eval(self, expr, scope, uncommon_done=False):
+        if uncommon_done:
+            if expr.kind not in COMMON_EVAL_KINDS:
+                raise AssertionError(expr.kind)
+            return getattr(self, COMMON_EVAL_KINDS[expr.kind])(expr, scope)
+        return self.evaluators[expr.kind](expr, scope)
+
+    def eval_literal(self, expr, scope):
+        kind, args = expr.kind, expr.args
+        if is_str_reference(args[0]):
+            return Address(Binding(args[1], False))
+        if args[0] in FLOAT_TYPES:
+            return rounded_float(args[1], self.program.expr_types[id(expr)])
+        value = args[1]
+        if type(value) is int:
+            kind = self.program.expr_types.get(id(expr))
+            if kind in INTEGER_BOUNDS and not INTEGER_BOUNDS[kind][0] <= value < INTEGER_BOUNDS[kind][1]:
+                # Only reachable under #![allow(overflowing_literals)]: the literal wraps.
+                value = truncate_integer(value, kind)
+        return value
+
+    def eval_byte_string(self, expr, scope):
+        args = expr.args
+        return Address(Binding(ArrayValue(args), False))
+
+    def eval_const_value(self, expr, scope):
+        args = expr.args
+        return substitute(args[0], self.type_arguments).value
+
+    def eval_static_item(self, expr, scope):
+        token = expr.token
+        return self.statics[token.text].value
+
+    def eval_lazy_const(self, expr, scope):
+        token = expr.token
+        return self.call(f"@lazy:{token.text}", ())
+
+    def eval_lazy_static(self, expr, scope):
+        token = expr.token
+        return self.lazy_static(token.text).value
+
+    def eval_string(self, expr, scope):
+        args = expr.args
+        return display(self.eval(args[0], scope), False) if args else ""
+
+    def eval_to_string(self, expr, scope):
+        args = expr.args
+        return display(self.eval(args[0], scope), False)
+
+    def eval_float_method(self, expr, scope):
+        token, args = expr.token, expr.args
+        value = self.eval(args[0], scope)
+        if token.text in FLOAT_PREDICATES:
+            return FLOAT_PREDICATES[token.text](value)
+        result = abs(value) if token.text == "abs" else math.nan if value < 0 else math.sqrt(value)
+        return rounded_float(result, self.program.expr_types[id(expr)])
+
+    def eval_array(self, expr, scope):
+        args = expr.args
+        return ArrayValue(tuple(self.eval(item, scope) for item in args))
+
+    def eval_tuple(self, expr, scope):
+        kind, args = expr.kind, expr.args
+        fields = tuple(self.eval(item, scope) for item in args)
+        kind = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
+        return Value(self.program.layout(kind)[1][0], fields)
+
+    def eval_array_repeat(self, expr, scope):
         kind, token, args = expr.kind, expr.token, expr.args
-        if kind in UNCOMMON_EVAL_KINDS and not uncommon_done:
-            return self.eval_uncommon(expr, scope)
-        if kind == "literal":
-            if is_str_reference(args[0]):
-                return Address(Binding(args[1], False))
-            if args[0] in FLOAT_TYPES:
-                return rounded_float(args[1], self.program.expr_types[id(expr)])
-            value = args[1]
-            if type(value) is int:
-                kind = self.program.expr_types.get(id(expr))
-                if kind in INTEGER_BOUNDS and not INTEGER_BOUNDS[kind][0] <= value < INTEGER_BOUNDS[kind][1]:
-                    # Only reachable under #![allow(overflowing_literals)]: the literal wraps.
-                    value = truncate_integer(value, kind)
-            return value
-        if kind == "byte_string":
-            return Address(Binding(ArrayValue(args), False))
-        if kind == "const_value":
-            return substitute(args[0], self.type_arguments).value
-        if kind == "static_item":
-            return self.statics[token.text].value
-        if kind == "lazy_const":
-            return self.call(f"@lazy:{token.text}", ())
-        if kind == "lazy_static":
-            return self.lazy_static(token.text).value
-        if kind == "string":
-            return display(self.eval(args[0], scope), False) if args else ""
-        if kind == "to_string":
-            return display(self.eval(args[0], scope), False)
-        if kind == "float_method":
-            value = self.eval(args[0], scope)
-            if token.text in FLOAT_PREDICATES:
-                return FLOAT_PREDICATES[token.text](value)
-            result = abs(value) if token.text == "abs" else math.nan if value < 0 else math.sqrt(value)
-            return rounded_float(result, self.program.expr_types[id(expr)])
-        if kind in {"array", "vector"}:
-            return ArrayValue(tuple(self.eval(item, scope) for item in args))
-        if kind == "tuple":
-            fields = tuple(self.eval(item, scope) for item in args)
-            kind = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
-            return Value(self.program.layout(kind)[1][0], fields)
-        if kind in {"array_repeat", "vector_repeat"}:
-            value, length = args
-            item = self.eval(value, scope)
-            count = self.eval(length, scope) if kind == "vector_repeat" else substitute(length, self.type_arguments).value
-            if count > 1_000_000:
-                raise token.error("array exceeds interpreter allocation limit")
-            return ArrayValue((item,) * count)
-        if kind in {"index", "range_index"}:
-            try:
-                return self.address(expr, scope).read()
-            except RustPanic as panic:
-                self.relocate_panic(panic, self.index_location(expr))
-                raise
-        if kind in {"length", "is_empty"}:
-            root = self.address(args[0], scope)
-            if isinstance(root, SliceAddress):
-                length = root.length
-            else:
-                value = root.read()
-                length = len(value.encode("utf-8")) if isinstance(value, str) else len(value.items)
-            return length if kind == "length" else length == 0
-        if kind == "default":
-            annotation = self.program.expr_types[id(expr)]
-            return self.default_value(self.program.normalize(substitute(annotation, self.type_arguments)))
-        if kind == "group":
-            return self.eval(args[0], scope)
-        if kind == "borrow":
-            return self.address(args[0], scope)
-        if kind == "deref":
-            return self.eval(args[0], scope).read()
-        if kind == "clone":
-            return self.clone_value(self.eval(args[0], scope))
-        if kind == "name":
-            ctor = self.program.constructors.get(token.text)
-            if ctor and ctor.style == "unit":
-                return Value(self.runtime_constructor(expr, ctor), ())
-            binding = scope.find(token)
-            if id(expr) in self.program.moves:
-                binding.moved = True
-            return binding.value
-        if kind == "field":
-            value, name = args
-            if id(expr) in self.program.moves:
-                root = place_root(expr)
-                if root.kind == "name":
-                    if self.track_drops:
-                        place = self.address(expr, scope)
-                        if isinstance(place, Address) and isinstance(place.binding, Binding) and place.fields:
-                            moved = place.read()
-                            place.write(MOVED_OUT)
-                            return moved
-                    scope.find(root.token).moved = True
-            if self.track_drops:
-                path, root = [name], ungroup(value)
-                while root.kind == "field":
-                    path.append(root.args[1])
-                    root = ungroup(root.args[0])
-                if root.kind not in PLACE_ROOTS:
-                    # A field read from a temporary aggregate: the rest of it drops at the end of the statement.
-                    path.reverse()
-                    aggregate = item = self.eval(root, scope)
-                    for step in path:
-                        item = item.fields[item.constructor.index(step)]
-                    if self.has_drop_glue(aggregate):
-                        if self.has_drop_glue(item):
-                            aggregate = aggregate.replace(tuple(path), MOVED_OUT)
-                        self.temporaries.append(Binding(aggregate, False))
-                    return item
-            aggregate = self.eval(value, scope)
-            return aggregate.fields[aggregate.constructor.index(name)]
-        if kind == "record":
-            explicit, update = args
-            ctor = self.runtime_constructor(expr, self.program.constructors[token.text])
-            supplied = [(ctor.index(name), self.eval(value, scope)) for name, value in explicit]
-            fields = [None] * len(ctor.fields)
-            if update:
-                source = self.address(update, scope)
-                fields = list(source.read().fields)
-                if self.track_drops and isinstance(source, Address):
-                    # Struct update syntax moves the fields it takes out of the base value.
-                    explicit_indexes = {index for index, _ in supplied}
-                    for index, (name, _) in enumerate(ctor.fields):
-                        if index not in explicit_indexes and self.has_drop_glue(fields[index]):
-                            source.child(Token(name, 0, 0)).write(MOVED_OUT)
-            if type_head(ctor.annotation) in self.program.unions:
-                return union_value(ctor, *supplied[0], program=self.program)
-            for index, value in supplied:
-                fields[index] = value
-            return Value(ctor, tuple(fields))
-        if kind == "match":
-            scrutinee, arms = args
-            address = self.address(scrutinee, scope)
-            for source, guard, body in arms:
-                for bindings in self.match_bindings(source, address):
-                    inner = Scope(scope, bindings)
-                    if guard is None or self.eval(guard, inner):
-                        try:
-                            return self.eval(body, inner)
-                        finally:
-                            if self.track_drops:
-                                self.drop_scope(bindings)
-            raise AssertionError("type checker accepted a non-exhaustive match")
-        if kind == "block":
-            statements, tail = args
-            inner = Scope(scope)
-            try:
-                for statement in statements:
-                    mark = len(self.temporaries)
+        value, length = args
+        item = self.eval(value, scope)
+        count = self.eval(length, scope) if kind == "vector_repeat" else substitute(length, self.type_arguments).value
+        if count > 1_000_000:
+            raise token.error("array exceeds interpreter allocation limit")
+        return ArrayValue((item,) * count)
+
+    def eval_index(self, expr, scope):
+        try:
+            return self.address(expr, scope).read()
+        except RustPanic as panic:
+            self.relocate_panic(panic, self.index_location(expr))
+            raise
+
+    def eval_length(self, expr, scope):
+        kind, args = expr.kind, expr.args
+        root = self.address(args[0], scope)
+        if isinstance(root, SliceAddress):
+            length = root.length
+        else:
+            value = root.read()
+            length = len(value.encode("utf-8")) if isinstance(value, str) else len(value.items)
+        return length if kind == "length" else length == 0
+
+    def eval_default(self, expr, scope):
+        annotation = self.program.expr_types[id(expr)]
+        return self.default_value(self.program.normalize(substitute(annotation, self.type_arguments)))
+
+    def eval_group(self, expr, scope):
+        args = expr.args
+        return self.eval(args[0], scope)
+
+    def eval_borrow(self, expr, scope):
+        args = expr.args
+        return self.address(args[0], scope)
+
+    def eval_deref(self, expr, scope):
+        args = expr.args
+        return self.eval(args[0], scope).read()
+
+    def eval_clone(self, expr, scope):
+        args = expr.args
+        return self.clone_value(self.eval(args[0], scope))
+
+    def eval_name(self, expr, scope):
+        token = expr.token
+        ctor = self.program.constructors.get(token.text)
+        if ctor and ctor.style == "unit":
+            return Value(self.runtime_constructor(expr, ctor), ())
+        binding = scope.find(token)
+        if id(expr) in self.program.moves:
+            binding.moved = True
+        return binding.value
+
+    def eval_field(self, expr, scope):
+        args = expr.args
+        value, name = args
+        if id(expr) in self.program.moves:
+            root = place_root(expr)
+            if root.kind == "name":
+                if self.track_drops:
+                    place = self.address(expr, scope)
+                    if isinstance(place, Address) and isinstance(place.binding, Binding) and place.fields:
+                        moved = place.read()
+                        place.write(MOVED_OUT)
+                        return moved
+                scope.find(root.token).moved = True
+        if self.track_drops:
+            path, root = [name], ungroup(value)
+            while root.kind == "field":
+                path.append(root.args[1])
+                root = ungroup(root.args[0])
+            if root.kind not in PLACE_ROOTS:
+                # A field read from a temporary aggregate: the rest of it drops at the end of the statement.
+                path.reverse()
+                aggregate = item = self.eval(root, scope)
+                for step in path:
+                    item = item.fields[item.constructor.index(step)]
+                if self.has_drop_glue(aggregate):
+                    if self.has_drop_glue(item):
+                        aggregate = aggregate.replace(tuple(path), MOVED_OUT)
+                    self.temporaries.append(Binding(aggregate, False))
+                return item
+        aggregate = self.eval(value, scope)
+        return aggregate.fields[aggregate.constructor.index(name)]
+
+    def eval_record(self, expr, scope):
+        token, args = expr.token, expr.args
+        explicit, update = args
+        ctor = self.runtime_constructor(expr, self.program.constructors[token.text])
+        supplied = [(ctor.index(name), self.eval(value, scope)) for name, value in explicit]
+        fields = [None] * len(ctor.fields)
+        if update:
+            source = self.address(update, scope)
+            fields = list(source.read().fields)
+            if self.track_drops and isinstance(source, Address):
+                # Struct update syntax moves the fields it takes out of the base value.
+                explicit_indexes = {index for index, _ in supplied}
+                for index, (name, _) in enumerate(ctor.fields):
+                    if index not in explicit_indexes and self.has_drop_glue(fields[index]):
+                        source.child(Token(name, 0, 0)).write(MOVED_OUT)
+        if type_head(ctor.annotation) in self.program.unions:
+            return union_value(ctor, *supplied[0], program=self.program)
+        for index, value in supplied:
+            fields[index] = value
+        return Value(ctor, tuple(fields))
+
+    def eval_match(self, expr, scope):
+        args = expr.args
+        scrutinee, arms = args
+        address = self.address(scrutinee, scope)
+        for source, guard, body in arms:
+            for bindings in self.match_bindings(source, address):
+                inner = Scope(scope, bindings)
+                if guard is None or self.eval(guard, inner):
                     try:
-                        self.eval(statement, inner)
-                    except ProcessExit:
-                        raise
-                    except BaseException:
-                        # `guard.method()?` returning early still drops the statement's temporaries.
-                        if self.track_drops and len(self.temporaries) > mark:
-                            self.drop_temporaries(mark, statement)
-                        raise
+                        return self.eval(body, inner)
+                    finally:
+                        if self.track_drops:
+                            self.drop_scope(bindings)
+        raise AssertionError("type checker accepted a non-exhaustive match")
+
+    def eval_block(self, expr, scope):
+        args = expr.args
+        statements, tail = args
+        inner = Scope(scope)
+        try:
+            for statement in statements:
+                mark = len(self.temporaries)
+                try:
+                    self.eval(statement, inner)
+                except ProcessExit:
+                    raise
+                except BaseException:
+                    # `guard.method()?` returning early still drops the statement's temporaries.
                     if self.track_drops and len(self.temporaries) > mark:
-                        self.drop_temporaries(mark, statement, inner)
-                return self.eval(tail, inner) if tail else None
+                        self.drop_temporaries(mark, statement)
+                    raise
+                if self.track_drops and len(self.temporaries) > mark:
+                    self.drop_temporaries(mark, statement, inner)
+            return self.eval(tail, inner) if tail else None
+        except Break as signal:
+            if not expr.label or not handles_jump(expr, signal):
+                raise
+            return signal.args[1]
+        finally:
+            if self.track_drops:
+                self.drop_scope(inner.bindings)
+
+    def eval_let(self, expr, scope):
+        kind, args = expr.kind, expr.args
+        source, annotation, value, otherwise = args
+        if value is None:
+            _, types = self.program.patterns[id(source)]
+            for name, (kind, mutable) in types.items():
+                scope.bindings[name] = Binding(self.placeholder(kind), mutable)
+            return None
+        address = self.address(value, scope)
+        bindings = next(self.match_bindings(source, address), None)
+        if bindings is None:
+            if otherwise:
+                self.eval(otherwise, scope)
+            raise AssertionError("type checker accepted a fall-through let pattern")
+        if self.track_drops and not scope.bindings.keys().isdisjoint(bindings):
+            # A shadowed binding still owns its value until the scope ends.
+            shadowed = {(object(), key) if key in bindings else key: binding
+                        for key, binding in scope.bindings.items()}
+            scope.bindings.clear()
+            scope.bindings.update(shadowed)
+        scope.bindings.update(bindings)
+        return None
+
+    def eval_discard(self, expr, scope):
+        args = expr.args
+        value = self.eval(args[0], scope)
+        if self.track_drops and not isinstance(value, (Address, SliceAddress, StringAddress, DynAddress)):
+            self.drop_value(value)
+        return None
+
+    def eval_if(self, expr, scope):
+        args = expr.args
+        condition, yes, no = args
+        branch = yes if self.eval_condition(condition, scope) else no
+        return self.eval(branch, scope) if branch else None
+
+    def eval_if_chain(self, expr, scope):
+        args = expr.args
+        conditions, yes, no = args
+        inner = self.eval_chain(conditions, scope)
+        if inner is None:
+            return self.eval(no, scope) if no else None
+        try:
+            return self.eval(yes, inner)
+        finally:
+            if self.track_drops:
+                self.drop_scope(inner.bindings)
+
+    def eval_while(self, expr, scope):
+        kind, args = expr.kind, expr.args
+        body = args[-1]
+        while True:
+            try:
+                inner = scope
+                if kind == "while" and not self.eval_condition(args[0], scope):
+                    return None
+                if kind == "while_let":
+                    condition, source, _ = args
+                    bindings = next(self.match_bindings(source, self.address(condition, scope)), None)
+                    if bindings is None:
+                        return None
+                    inner = Scope(scope, bindings)
+                if kind == "while_chain":
+                    inner = self.eval_chain(args[0], scope)
+                    if inner is None:
+                        return None
+                try:
+                    self.eval(body, inner)
+                finally:
+                    if self.track_drops and inner is not scope:
+                        self.drop_scope(inner.bindings)
+                if self.green_scheduler is not None:
+                    self.green_scheduler.tick()
+            except Continue as signal:
+                if not handles_jump(expr, signal):
+                    raise
             except Break as signal:
-                if not expr.label or not handles_jump(expr, signal):
+                if not handles_jump(expr, signal):
                     raise
                 return signal.args[1]
-            finally:
-                if self.track_drops:
-                    self.drop_scope(inner.bindings)
-        if kind == "let":
-            source, annotation, value, otherwise = args
-            if value is None:
-                _, types = self.program.patterns[id(source)]
-                for name, (kind, mutable) in types.items():
-                    scope.bindings[name] = Binding(self.placeholder(kind), mutable)
-                return None
-            address = self.address(value, scope)
-            bindings = next(self.match_bindings(source, address), None)
-            if bindings is None:
-                if otherwise:
-                    self.eval(otherwise, scope)
-                raise AssertionError("type checker accepted a fall-through let pattern")
-            if self.track_drops and not scope.bindings.keys().isdisjoint(bindings):
-                # A shadowed binding still owns its value until the scope ends.
-                shadowed = {(object(), key) if key in bindings else key: binding
-                            for key, binding in scope.bindings.items()}
-                scope.bindings.clear()
-                scope.bindings.update(shadowed)
-            scope.bindings.update(bindings)
-            return None
-        if kind == "discard":
-            value = self.eval(args[0], scope)
-            if self.track_drops and not isinstance(value, (Address, SliceAddress, StringAddress, DynAddress)):
-                self.drop_value(value)
-            return None
-        if kind == "if":
-            condition, yes, no = args
-            branch = yes if self.eval_condition(condition, scope) else no
-            return self.eval(branch, scope) if branch else None
-        if kind == "if_chain":
-            conditions, yes, no = args
-            inner = self.eval_chain(conditions, scope)
-            if inner is None:
-                return self.eval(no, scope) if no else None
-            try:
-                return self.eval(yes, inner)
-            finally:
-                if self.track_drops:
-                    self.drop_scope(inner.bindings)
-        if kind in {"while", "while_let", "while_chain", "loop"}:
-            body = args[-1]
-            while True:
-                try:
-                    inner = scope
-                    if kind == "while" and not self.eval_condition(args[0], scope):
-                        return None
-                    if kind == "while_let":
-                        condition, source, _ = args
-                        bindings = next(self.match_bindings(source, self.address(condition, scope)), None)
-                        if bindings is None:
-                            return None
-                        inner = Scope(scope, bindings)
-                    if kind == "while_chain":
-                        inner = self.eval_chain(args[0], scope)
-                        if inner is None:
-                            return None
-                    try:
-                        self.eval(body, inner)
-                    finally:
-                        if self.track_drops and inner is not scope:
-                            self.drop_scope(inner.bindings)
-                    if self.green_scheduler is not None:
-                        self.green_scheduler.tick()
-                except Continue as signal:
-                    if not handles_jump(expr, signal):
-                        raise
-                except Break as signal:
-                    if not handles_jump(expr, signal):
-                        raise
-                    return signal.args[1]
-        if kind == "for":
-            source, iterable, body = args
-            if iterable.kind == "range":
-                start, stop, inclusive = iterable.args
-                first, last = self.eval(start, scope), self.eval(stop, scope)
-                if isinstance(first, Character):
-                    values = (Character(chr(code)) for code in range(ord(first), ord(last) + int(inclusive))
-                              if code not in SURROGATES)
-                else:
-                    values = range(first, last + int(inclusive))
+
+    def eval_for(self, expr, scope):
+        args = expr.args
+        source, iterable, body = args
+        if iterable.kind == "range":
+            start, stop, inclusive = iterable.args
+            first, last = self.eval(start, scope), self.eval(stop, scope)
+            if isinstance(first, Character):
+                values = (Character(chr(code)) for code in range(ord(first), ord(last) + int(inclusive))
+                          if code not in SURROGATES)
             else:
-                collection = self.eval(iterable, scope)
-                values = self.iteration_values(collection, self.program.expr_types[id(iterable)], iterable.token)
-                if self.track_drops and (isinstance(collection, ArrayValue) or (
-                        isinstance(collection, IteratorValue) and not collection.borrowed and not collection.mappers
-                        and isinstance(collection.collection, ArrayValue))):
-                    # Leaving the loop early drops the items the owning iterator has not yielded.
-                    values = iter(values)
-                    try:
-                        self.run_for(expr, source, body, values, scope)
-                    finally:
-                        for value in values:
-                            self.drop_value(value)
-                    return None
-            self.run_for(expr, source, body, values, scope)
-            return None
-        if kind == "return":
-            raise Return(self.eval(args[0], scope) if args[0] else None)
-        if kind == "break":
-            raise Break(expr.label, self.eval(args[0], scope) if args[0] else None)
-        if kind == "continue":
-            raise Continue(expr.label)
-        if kind == "unary":
-            value = self.eval(args[0], scope)
-            annotation = self.program.expr_types[id(expr)]
-            if token.text == "-":
-                if annotation in FLOAT_TYPES:
-                    return rounded_float(-value, annotation)
-                return negated(value, annotation)
-            return complement(value, annotation)
-        if kind == "scalar_cast":
-            value, target = args
-            return convert_scalar(self.eval(value, scope), target)
-        if kind == "assign":
-            left, right = args
-            value = self.eval(right, scope)
-            try:
-                address = self.address(left, scope)
-                if self.track_drops and token.text == "=" and isinstance(address, Address):
-                    binding = address.binding
-                    if isinstance(binding, Binding):
-                        if not binding.moved:
-                            self.drop_value(address.read())
-                        if not address.fields:
-                            binding.moved = False
-                    else:
-                        self.drop_value(address.read())
-                if token.text != "=":
-                    current = address.read()
-                    try:
-                        value = binary(token.text[:-1], current, value, token,
-                                       self.program.expr_types[id(left)], runtime=True)
-                    except RustPanic as panic:
-                        self.relocate_panic(panic, expression_start(expr))
-                        raise
-                address.write(value)
-            except RustPanic as panic:
-                if ungroup(left).kind == "index":
-                    self.relocate_panic(panic, self.index_location(ungroup(left)))
-                raise
-            return None
-        if kind == "binary":
-            left, right = args
-            value = self.eval(left, scope)
-            if token.text == "&&":
-                return value and self.eval(right, scope)
-            if token.text == "||":
-                return value or self.eval(right, scope)
-            if token.text in COMPARE and id(expr) in self.program.cross_compares:
-                other = self.eval(right, scope)
-                left_type, right_type, trait = (self.program.normalize(substitute(kind, self.type_arguments))
-                                                if not isinstance(kind, str) or kind not in {"PartialEq", "PartialOrd"}
-                                                else kind for kind in self.program.cross_compares[id(expr)])
-                impl, arguments = self.program.implementation(left_type, trait, arguments_wanted=(right_type,))
-                pair = (shared(map_of(value)), shared(map_of(other)))
-                if isinstance(left_type, DynType):
-                    # `impl PartialEq for dyn Trait` receives trait objects, which dispatch on their concrete type.
-                    pair = tuple(self.dyn_operand(operand, evaluated, scope)
-                                 for operand, evaluated in ((left, value), (right, other)))
-                if trait == "PartialEq":
-                    same = self.call(impl.methods["eq"].name.text, pair, arguments)
-                    return same if token.text == "==" else not same
-                order = self.call(impl.methods["partial_cmp"].name.text, pair, arguments)
-                if order.constructor.path.endswith("::None"):
-                    return False
-                return COMPARE[token.text](ordering_number(order.fields[0]), 0)
-            if token.text in COMPARE:
-                other = self.eval(right, scope)
-                if value.__class__ is int and other.__class__ is int:
-                    return COMPARE[token.text](value, other)
-                compared = self.compare(value, other, equality=token.text in {"==", "!="})
-                return token.text == "!=" if compared is None else COMPARE[token.text](compared, 0)
-            other = self.eval(right, scope)
-            try:
-                return binary(token.text, value, other, token, self.program.expr_types[id(expr)], runtime=True)
-            except RustPanic as panic:
-                self.relocate_panic(panic, expression_start(expr))
-                raise
-        if kind == "call":
-            values = tuple([self.eval(arg, scope) for arg in args])
-            ctor = self.program.constructors.get(token.text)
-            if ctor and ctor.style == "tuple":
-                return Value(self.runtime_constructor(expr, ctor), values)
-            _, arguments = self.program.call_types[id(expr)]
-            function = self.program.call_functions[id(expr)]
-            if function.variadic:
-                return foreign_call(self, function, values, [
-                    self.program.normalize(substitute(self.program.expr_types[id(arg)], self.type_arguments))
-                    for arg in args[len(function.params):]])
-            dispatch = self.program.dispatches.get(id(expr))
-            if dispatch:
-                trait, receiver, name, wanted = dispatch
-                receiver = self.program.normalize(substitute(receiver, self.type_arguments))
-                wanted = tuple(self.program.normalize(substitute(kind, self.type_arguments)) for kind in wanted)
-                if isinstance(receiver, DynType):
-                    holder = values[0]
-                    while type(holder) is Address:
-                        holder = holder.read()
-                    if isinstance(holder, Value) and holder.constructor.path == PIN:
-                        # A pinned trait object, as in `Pin<Box<dyn Future>>`, dispatches on its pointee.
-                        pointer = holder.fields[0]
-                        receiver = pointer.concrete
-                        if isinstance(pointer, DynAddress) and holder is values[0]:
-                            values = (Value(holder.constructor, (pointer.address,)), *values[1:])
-                    else:
-                        receiver = holder.concrete
-                    if isinstance(values[0], DynAddress):
-                        values = (values[0].address, *values[1:])
-                receiver = self.program.concrete_type(receiver)
-                cache_key = (receiver, trait, wanted)
+                values = range(first, last + int(inclusive))
+        else:
+            collection = self.eval(iterable, scope)
+            values = self.iteration_values(collection, self.program.expr_types[id(iterable)], iterable.token)
+            if self.track_drops and (isinstance(collection, ArrayValue) or (
+                    isinstance(collection, IteratorValue) and not collection.borrowed and not collection.mappers
+                    and isinstance(collection.collection, ArrayValue))):
+                # Leaving the loop early drops the items the owning iterator has not yielded.
+                values = iter(values)
                 try:
-                    implementation = self.program.dispatch_cache[cache_key]
-                except KeyError:
-                    implementation = self.program.dispatch_cache[cache_key] = self.program.implementation(
-                        receiver, trait, arguments_wanted=wanted or None)
-                except TypeError:
-                    implementation = self.program.implementation(receiver, trait, arguments_wanted=wanted or None)
-                if implementation is None and trait == TERMINATION:
-                    return ExitCodeValue(self.exit_status(values[0], receiver))
-                if implementation is None and trait in BUILTIN_OPERATORS:
-                    symbol = BUILTIN_OPERATORS[trait]
-                    result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
-                    return self.builtin_operator(symbol, values, receiver, result, token)
-                if implementation is None and trait == "Clone" and name == "clone":
-                    return self.clone_value(values[0].read() if isinstance(values[0], (Address, DynAddress))
-                                            else map_of(values[0]))
-                if implementation is None and trait == "Default" and name == "default":
-                    return self.default_value(receiver)
-                if implementation is None and trait in {"PartialEq", "PartialOrd", "Ord"} and name in {
-                        "eq", "partial_cmp", "cmp"}:
-                    result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
-                    return self.builtin_compare(name, values[0], values[1], result)
-                if implementation is None and trait == "Hash" and name == "hash" and len(values) == 2:
-                    hasher = self.program.normalize(substitute(arguments[function.method_parameters[0]],
-                                                               self.type_arguments))
-                    self.builtin_hash(values[0], receiver, values[1], hasher)
-                    return None
-                if implementation is None and trait == "Hash" and name == "hash":
-                    helper = self.functions[HASH_BUILTIN]
-                    hasher = next(arguments[parameter] for parameter in function.method_parameters)
-                    return self.call(HASH_BUILTIN, values, dict(zip(helper.type_parameters, (receiver, hasher))))
-                if implementation is None and trait in {"Display", "Debug"} and name == "fmt":
-                    result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
-                    return self.builtin_fmt(values[0], values[1], trait == "Debug", result, receiver)
-                if implementation is None and trait == INTO_ITERATOR and name == "into_iter":
-                    if isinstance(values[0], IteratorValue) or iteration_item(receiver) is None:
-                        return values[0]
-                    return IteratorValue(values[0], isinstance(receiver, ReferenceType))
-                if implementation is None and trait == ITERATOR and name == "next":
-                    result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
-                    return self.iterator_next(values[0], result)
-                if implementation is None and trait == DOUBLE_ENDED and name == "next_back":
-                    result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
-                    return self.iterator_next_back(values[0], result)
-                impl, specialized = implementation or (Implementation(token, receiver, trait, (), {}, {}), {})
-                if name in impl.methods:
-                    prototype = function
-                    function = impl.methods[name]
-                    arguments = specialized | {actual: arguments[declared] for declared, actual in
-                                               zip(prototype.method_parameters, function.method_parameters)}
-                else:
-                    arguments = arguments | {self.program.traits[trait].self_type: receiver}
-            try:
-                return self.call(function.name.text, values, arguments)
-            except RustPanic as panic:
-                self.relocate_panic(panic, token)
-                raise
-        if kind in {"print", "panic", "format"}:
-            if not args:
-                if kind == "panic":
-                    raise macro_panic(token)
-                print(file=sys.stderr if token.text == "eprintln" else self.stdout)
-                return None
-            template, *values = args
-            evaluated = tuple(self.eval(value, scope) for value in values)
-            rendered = []
-            for field in self.program.formats[id(expr)][1]:
-                if isinstance(field, str):
-                    rendered.append(field)
-                    continue
-                item = self.format_argument(field.argument, evaluated, template.token, scope)
-                spec = field.spec
-                adjustments = {dimension: self.format_argument(count.argument, evaluated, template.token, scope)
-                               for dimension, count in (("width", spec.width), ("precision", spec.precision))
-                               if isinstance(count, FormatCount)}
-                annotation = self.program.normalize(substitute(field.annotation, self.type_arguments))
-                text = self.dyn_format(item, annotation, replace(spec, **adjustments))
-                rendered.append(format_value(item, annotation, replace(spec, **adjustments)) if text is None else text)
-            rendered = "".join(rendered)
-            if self.track_drops:
-                # Format arguments are borrowed; temporaries among them, like a RefCell guard, drop here.
-                for value_expr, value in zip(values, evaluated):
-                    if ungroup(value_expr).kind not in {"name", "field", "index", "deref", "literal", "borrow"}:
+                    self.run_for(expr, source, body, values, scope)
+                finally:
+                    for value in values:
                         self.drop_value(value)
+                return None
+        self.run_for(expr, source, body, values, scope)
+        return None
+
+    def eval_return(self, expr, scope):
+        args = expr.args
+        raise Return(self.eval(args[0], scope) if args[0] else None)
+
+    def eval_break(self, expr, scope):
+        args = expr.args
+        raise Break(expr.label, self.eval(args[0], scope) if args[0] else None)
+
+    def eval_continue(self, expr, scope):
+        raise Continue(expr.label)
+
+    def eval_unary(self, expr, scope):
+        token, args = expr.token, expr.args
+        value = self.eval(args[0], scope)
+        annotation = self.program.expr_types[id(expr)]
+        if token.text == "-":
+            if annotation in FLOAT_TYPES:
+                return rounded_float(-value, annotation)
+            return negated(value, annotation)
+        return complement(value, annotation)
+
+    def eval_scalar_cast(self, expr, scope):
+        args = expr.args
+        value, target = args
+        return convert_scalar(self.eval(value, scope), target)
+
+    def eval_assign(self, expr, scope):
+        token, args = expr.token, expr.args
+        left, right = args
+        value = self.eval(right, scope)
+        try:
+            address = self.address(left, scope)
+            if self.track_drops and token.text == "=" and isinstance(address, Address):
+                binding = address.binding
+                if isinstance(binding, Binding):
+                    if not binding.moved:
+                        self.drop_value(address.read())
+                    if not address.fields:
+                        binding.moved = False
+                else:
+                    self.drop_value(address.read())
+            if token.text != "=":
+                current = address.read()
+                try:
+                    value = binary(token.text[:-1], current, value, token,
+                                   self.program.expr_types[id(left)], runtime=True)
+                except RustPanic as panic:
+                    self.relocate_panic(panic, expression_start(expr))
+                    raise
+            address.write(value)
+        except RustPanic as panic:
+            if ungroup(left).kind == "index":
+                self.relocate_panic(panic, self.index_location(ungroup(left)))
+            raise
+        return None
+
+    def eval_binary(self, expr, scope):
+        token, args = expr.token, expr.args
+        left, right = args
+        value = self.eval(left, scope)
+        if token.text == "&&":
+            return value and self.eval(right, scope)
+        if token.text == "||":
+            return value or self.eval(right, scope)
+        if token.text in COMPARE and id(expr) in self.program.cross_compares:
+            other = self.eval(right, scope)
+            left_type, right_type, trait = (self.program.normalize(substitute(kind, self.type_arguments))
+                                            if not isinstance(kind, str) or kind not in {"PartialEq", "PartialOrd"}
+                                            else kind for kind in self.program.cross_compares[id(expr)])
+            impl, arguments = self.program.implementation(left_type, trait, arguments_wanted=(right_type,))
+            pair = (shared(map_of(value)), shared(map_of(other)))
+            if isinstance(left_type, DynType):
+                # `impl PartialEq for dyn Trait` receives trait objects, which dispatch on their concrete type.
+                pair = tuple(self.dyn_operand(operand, evaluated, scope)
+                             for operand, evaluated in ((left, value), (right, other)))
+            if trait == "PartialEq":
+                same = self.call(impl.methods["eq"].name.text, pair, arguments)
+                return same if token.text == "==" else not same
+            order = self.call(impl.methods["partial_cmp"].name.text, pair, arguments)
+            if order.constructor.path.endswith("::None"):
+                return False
+            return COMPARE[token.text](ordering_number(order.fields[0]), 0)
+        if token.text in COMPARE:
+            other = self.eval(right, scope)
+            if value.__class__ is int and other.__class__ is int:
+                return COMPARE[token.text](value, other)
+            compared = self.compare(value, other, equality=token.text in {"==", "!="})
+            return token.text == "!=" if compared is None else COMPARE[token.text](compared, 0)
+        other = self.eval(right, scope)
+        try:
+            return binary(token.text, value, other, token, self.program.expr_types[id(expr)], runtime=True)
+        except RustPanic as panic:
+            self.relocate_panic(panic, expression_start(expr))
+            raise
+
+    def eval_call(self, expr, scope):
+        token, args = expr.token, expr.args
+        values = tuple([self.eval(arg, scope) for arg in args])
+        ctor = self.program.constructors.get(token.text)
+        if ctor and ctor.style == "tuple":
+            return Value(self.runtime_constructor(expr, ctor), values)
+        _, arguments = self.program.call_types[id(expr)]
+        function = self.program.call_functions[id(expr)]
+        if function.variadic:
+            return foreign_call(self, function, values, [
+                self.program.normalize(substitute(self.program.expr_types[id(arg)], self.type_arguments))
+                for arg in args[len(function.params):]])
+        dispatch = self.program.dispatches.get(id(expr))
+        if dispatch:
+            trait, receiver, name, wanted = dispatch
+            receiver = self.program.normalize(substitute(receiver, self.type_arguments))
+            wanted = tuple(self.program.normalize(substitute(kind, self.type_arguments)) for kind in wanted)
+            if isinstance(receiver, DynType):
+                holder = values[0]
+                while type(holder) is Address:
+                    holder = holder.read()
+                if isinstance(holder, Value) and holder.constructor.path == PIN:
+                    # A pinned trait object, as in `Pin<Box<dyn Future>>`, dispatches on its pointee.
+                    pointer = holder.fields[0]
+                    receiver = pointer.concrete
+                    if isinstance(pointer, DynAddress) and holder is values[0]:
+                        values = (Value(holder.constructor, (pointer.address,)), *values[1:])
+                else:
+                    receiver = holder.concrete
+                if isinstance(values[0], DynAddress):
+                    values = (values[0].address, *values[1:])
+            receiver = self.program.concrete_type(receiver)
+            cache_key = (receiver, trait, wanted)
+            try:
+                implementation = self.program.dispatch_cache[cache_key]
+            except KeyError:
+                implementation = self.program.dispatch_cache[cache_key] = self.program.implementation(
+                    receiver, trait, arguments_wanted=wanted or None)
+            except TypeError:
+                implementation = self.program.implementation(receiver, trait, arguments_wanted=wanted or None)
+            if implementation is None and trait == TERMINATION:
+                return ExitCodeValue(self.exit_status(values[0], receiver))
+            if implementation is None and trait in BUILTIN_OPERATORS:
+                symbol = BUILTIN_OPERATORS[trait]
+                result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
+                return self.builtin_operator(symbol, values, receiver, result, token)
+            if implementation is None and trait == "Clone" and name == "clone":
+                return self.clone_value(values[0].read() if isinstance(values[0], (Address, DynAddress))
+                                        else map_of(values[0]))
+            if implementation is None and trait == "Default" and name == "default":
+                return self.default_value(receiver)
+            if implementation is None and trait in {"PartialEq", "PartialOrd", "Ord"} and name in {
+                    "eq", "partial_cmp", "cmp"}:
+                result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
+                return self.builtin_compare(name, values[0], values[1], result)
+            if implementation is None and trait == "Hash" and name == "hash" and len(values) == 2:
+                hasher = self.program.normalize(substitute(arguments[function.method_parameters[0]],
+                                                           self.type_arguments))
+                self.builtin_hash(values[0], receiver, values[1], hasher)
+                return None
+            if implementation is None and trait == "Hash" and name == "hash":
+                helper = self.functions[HASH_BUILTIN]
+                hasher = next(arguments[parameter] for parameter in function.method_parameters)
+                return self.call(HASH_BUILTIN, values, dict(zip(helper.type_parameters, (receiver, hasher))))
+            if implementation is None and trait in {"Display", "Debug"} and name == "fmt":
+                result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
+                return self.builtin_fmt(values[0], values[1], trait == "Debug", result, receiver)
+            if implementation is None and trait == INTO_ITERATOR and name == "into_iter":
+                if isinstance(values[0], IteratorValue) or iteration_item(receiver) is None:
+                    return values[0]
+                return IteratorValue(values[0], isinstance(receiver, ReferenceType))
+            if implementation is None and trait == ITERATOR and name == "next":
+                result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
+                return self.iterator_next(values[0], result)
+            if implementation is None and trait == DOUBLE_ENDED and name == "next_back":
+                result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
+                return self.iterator_next_back(values[0], result)
+            impl, specialized = implementation or (Implementation(token, receiver, trait, (), {}, {}), {})
+            if name in impl.methods:
+                prototype = function
+                function = impl.methods[name]
+                arguments = specialized | {actual: arguments[declared] for declared, actual in
+                                           zip(prototype.method_parameters, function.method_parameters)}
+            else:
+                arguments = arguments | {self.program.traits[trait].self_type: receiver}
+        try:
+            return self.call(function.name.text, values, arguments)
+        except RustPanic as panic:
+            self.relocate_panic(panic, token)
+            raise
+
+    def eval_print(self, expr, scope):
+        kind, token, args = expr.kind, expr.token, expr.args
+        if not args:
             if kind == "panic":
-                # Literal arguments are inlined into the format string, so the payload stays a &'static str.
-                raise macro_panic(token, rendered, literal=all(ungroup(value).kind == "literal" for value in values))
-            if kind == "format":
-                return rendered
-            destination = sys.stderr if token.text in {"eprint", "eprintln"} else self.stdout
-            print(rendered, end="\n" if token.text in {"println", "eprintln"} else "", file=destination)
+                raise macro_panic(token)
+            print(file=sys.stderr if token.text == "eprintln" else self.stdout)
             return None
-        if not uncommon_done:
-            return self.eval_uncommon(expr, scope)
-        raise AssertionError(kind)
+        template, *values = args
+        evaluated = tuple(self.eval(value, scope) for value in values)
+        rendered = []
+        for field in self.program.formats[id(expr)][1]:
+            if isinstance(field, str):
+                rendered.append(field)
+                continue
+            item = self.format_argument(field.argument, evaluated, template.token, scope)
+            spec = field.spec
+            adjustments = {dimension: self.format_argument(count.argument, evaluated, template.token, scope)
+                           for dimension, count in (("width", spec.width), ("precision", spec.precision))
+                           if isinstance(count, FormatCount)}
+            annotation = self.program.normalize(substitute(field.annotation, self.type_arguments))
+            text = self.dyn_format(item, annotation, replace(spec, **adjustments))
+            rendered.append(format_value(item, annotation, replace(spec, **adjustments)) if text is None else text)
+        rendered = "".join(rendered)
+        if self.track_drops:
+            # Format arguments are borrowed; temporaries among them, like a RefCell guard, drop here.
+            for value_expr, value in zip(values, evaluated):
+                if ungroup(value_expr).kind not in {"name", "field", "index", "deref", "literal", "borrow"}:
+                    self.drop_value(value)
+        if kind == "panic":
+            # Literal arguments are inlined into the format string, so the payload stays a &'static str.
+            raise macro_panic(token, rendered, literal=all(ungroup(value).kind == "literal" for value in values))
+        if kind == "format":
+            return rendered
+        destination = sys.stderr if token.text in {"eprint", "eprintln"} else self.stdout
+        print(rendered, end="\n" if token.text in {"println", "eprintln"} else "", file=destination)
+        return None
 
     def exit_status(self, value, annotation):
         annotation = self.program.concrete_type(self.program.normalize(annotation))
@@ -17335,6 +17412,59 @@ class Interpreter:
         impl, arguments = self.program.implementation(annotation, TERMINATION)
         result = self.call(impl.methods["report"].name.text, (value,), arguments)
         return result.status
+
+
+# The expression kinds eval dispatches to its own methods, by method name.
+COMMON_EVAL_KINDS = {
+    "literal": "eval_literal",
+    "byte_string": "eval_byte_string",
+    "const_value": "eval_const_value",
+    "static_item": "eval_static_item",
+    "lazy_const": "eval_lazy_const",
+    "lazy_static": "eval_lazy_static",
+    "string": "eval_string",
+    "to_string": "eval_to_string",
+    "float_method": "eval_float_method",
+    "array": "eval_array",
+    "vector": "eval_array",
+    "tuple": "eval_tuple",
+    "array_repeat": "eval_array_repeat",
+    "vector_repeat": "eval_array_repeat",
+    "index": "eval_index",
+    "range_index": "eval_index",
+    "length": "eval_length",
+    "is_empty": "eval_length",
+    "default": "eval_default",
+    "group": "eval_group",
+    "borrow": "eval_borrow",
+    "deref": "eval_deref",
+    "clone": "eval_clone",
+    "name": "eval_name",
+    "field": "eval_field",
+    "record": "eval_record",
+    "match": "eval_match",
+    "block": "eval_block",
+    "let": "eval_let",
+    "discard": "eval_discard",
+    "if": "eval_if",
+    "if_chain": "eval_if_chain",
+    "while": "eval_while",
+    "while_let": "eval_while",
+    "while_chain": "eval_while",
+    "loop": "eval_while",
+    "for": "eval_for",
+    "return": "eval_return",
+    "break": "eval_break",
+    "continue": "eval_continue",
+    "unary": "eval_unary",
+    "scalar_cast": "eval_scalar_cast",
+    "assign": "eval_assign",
+    "binary": "eval_binary",
+    "call": "eval_call",
+    "print": "eval_print",
+    "panic": "eval_print",
+    "format": "eval_print",
+}
 
 
 # The kinds eval_uncommon handles (a kind missing here still works, after eval's own tests fail).
