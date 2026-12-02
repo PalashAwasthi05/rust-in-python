@@ -7493,6 +7493,16 @@ class Address:
         return value
 
     def write(self, value):
+        if value.__class__ is ArrayValue and value.capacity is None:
+            # A Vec rewritten by a method keeps its allocation, growing it as RawVec does when the length outgrows it.
+            previous = self.read() if self.fields else self.binding.value
+            if previous.__class__ is ArrayValue:
+                capacity = previous.length() if previous.capacity is None else previous.capacity
+                length = value.length()
+                if previous.capacity is not None or length != capacity:
+                    if length > capacity:
+                        capacity = grown_capacity(capacity, length, previous.minimum)
+                    value = ArrayValue(value.items, capacity, previous.minimum)
         if self.fields:
             current = self.binding.value
             if type(current) in IN_PLACE_TYPES and refcount(current) <= SOLE_REFERENCES:
@@ -8022,11 +8032,13 @@ class ArrayValue:
     """An array, Vec, or slice value. It behaves as an immutable tuple of items, except that an array nothing else
     references is updated in place (Address.write, Address.unique_array): no one can observe the difference."""
 
-    __slots__ = ("_items", "_list")
+    __slots__ = ("_items", "_list", "capacity", "minimum")
 
-    def __init__(self, items):
+    def __init__(self, items, capacity=None, minimum=None):
         self._items = items
         self._list = None
+        self.capacity = capacity
+        self.minimum = minimum
 
     @property
     def items(self):
@@ -8075,7 +8087,18 @@ class ArrayValue:
         index = self.index(path[0])
         items = list(self._items if self._list is None else self._list)
         items[index] = items[index].replace(path[1:], value) if path[1:] else value
-        return ArrayValue(tuple(items))
+        return ArrayValue(tuple(items), self.capacity, self.minimum)
+
+
+def grown_capacity(capacity, required, minimum):
+    """RawVec's amortized growth: double, but reach at least the required length and the minimum non-zero capacity."""
+    return max(2 * capacity, required, 4 if minimum is None else minimum)
+
+
+def minimum_capacity(interpreter, element):
+    """RawVec's MIN_NON_ZERO_CAP for an element type, 0 for zero-sized types."""
+    size = rust_layout(interpreter, element)[0]
+    return 0 if size == 0 else 8 if size == 1 else 4 if size <= 1024 else 1
 
 
 refcount = getattr(sys, "getrefcount", None)
@@ -15606,6 +15629,8 @@ class Interpreter:
         MAP_ORDER = self.map_order
         # The standard library's own Drop impls (RefCell guards) switch tracking on from RefCell::new instead.
         self.track_drops = any(impl.trait == DROP and impl.token.source_file != "<std>" for impl in program.impls)
+        self.vector_minimums = {}
+        self.vector_spares = {}
         self.implementations = {}
         self.custom_hashes = {}
         self.copy_types = {}
@@ -15734,7 +15759,9 @@ class Interpreter:
             value.counts[1] += 1
             return WeakValue(value.cell, value.counts, value.concrete)
         if isinstance(value, ArrayValue):
-            return ArrayValue(tuple(map(self.clone_value, value.items)))
+            if value.capacity is None:
+                return ArrayValue(tuple(map(self.clone_value, value.items)))
+            return ArrayValue(tuple(map(self.clone_value, value.items)), value.length(), value.minimum)
         if isinstance(value, Value):
             return Value(value.constructor, tuple(map(self.clone_value, value.fields)))
         return value
@@ -16554,7 +16581,7 @@ class Interpreter:
             return ArrayValue(tuple(self.default_value(annotation.element)
                                     for _ in range(annotation.length.value)))
         if is_vector(annotation):
-            return ArrayValue(())
+            return ArrayValue((), 0, minimum_capacity(self, annotation.arguments[0]))
         name = annotation.name if isinstance(annotation, AppliedType) else annotation
         if name in MAP_TYPES:
             return MapValue(ordered=MAP_TYPES[name].startswith("BTree"))
@@ -16974,6 +17001,12 @@ class Interpreter:
                 items = target.mutable_items()
                 if token.text == "push":
                     items.append(arguments[0])
+                    capacity = len(items) - 1 if target.capacity is None else target.capacity
+                    if len(items) > capacity:
+                        if target.minimum is None:
+                            target.minimum = self.vector_minimum(args[0])
+                        capacity = grown_capacity(capacity, len(items), target.minimum)
+                    target.capacity = capacity
                     return None
                 return self.option_value(expr, (items.pop(),) if items else ())
             items = address.read().items
@@ -17103,6 +17136,24 @@ class Interpreter:
         args = expr.args
         return ArrayValue(tuple(self.evaluators[item.kind](item, scope) for item in args))
 
+    def eval_vector(self, expr, scope):
+        args = expr.args
+        return ArrayValue(tuple(self.evaluators[item.kind](item, scope) for item in args), len(args), self.vector_minimum(expr))
+
+    def vector_minimum(self, expr):
+        """MIN_NON_ZERO_CAP for the element type of the Vec, or reference to one, that expr evaluates to."""
+        annotation = self.program.expr_types.get(id(expr))
+        if self.type_arguments:
+            annotation = self.program.normalize(substitute(annotation, self.type_arguments))
+        while isinstance(annotation, ReferenceType):
+            annotation = annotation.inner
+        if not is_vector(annotation):
+            return None
+        minimum = self.vector_minimums.get(annotation)
+        if minimum is None:
+            minimum = self.vector_minimums[annotation] = minimum_capacity(self, annotation.arguments[0])
+        return minimum
+
     def eval_tuple(self, expr, scope):
         kind, args = expr.kind, expr.args
         fields = tuple(self.evaluators[item.kind](item, scope) for item in args)
@@ -17116,6 +17167,8 @@ class Interpreter:
         count = self.evaluators[length.kind](length, scope) if kind == "vector_repeat" else substitute(length, self.type_arguments).value
         if count > 1_000_000:
             raise token.error("array exceeds interpreter allocation limit")
+        if kind == "vector_repeat":
+            return ArrayValue((item,) * count, count, self.vector_minimum(expr))
         return ArrayValue((item,) * count)
 
     def eval_index(self, expr, scope):
@@ -17637,7 +17690,7 @@ COMMON_EVAL_KINDS = {
     "to_string": "eval_to_string",
     "float_method": "eval_float_method",
     "array": "eval_array",
-    "vector": "eval_array",
+    "vector": "eval_vector",
     "tuple": "eval_tuple",
     "array_repeat": "eval_array_repeat",
     "vector_repeat": "eval_array_repeat",
@@ -18115,17 +18168,11 @@ def method_sort(interpreter, result, items):
     items.write(ArrayValue(tuple(sorted(items_of(items), key=functools.cmp_to_key(interpreter.compare)))))
 
 
-INTRINSICS[".sort_unstable"] = method_sort
-
-
 @intrinsic
 def method_sort_by(interpreter, result, items, compare):
     def order(left, right):
         return ordering_number(interpreter.call_value(compare, shared(left), shared(right)))
     items.write(ArrayValue(tuple(sorted(items_of(items), key=functools.cmp_to_key(order)))))
-
-
-INTRINSICS[".sort_unstable_by"] = method_sort_by
 
 
 @intrinsic
@@ -18136,7 +18183,358 @@ def method_sort_by_key(interpreter, result, items, key):
     items.write(ArrayValue(tuple(values[index] for index in order)))
 
 
-INTRINSICS[".sort_unstable_by_key"] = INTRINSICS[".sort_by_cached_key"] = method_sort_by_key
+INTRINSICS[".sort_by_cached_key"] = method_sort_by_key
+
+UNSAFE_CELL_TYPES = re.compile(r"\b(UnsafeCell|Cell|RefCell|OnceCell|LazyCell|Atomic\w+|Mutex|RwLock|OnceLock|LazyLock)\b")
+
+
+def slice_element_profile(interpreter, element):
+    """size_of::<T>() and the unstable small-sort kind rustc picks for T: "network", "general", or "fallback"."""
+    program = interpreter.program
+    size = rust_layout(interpreter, element)[0]
+    if UNSAFE_CELL_TYPES.search(str(element)):
+        return size, "fallback"
+    if program.implements(element, "Copy") and size <= 8 and size * 32 <= 4096:
+        return size, "network"
+    return size, "general" if size * 48 <= 4096 else "fallback"
+
+
+def receiver_element(interpreter):
+    program = interpreter.program
+    receiver = program.normalize(substitute(interpreter.intrinsic_receiver, interpreter.type_arguments))
+    while isinstance(receiver, ReferenceType):
+        receiver = receiver.inner
+    if isinstance(receiver, AppliedType):
+        return receiver.arguments[0]
+    return receiver.element
+
+
+def insertion_sort(v, lo, hi, is_less, offset=1):
+    for tail in range(lo + offset, hi):
+        item = v[tail]
+        sift = tail
+        while sift > lo and is_less(item, v[sift - 1]):
+            v[sift] = v[sift - 1]
+            sift -= 1
+        v[sift] = item
+
+
+def stable_small_sort(v, lo, hi, is_less):
+    v[lo:hi] = sorted(v[lo:hi], key=functools.cmp_to_key(lambda a, b: -1 if is_less(a, b) else 0))
+
+
+SORT9_NETWORK = ((0, 3), (1, 7), (2, 5), (4, 8), (0, 7), (2, 4), (3, 8), (5, 6), (0, 2), (1, 3), (4, 5), (7, 8),
+                 (1, 4), (3, 6), (5, 7), (0, 1), (2, 4), (3, 5), (6, 8), (2, 3), (4, 5), (6, 7), (1, 2), (3, 4), (5, 6))
+SORT13_NETWORK = ((0, 12), (1, 10), (2, 9), (3, 7), (5, 11), (6, 8), (1, 6), (2, 3), (4, 11), (7, 9), (8, 10),
+                  (0, 4), (1, 2), (3, 6), (7, 8), (9, 10), (11, 12), (4, 6), (5, 9), (8, 11), (10, 12), (0, 5),
+                  (3, 8), (4, 7), (6, 11), (9, 10), (0, 1), (2, 5), (6, 9), (7, 8), (10, 11), (1, 3), (2, 4),
+                  (5, 6), (9, 10), (1, 2), (3, 4), (5, 7), (6, 8), (2, 3), (4, 5), (6, 7), (8, 9), (3, 4), (5, 6))
+
+
+def small_sort(v, lo, hi, is_less, kind):
+    """core::slice::sort::shared::smallsort's unstable small sorts; the general one and insertion sort are stable."""
+    length = hi - lo
+    if length < 2:
+        return
+    if kind != "network":
+        stable_small_sort(v, lo, hi, is_less)
+        return
+    half = length // 2
+    regions = ((lo, hi),) if length < 18 else ((lo, lo + half), (lo + half, hi))
+    for start, end in regions:
+        presorted = 13 if end - start >= 13 else 9 if end - start >= 9 else 1
+        for a, b in {13: SORT13_NETWORK, 9: SORT9_NETWORK}.get(presorted, ()):
+            if is_less(v[start + b], v[start + a]):
+                v[start + a], v[start + b] = v[start + b], v[start + a]
+        insertion_sort(v, start, end, is_less, presorted)
+    if len(regions) == 2:
+        stable_small_sort(v, lo, hi, is_less)
+
+
+def choose_pivot(v, lo, hi, is_less):
+    def median3(a, b, c):
+        x = is_less(v[a], v[b])
+        if x == is_less(v[a], v[c]):
+            return c if is_less(v[b], v[c]) ^ x else b
+        return a
+
+    def median3_rec(a, b, c, n):
+        if n * 8 >= 64:
+            n8 = n // 8
+            a = median3_rec(a, a + n8 * 4, a + n8 * 7, n8)
+            b = median3_rec(b, b + n8 * 4, b + n8 * 7, n8)
+            c = median3_rec(c, c + n8 * 4, c + n8 * 7, n8)
+        return median3(a, b, c)
+
+    eighth = (hi - lo) // 8
+    a, b, c = lo, lo + eighth * 4, lo + eighth * 7
+    return median3(a, b, c) if hi - lo < 64 else median3_rec(a, b, c, eighth)
+
+
+def partition(v, lo, hi, pivot_position, is_less, size):
+    """core::slice::sort::unstable::quicksort::partition: the cyclic Lomuto scheme, or Hoare for types over 96 bytes."""
+    v[lo], v[pivot_position] = v[pivot_position], v[lo]
+    pivot = v[lo]
+    base = lo + 1
+    if base == hi:
+        return 0
+    if size <= 96:
+        held = v[base]
+        gap = base
+        less = 0
+        for right in range(base + 1, hi):
+            is_lt = is_less(v[right], pivot)
+            v[gap] = v[base + less]
+            v[base + less] = v[right]
+            gap = right
+            less += is_lt
+        is_lt = is_less(held, pivot)
+        v[gap] = v[base + less]
+        v[base + less] = held
+        less += is_lt
+    else:
+        left, right = base, hi
+        held = gap = None
+        while True:
+            while left < right and is_less(v[left], pivot):
+                left += 1
+            while True:
+                right -= 1
+                if left >= right or is_less(v[right], pivot):
+                    break
+            if left >= right:
+                break
+            if gap is None:
+                held = v[left]
+            else:
+                v[gap] = v[left]
+            gap = right
+            v[left] = v[right]
+            left += 1
+        if gap is not None:
+            v[gap] = held
+        less = left - base
+    v[lo], v[lo + less] = v[lo + less], v[lo]
+    return less
+
+
+def heapsort(v, lo, hi, is_less):
+    length = hi - lo
+    for i in reversed(range(length + length // 2)):
+        if i >= length:
+            node = i - length
+        else:
+            v[lo], v[lo + i] = v[lo + i], v[lo]
+            node = 0
+        end = min(i, length)
+        while True:
+            child = 2 * node + 1
+            if child >= end:
+                break
+            if child + 1 < end:
+                child += is_less(v[lo + child], v[lo + child + 1])
+            if not is_less(v[lo + node], v[lo + child]):
+                break
+            v[lo + node], v[lo + child] = v[lo + child], v[lo + node]
+            node = child
+
+
+def unstable_sort(v, is_less, profile):
+    """core::slice::sort::unstable::sort (ipnsort) on a Python list, so equal elements end up where rustc puts them."""
+    size, kind = profile
+    length = len(v)
+    if size == 0 or length < 2:
+        return
+    if length <= 20:
+        insertion_sort(v, 0, length, is_less)
+        return
+    descending = is_less(v[1], v[0])
+    run = 2
+    while run < length and is_less(v[run], v[run - 1]) == descending:
+        run += 1
+    if run == length:
+        if descending:
+            v.reverse()
+        return
+    threshold = 32 if kind != "fallback" else 16
+
+    def quicksort(lo, hi, ancestor, limit):
+        while True:
+            if hi - lo <= threshold:
+                small_sort(v, lo, hi, is_less, kind)
+                return
+            if limit == 0:
+                heapsort(v, lo, hi, is_less)
+                return
+            limit -= 1
+            pivot_position = choose_pivot(v, lo, hi, is_less)
+            if ancestor is not None and not is_less(ancestor[0], v[pivot_position]):
+                lo += partition(v, lo, hi, pivot_position, lambda a, b: not is_less(b, a), size) + 1
+                ancestor = None
+                continue
+            less = partition(v, lo, hi, pivot_position, is_less, size)
+            quicksort(lo, lo + less, ancestor, limit)
+            ancestor = (v[lo + less],)
+            lo += less + 1
+
+    quicksort(0, length, None, 2 * ((length | 1).bit_length() - 1))
+
+
+def select_nth(v, index, is_less, size):
+    """core::slice::sort::select::partition_at_index: introselect with median of medians as its fallback."""
+    length = len(v)
+    if index >= length:
+        raise RustPanic(f"partition_at_index index {index} greater than length of slice {length}")
+
+    def extreme(lo, hi, larger):
+        best = lo
+        for position in range(lo + 1, hi):
+            if (is_less(v[best], v[position]) if larger else is_less(v[position], v[best])):
+                best = position
+        return best
+
+    def median_index(a, b, c):
+        if is_less(v[c], v[a]):
+            a, c = c, a
+        if is_less(v[c], v[b]):
+            return c
+        if is_less(v[b], v[a]):
+            return a
+        return b
+
+    def ninther(a, b, c, d, e, f, g, h, i):
+        b = median_index(a, b, c)
+        h = median_index(g, h, i)
+        if is_less(v[h], v[b]):
+            b, h = h, b
+        if is_less(v[f], v[d]):
+            d, f = f, d
+        if is_less(v[e], v[d]):
+            pass
+        elif is_less(v[f], v[e]):
+            d = f
+        else:
+            if is_less(v[e], v[b]):
+                v[e], v[b] = v[b], v[e]
+            elif is_less(v[h], v[e]):
+                v[e], v[h] = v[h], v[e]
+            return
+        if is_less(v[d], v[b]):
+            d = b
+        elif is_less(v[h], v[d]):
+            d = h
+        v[d], v[e] = v[e], v[d]
+
+    def median_of_medians(lo, hi, k):
+        while True:
+            if hi - lo <= 16:
+                insertion_sort(v, lo, hi, is_less)
+                return
+            if k == hi - lo - 1:
+                found = extreme(lo, hi, True)
+                v[found], v[lo + k] = v[lo + k], v[found]
+                return
+            if k == 0:
+                found = extreme(lo, hi, False)
+                v[found], v[lo] = v[lo], v[found]
+                return
+            n = hi - lo
+            frac = n // 12 if n <= 1024 else n // 64 if n <= 128 * 1024 else n // 1024
+            pivot = frac // 2
+            low = n // 2 - pivot
+            high = frac + low
+            gap = (n - 9 * frac) // 4
+            a = low - 4 * frac - gap
+            b = high + gap
+            for i in range(low, high):
+                ninther(lo + a, lo + i - frac, lo + b, lo + a + 1, lo + i, lo + b + 1, lo + a + 2, lo + i + frac, lo + b + 2)
+                a += 3
+                b += 3
+            median_of_medians(lo + low, lo + low + frac, pivot)
+            p = partition(v, lo, hi, lo + low + pivot, is_less, size)
+            if p == k:
+                return
+            if p > k:
+                hi = lo + p
+            else:
+                lo += p + 1
+                k -= p + 1
+
+    if size == 0:
+        return
+    if index == length - 1:
+        found = extreme(0, length, True)
+        v[found], v[index] = v[index], v[found]
+        return
+    if index == 0:
+        found = extreme(0, length, False)
+        v[found], v[0] = v[0], v[found]
+        return
+    lo, hi, ancestor, limit = 0, length, None, 16
+    while True:
+        if hi - lo <= 16:
+            insertion_sort(v, lo, hi, is_less)
+            return
+        if limit == 0:
+            median_of_medians(lo, hi, index)
+            return
+        limit -= 1
+        pivot_position = choose_pivot(v, lo, hi, is_less)
+        if ancestor is not None and not is_less(ancestor[0], v[pivot_position]):
+            middle = partition(v, lo, hi, pivot_position, lambda a, b: not is_less(b, a), size) + 1
+            if middle > index:
+                return
+            lo += middle
+            index -= middle
+            ancestor = None
+            continue
+        middle = partition(v, lo, hi, pivot_position, is_less, size)
+        if middle < index:
+            ancestor = (v[lo + middle],)
+            lo += middle + 1
+            index -= middle + 1
+        elif middle > index:
+            hi = lo + middle
+        else:
+            return
+
+
+@intrinsic
+def method_sort_unstable(interpreter, result, items):
+    values = list(items_of(items))
+    unstable_sort(values, lambda a, b: interpreter.compare(a, b) < 0,
+                  slice_element_profile(interpreter, receiver_element(interpreter)))
+    items.write(ArrayValue(tuple(values)))
+
+
+@intrinsic
+def method_sort_unstable_by(interpreter, result, items, compare):
+    values = list(items_of(items))
+    unstable_sort(values, lambda a, b: ordering_number(interpreter.call_value(compare, shared(a), shared(b))) < 0,
+                  slice_element_profile(interpreter, receiver_element(interpreter)))
+    items.write(ArrayValue(tuple(values)))
+
+
+@intrinsic
+def method_sort_unstable_by_key(interpreter, result, items, key):
+    pairs = [(interpreter.call_value(key, shared(item)), item) for item in items_of(items)]
+    unstable_sort(pairs, lambda a, b: interpreter.compare(a[0], b[0]) < 0,
+                  slice_element_profile(interpreter, receiver_element(interpreter)))
+    items.write(ArrayValue(tuple(item for _, item in pairs)))
+
+
+@intrinsic
+def method_select_nth_in_place(interpreter, result, items, index, compare=None):
+    values = list(items_of(items))
+    if compare is None:
+        is_less = lambda a, b: interpreter.compare(a, b) < 0
+    else:
+        is_less = lambda a, b: ordering_number(interpreter.call_value(compare, shared(a), shared(b))) < 0
+    select_nth(values, index, is_less, slice_element_profile(interpreter, receiver_element(interpreter))[0])
+    items.write(ArrayValue(tuple(values)))
+
+
+INTRINSICS[".select_nth_in_place_by"] = method_select_nth_in_place
 
 
 def binary_search(interpreter, result, values, probe):
@@ -21105,8 +21503,54 @@ def MutPtr__write(interpreter, result, pointer, value):
 
 
 @intrinsic
+def rust_vec_with_capacity(interpreter, result, capacity):
+    return ArrayValue((), capacity, minimum_capacity(interpreter, interpreter.intrinsic_types[0]))
+
+
+@intrinsic
+def rust_vec_capacity(interpreter, result, items):
+    value = items.read()
+    if rust_layout(interpreter, interpreter.intrinsic_types[0])[0] == 0:
+        return 2 ** 64 - 1
+    return value.length() if value.capacity is None else value.capacity
+
+
+@intrinsic
+def rust_vec_reserve(interpreter, result, items, additional, exact):
+    value = items.read()
+    minimum = minimum_capacity(interpreter, interpreter.intrinsic_types[0])
+    capacity = value.length() if value.capacity is None else value.capacity
+    if minimum == 0 or capacity - value.length() >= additional:
+        return True
+    required = value.length() + additional
+    if required * rust_layout(interpreter, interpreter.intrinsic_types[0])[0] > 2 ** 63 - 1:
+        return False
+    items.write(ArrayValue(value.items, required if exact else grown_capacity(capacity, required, minimum), minimum))
+    return True
+
+
+@intrinsic
+def rust_vec_shrink_to(interpreter, result, items, minimum):
+    value = items.read()
+    capacity = value.length() if value.capacity is None else value.capacity
+    if capacity > minimum and rust_layout(interpreter, interpreter.intrinsic_types[0])[0]:
+        items.write(ArrayValue(value.items, max(value.length(), minimum), value.minimum))
+
+
+@intrinsic
+def rust_vec_spare(interpreter, result, items, slots):
+    spare = interpreter.vector_spares[id(items.binding), items.fields] = Binding(slots, True)
+    return Address(spare)
+
+
+@intrinsic
 def rust_vec_set_len(interpreter, result, items, length):
     current = items.read()
+    spare = interpreter.vector_spares.pop((id(items.binding), items.fields), None) if type(items) is Address else None
+    if spare is not None and current.length() < length <= current.length() + spare.value.length():
+        written = spare.value.items[:length - current.length()]
+        items.write(ArrayValue((*current.items, *(slot.fields[0].fields[0] for slot in written))))
+        return
     if length > current.length():
         raise RustPanic(f"set_len({length}) beyond the {current.length()} elements written to this Vec")
     items.write(ArrayValue(current.items[:length]))
