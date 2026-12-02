@@ -4830,6 +4830,10 @@ pub mod time {
         type Output = Duration;
         fn mul(self, factor: u32) -> Duration { self.checked_mul(factor).expect("overflow when multiplying duration by scalar") }
     }
+    impl crate::ops::Mul<Duration> for u32 {
+        type Output = Duration;
+        fn mul(self, rhs: Duration) -> Duration { rhs * self }
+    }
     impl crate::ops::Div<u32> for Duration {
         type Output = Duration;
         fn div(self, divisor: u32) -> Duration { self.checked_div(divisor).expect("divide by zero error when dividing duration by scalar") }
