@@ -8415,6 +8415,7 @@ class Checker:
         self.error_conversions = []
         self.constant_bindings = {}
         self.constant_names = {}
+        self.path_receivers = {}
         self.mutable_places = set()
         self.deref_sources = {}
         self.pretyped = {}
@@ -11682,8 +11683,12 @@ class Checker:
             representative = "f64" if base.float_literal else "i32"
             if not any(name in trait.methods and self.implements(representative, trait_name)
                        for trait_name, trait in self.program.traits.items()):
-                kind = "float" if base.float_literal else "integer"
-                raise expr.token.error(f"can't call method `{name}` on ambiguous numeric type `{{{kind}}}`")
+                if id(expr) in self.path_receivers:
+                    base = self.path_receivers[id(expr)]
+                    self.require(actual.inner if isinstance(actual, ReferenceType) else actual, base, expr.token)
+                else:
+                    kind = "float" if base.float_literal else "integer"
+                    raise expr.token.error(f"can't call method `{name}` on ambiguous numeric type `{{{kind}}}`")
         if base in FLOAT_TYPES and name in {*FLOAT_PREDICATES, "abs", "sqrt"} and not rest and expr.type_arguments is None:
             if isinstance(actual, ReferenceType):
                 original = Expr("deref", original.token, (original, False))
@@ -12461,6 +12466,7 @@ class Checker:
                 if not traits:
                     # Built-in methods like `str::len(s)` or `f64::sqrt(x)` take their receiver first.
                     method = Expr("method", replace(expr.token, text=name), expr.args)
+                    self.path_receivers[id(method)] = owner
                     result = self.method_type(method, scope, expected)
                     expr.kind, expr.token, expr.args = method.kind, method.token, method.args
                     for table in (self.program.call_types, self.program.call_functions, self.program.dispatches):
