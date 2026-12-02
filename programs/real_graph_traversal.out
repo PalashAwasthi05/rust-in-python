@@ -1,0 +1,16 @@
+0
+7 nodes, 9 edges
+tests
+  app
+    std
+    serde
+    log
+      core
+      alloc
+post-order: core alloc std serde log app tests
+topo: Ok(["tests", "app", "log", "serde", "std", "alloc", "core"])
+path: Some(["tests", "app", "std", "core"])
+path: None
+cyclic topo: Err(["a", "b", "c"])
+{0: ["core"], 1: ["alloc", "log", "serde", "tests"], 2: ["std"], 3: ["app"]}
+leaves ["core"]

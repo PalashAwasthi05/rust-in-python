@@ -1,0 +1,55 @@
+0
++--------------------+
+|Rust       is      a|
+|multi-paradigm,     |
+|general-purpose     |
+|programming language|
+|that      emphasizes|
+|performance,    type|
+|safety,          and|
+|concurrency.      It|
+|enforces      memory|
+|safety   without   a|
+|garbage   collector:|
+|supercalifragilistic|
+|expialidocious!     |
++--------------------+
++--------------------------------+
+|Rust    is   a   multi-paradigm,|
+|general-purpose      programming|
+|language     that     emphasizes|
+|performance,  type  safety,  and|
+|concurrency.  It enforces memory|
+|safety    without    a   garbage|
+|collector:                      |
+|supercalifragilisticexpialidocio|
+|us!                             |
++--------------------------------+
+[   Ünïcödé    ] [       Ünïcödé] [Ünïcödé-------]
+[  wörds äre   ] [     wörds äre] [wörds äre-----]
+[  wrâpped by  ] [    wrâpped by] [wrâpped by----]
+[ chàracters,  ] [   chàracters,] [chàracters,---]
+[  nöt bytes   ] [     nöt bytes] [nöt bytes-----]
+001: Ünïcödé
+002: wörds äre
+003: wrâpped by
+004: chàracters,
+005: nöt bytes
+total=5
+parseHttpRequest     snake=parse_http_request       camel=parseHttpRequest
+XMLHttpRequest       snake=x_m_l_http_request       camel=xMLHttpRequest
+already_snake        snake=already_snake            camel=alreadySnake
+kebab-case-name      snake=kebab_case_name          camel=kebabCaseName
+ÀlaCarteMenu         snake=àla_carte_menu           camel=àlaCarteMenu
+The Quick Brown Fox — Élan Vital
+"padded\t\n"
+"abc"
+["a", "b", "", "c", ""]
+["a", "b", "", "c"]
+["one", "two  three"]
+["three", "one two "]
+[1, 6, 9, 19]
+["line1", "line2", "line3"]
+     abc|日本      |   mid   |
+***** centered ******
+[(4, 'ü'), (6, 'ß')]

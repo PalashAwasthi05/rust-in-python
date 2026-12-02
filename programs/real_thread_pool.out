@@ -1,0 +1,12 @@
+0
+Some(PoolCreationError("pool size must be positive"))
+Shutting down 3 workers, 7 jobs handled
+job 1: HTTP/1.1 200 OK -> "hello"
+job 2: HTTP/1.1 200 OK -> "slept"
+job 3: HTTP/1.1 200 OK -> "about us"
+job 4: HTTP/1.1 404 NOT FOUND -> "oops"
+job 5: HTTP/1.1 200 OK -> "hello"
+job 6: HTTP/1.1 200 OK -> "610"
+job 7: HTTP/1.1 200 OK -> "55"
+Result: 2800
+HI FROM THE THREAD

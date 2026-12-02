@@ -1,0 +1,22 @@
+0
+Stack { items: [1, 2, 3] } peek=Some(3) len=3
+borrowed rev [20, 10, 3, 2, 1]
+20 10 3 2 1 
+pop Some(20)
+Stack { items: ["A", "B", "C"] } -> ["C", "B", "A"] empty=true
+evicted [None, None, None, None, Some(1), Some(4), Some(9)]
+ring [16, 25, 36, 49]
+[    -2    -1     0]
+[     1     2     3]
+[    -4    12]
+[    14   -42]
+c == c.clone(): true
+[  2.25     0]
+[     00.0625]
+Length { value: 12.5, unit: PhantomData<real_generic_containers::Feet> } -> 3.8100 m
+default Length { value: 0.0, unit: PhantomData<real_generic_containers::Meters> }
+queued x
+queued y
+rejected "z"
+xy
+Some(9) Some(1.5) None

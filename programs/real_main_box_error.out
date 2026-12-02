@@ -1,0 +1,9 @@
+1
+["apple", "pear"] -> 1.75
+["apple", "kiwi"] -> error: key "kiwi" not found
+["melon"] -> error: invalid number: invalid float literal
+["refund"] -> error: negative price for refund: -2
+[] -> 0.00
+downcast ok: NotFound { key: "x" }
+true
+about to fail

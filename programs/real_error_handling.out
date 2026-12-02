@@ -1,0 +1,21 @@
+0
+error: io error: No such file or directory (os error 2)
+  caused by: No such file or directory (os error 2)
+"created"
+"port = 8080\n"
+ok Config { port: 8080, workers: 4 }
+error: line 2: invalid digit found in string
+  caused by: invalid digit found in string
+error: missing key port
+error: line 1: number too large to fit in target type
+  caused by: number too large to fit in target type
+error: line 3: invalid digit found in string
+  caused by: invalid digit found in string
+ok Config { port: 22, workers: 16 }
+Parse { line: 1, source: ParseIntError { kind: InvalidDigit } }
+Err(ParseIntError { kind: Empty })
+Err(ParseIntError { kind: InvalidDigit })
+Ok(6)
+[7, 9] 1
+No such file or directory (os error 2) / NotFound
+cleaned: true

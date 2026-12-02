@@ -1,0 +1,20 @@
+0
+keys [a,b,c]
+get a = Some(1)
+put d evicts Some(("b", 2))
+keys [c,a,d]
+get b = None
+put c=30 evicts None
+keys [a,d,c] get c = Some(30)
+put e evicts Some(("a", 1))
+hits 2 misses 1
+[9, 25, 9, 49, 81, 9, 121, 25, 9, 144, 49]
+hits 3 misses 8 ratio 27.3%
+resident [5,3,12,7]
+[3, 4, 5, 1, 2]
+[0, 3, 5, 1, 2] front=Some(0) back=Some(2) len=5
+slices total 5
+[0, 1, 2, 3, 5] contains 3: true binary_search(5): Ok(4)
+drained [1, 2] left [0, 3, 5]
+Some(("x", [1])) [y,z]
+zero cap panics: true

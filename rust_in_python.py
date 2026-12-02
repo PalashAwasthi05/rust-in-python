@@ -60,10 +60,13 @@ class RustPanic(Exception):
     location = None
     # A Box<dyn Any + Send> from panic_any or resume_unwind; other panics carry their message.
     payload = None
-    # panic!("text") without arguments carries a &'static str instead of a String.
-    literal = False
     resumed = False
     reported = False
+
+    def __init__(self, *args, literal=False):
+        super().__init__(*args)
+        # panic!("text") without arguments, and std's fixed messages such as overflow, carry a &'static str.
+        self.literal = literal
 
 
 PANIC_PREFIXES = {"panic": "explicit panic", "unreachable": "internal error: entered unreachable code",
@@ -988,6 +991,7 @@ OPTION = MODULE_SEPARATOR.join(("core", "option", "Option"))
 RESULT = MODULE_SEPARATOR.join(("core", "result", "Result"))
 VEC = MODULE_SEPARATOR.join(("alloc", "vec", "Vec"))
 BOX = MODULE_SEPARATOR.join(("alloc", "boxed", "Box"))
+ASSERT_UNWIND_SAFE = MODULE_SEPARATOR.join(("std", "panic", "AssertUnwindSafe"))
 CONST_POINTER = MODULE_SEPARATOR.join(("std", "ptr", "ConstPtr"))
 MUT_POINTER = MODULE_SEPARATOR.join(("std", "ptr", "MutPtr"))
 RAW_POINTERS = {CONST_POINTER, MUT_POINTER}
@@ -1239,7 +1243,7 @@ SCALAR_STD = "pub mod num {\n    pub use crate::num_wrapping::{Saturating, Wrapp
     pub struct TryFromIntError(pub(crate) IntErrorKind);
     impl crate::fmt::Display for TryFromIntError {
         fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
-            write!(f, "out of range integral type conversion attempted")
+            write!(f, "{}", ParseIntError { kind: self.0 })
         }
     }
     impl crate::str::FromStr for bool {
@@ -1320,6 +1324,7 @@ GATHER_TRAITS = {"collect": (MODULE_SEPARATOR.join(("std", "iter", "FromIterator
                  "sum": (MODULE_SEPARATOR.join(("std", "iter", "Sum")), "sum"),
                  "product": (MODULE_SEPARATOR.join(("std", "iter", "Product")), "product")}
 LAZY = MODULE_SEPARATOR.join(("std", "iter", "Lazy"))
+REV = MODULE_SEPARATOR.join(("std", "iter", "Rev"))
 PATTERN = MODULE_SEPARATOR.join(("std", "str", "Pattern"))
 CONVERT_FROM = MODULE_SEPARATOR.join(("std", "convert", "From"))
 DEREF = MODULE_SEPARATOR.join(("std", "ops", "Deref"))
@@ -1388,8 +1393,8 @@ BUILTIN_OPERATORS.update({MODULE_SEPARATOR.join(("std", "ops", trait + "Assign")
 BUILTIN_METHOD_ARITIES = {name: 1 for name in (
     "is_some", "is_none", "is_ok", "is_err", "unwrap", "len", "is_empty", "to_string", "to_owned", "clone",
     "abs", "sqrt", "is_nan", "is_finite", "chars", "bytes", "iter", "into_iter", "trim", "to_uppercase",
-    "to_lowercase", "as_str", "pop")}
-BUILTIN_METHOD_ARITIES.update({"expect": 2, "unwrap_or": 2, "push": 2, "push_str": 2, "contains": 2})
+    "to_lowercase", "as_str", "as_mut_str", "as_slice", "as_mut_slice", "clear", "pop")}
+BUILTIN_METHOD_ARITIES.update({"expect": 2, "unwrap_or": 2, "push": 2, "push_str": 2, "contains": 2, "truncate": 2})
 PRELUDE_OWNERS = {MODULE_SEPARATOR.join(parts) for parts in (
     ("core", "option", "Option"), ("core", "result", "Result"), ("alloc", "vec", "Vec"), ("alloc", "string", "String"),
     ("alloc", "boxed", "Box"))}
@@ -1531,6 +1536,7 @@ VALUE_KINDS = {"fn", "const", "static"}
 CFG_FLAGS = {"debug_assertions", "unix"}
 CFG_VALUES = {"target_family": {"unix"}, "target_pointer_width": {"64"}, "target_endian": {"little"},
               "panic": {"unwind"}, "target_os": {sys.platform.replace("darwin", "macos")},
+              "target_arch": {os.uname().machine.replace("arm64", "aarch64")},
               "target_has_atomic": {"8", "16", "32", "64", "ptr"}}
 
 
@@ -1695,7 +1701,7 @@ class Modules:
                         raise attribute.items[2].error("module path must be a string literal")
                     custom_path = decode_string(attribute.items[2])
                 else:
-                    kept_attributes.extend(items[index:position + 1])
+                    (output if inner else kept_attributes).extend(items[index:position + 1])
                 index = position + 1
             if index >= len(items):
                 output.extend(kept_attributes)
@@ -3953,6 +3959,8 @@ def callable_signature(annotation):
     """Return the call signature a type promises through an Fn-family bound."""
     if isinstance(annotation, FunctionType):
         return annotation
+    if isinstance(annotation, ReferenceType):
+        return callable_signature(annotation.inner)
     if isinstance(annotation, TypeParameter):
         bindings = annotation.associated_bindings.items()
     elif isinstance(annotation, OpaqueType):
@@ -4227,6 +4235,17 @@ class Program:
                         arguments = binding.match_arguments(annotation.arguments)
                         if arguments is not None:
                             return self.normalize(substitute(kind, arguments), (*seen, annotation))
+                signature = callable_signature(owner) if isinstance(owner, TypeParameter) else None
+                if signature is not None:
+                    # impl<R, F: FnOnce() -> R> Trait for F { type Output = R; } projects through F's own signature.
+                    for impl in self.impls:
+                        template = callable_signature(impl.target) if impl.target in impl.parameters else None
+                        arguments = {impl.target: owner}
+                        if (impl.trait == trait.name.text and template is not None and annotation.item in impl.associated
+                                and not impl.associated[annotation.item].parameters
+                                and match_types(template, signature, impl.parameters, arguments)):
+                            return self.normalize(substitute(impl.associated[annotation.item].body, arguments),
+                                                  (*seen, annotation))
                 if not isinstance(owner, (TypeParameter, TypeVariable)):
                     wanted = annotation.trait_arguments
                     implementation = self.implementation(
@@ -4531,7 +4550,17 @@ class Program:
             if annotation.name in WEAK_TYPES:
                 return trait == "Debug"
             return self.implements(annotation.arguments[0], trait, assumed, seen=seen)
+        if isinstance(annotation, AppliedType) and annotation.name == ASSERT_UNWIND_SAFE and trait in CALLABLE_TRAITS:
+            return trait == "FnOnce" and self.implements(annotation.arguments[0], trait, assumed, seen=seen)
+        if isinstance(annotation, ReferenceType) and trait in CALLABLE_TRAITS:
+            # &F calls F through a shared borrow, so it needs F: Fn; &mut F needs F: FnMut and is never Fn.
+            if annotation.mutable and trait == "Fn":
+                return False
+            return self.implements(annotation.inner, "FnMut" if annotation.mutable else "Fn", assumed, seen=seen)
         if is_box(annotation):
+            if trait == "Clone" and (annotation.arguments[0] == "str" or isinstance(annotation.arguments[0], SliceType)):
+                return annotation.arguments[0] == "str" or self.implements(annotation.arguments[0].element, trait,
+                                                                            assumed, seen=seen)
             if trait in {"Clone", "Debug", "Display", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", *CALLABLE_TRAITS}:
                 return self.implements(annotation.arguments[0], trait, assumed, seen=seen)
             if trait in {"Copy", "Default"}:
@@ -9000,12 +9029,13 @@ class Checker:
     def require_callable(self, owner, signature, token):
         """Tie a value's call signature to an Fn-family bound, now or once it is known."""
         resolved = self.resolve(owner)
+        while (isinstance(resolved, ReferenceType) or is_box(resolved)
+               or isinstance(resolved, AppliedType) and resolved.name == ASSERT_UNWIND_SAFE):
+            resolved = self.resolve(resolved.inner if isinstance(resolved, ReferenceType) else resolved.arguments[0])
         if isinstance(resolved, TypeVariable):
             self.callable_hints[resolved] = signature
             self.callable_requirements.append((resolved, signature, token))
             return
-        while isinstance(resolved, ReferenceType) or is_box(resolved):
-            resolved = self.resolve(resolved.inner if isinstance(resolved, ReferenceType) else resolved.arguments[0])
         actual = callable_signature(resolved)
         if actual is None:
             if resolved == NEVER:
@@ -10068,9 +10098,11 @@ class Checker:
             self.check_dyn_conversion(self.resolve(result.arguments[0]).arguments[0],
                                       self.resolve(expected.arguments[0]).arguments[0], expr.token)
             result = expected
-        elif (isinstance(expected, AppliedType) and expected.name in RAW_POINTERS and isinstance(result, ReferenceType)
+        elif (isinstance(result, ReferenceType) and isinstance(expected, AppliedType) and expected.name in RAW_POINTERS
               and (result.mutable or expected.name == CONST_POINTER)):
-            # `&mut x` coerces to `*mut T` and `*const T`, and `&x` to `*const T`, as if cast.
+            # &T and &mut T coerce to raw pointers, as in `ptr::eq(&a, &b)` or `let p: *const T = &x;`.
+            if expected.arguments[0] is None:
+                expected = AppliedType(expected.name, (result.inner,))
             self.require(result.inner, expected.arguments[0], expr.token)
             original = replace(expr)
             for table in (self.program.call_types, self.program.call_functions, self.program.dispatches):
@@ -10392,7 +10424,10 @@ class Checker:
                 raise token.error("? requires a function returning the same enum family")
             if actual.name == RESULT:
                 source, target = self.resolve(actual.arguments[1]), self.resolve(enclosing.arguments[1])
-                if isinstance(source, TypeVariable) or isinstance(target, TypeVariable) or source == target:
+                # `s.parse()?` whose parsed type is still being inferred leaves the error type open until then.
+                pending = isinstance(source, AssociatedType) and isinstance(self.resolve(source.owner), TypeVariable)
+                if not pending and (isinstance(source, TypeVariable) or isinstance(target, TypeVariable)
+                                    or source == target):
                     self.require(source, target, token)
                 else:
                     self.error_conversions.append((source, target, token, expr))
@@ -10711,7 +10746,7 @@ class Checker:
             actual = [self.type_of(value, scope, ctor.fields[index][1])
                       for index, (_, value) in zip(indices, fields)]
             for index, kind in zip(indices, actual):
-                self.require(kind, ctor.fields[index][1], token)
+                self.require_argument(kind, ctor.fields[index][1], token)
             if update:
                 if self.program.constructors[token.text].annotation != token.text:
                     raise token.error("struct update requires a struct constructor")
@@ -10970,7 +11005,10 @@ class Checker:
                 operands = list(args)
                 types = [left, right]
                 for index in range(2):
-                    while isinstance(types[index], ReferenceType) and self.numeric_like(types[index].inner):
+                    # `total + x` with x: &_ from a not-yet-inferred collection also reads through the reference.
+                    while isinstance(types[index], ReferenceType) and (self.numeric_like(types[index].inner) or (
+                            isinstance(self.resolve(types[index].inner), TypeVariable)
+                            and self.numeric_like(types[1 - index]))):
                         operands[index] = Expr("deref", operands[index].token, (operands[index], False))
                         self.program.expr_types[id(operands[index])] = types[index].inner
                         types[index] = self.resolve(types[index].inner)
@@ -11458,7 +11496,8 @@ class Checker:
         elif (isinstance(callee, (TypeParameter, OpaqueType)) and self.implements(callee, "FnMut")
               and not self.implements(callee, "Fn")):
             CaptureContext.mark_mutable(scope, expr.args[0])
-        while isinstance(callee, ReferenceType) or is_box(callee):
+        while (isinstance(callee, ReferenceType) or is_box(callee)
+               or isinstance(callee, AppliedType) and callee.name == ASSERT_UNWIND_SAFE):
             callee = self.resolve(callee.inner if isinstance(callee, ReferenceType) else callee.arguments[0])
         if not isinstance(callee, FunctionType) and callable_signature(callee) is not None:
             callee = self.resolve(callable_signature(callee))
@@ -11573,7 +11612,9 @@ class Checker:
                 self.type_of(original, scope)
             expr.kind, expr.args = "float_method", (original,)
             return "bool" if name in FLOAT_PREDICATES else base
-        if isinstance(actual, IteratorType) and name in {"rev", "into_iter"} and not rest and expr.type_arguments is None:
+        if (isinstance(actual, IteratorType) and name in {"rev", "into_iter"} and not rest and expr.type_arguments is None
+                and not (name == "rev" and isinstance(reversed_type := self.program.normalize(expected), AppliedType)
+                         and reversed_type.name == REV)):
             expr.kind, expr.args = ("reverse_iterator" if name == "rev" else "group"), (original,)
             return replace(actual, source=("rev", actual)) if name == "rev" else actual
         if isinstance(actual, IteratorType) and name == "map":
@@ -12042,6 +12083,11 @@ class Checker:
             resolved = self.resolve(result)
             if name == "collect" and is_vector(resolved):
                 self.require(iterator.item, resolved.arguments[0], token)
+            elif (name == "collect" and isinstance(resolved, AppliedType) and resolved.name in {OPTION, RESULT}
+                  and is_vector(self.resolve(resolved.arguments[0]))):
+                # Result<Vec<_>, _> and Option<Vec<_>> collect Results or Options of the element type.
+                element = self.resolve(resolved.arguments[0]).arguments[0]
+                self.require(iterator.item, AppliedType(resolved.name, (element, *resolved.arguments[1:])), token)
             elif name in {"sum", "product"} and resolved in NUMBER_TYPES:
                 item = iterator.item.inner if isinstance(iterator.item, ReferenceType) else iterator.item
                 pending = self.resolve(item)
@@ -12457,6 +12503,13 @@ class Checker:
                    for method in [trait.methods[name]]}
         if len(arities) == 1:
             return arities.pop()
+        if owner in self.program.types:
+            # A blanket impl's method named through an implementing type, like `Celsius::to_string`.
+            arities = {len(trait.methods[name].params) for trait in self.program.traits.values()
+                       if name in trait.methods and not trait.methods[name].associated_const
+                       and self.implements(owner, trait.name.text)}
+            if len(arities) == 1:
+                return arities.pop()
         if owner in self.parameters:
             for bound in self.program.trait_closure(self.parameters[owner].bounds):
                 trait = self.program.traits.get(bound)
@@ -13731,7 +13784,8 @@ class Ownership:
             for item, expected in parts:
                 annotation = self.annotation(item)
                 if isinstance(annotation, ReferenceType) and not is_static_reference(expected):
-                    cursor, loan = self.lower_reference(item, scope, cursor, extend_to=extend_to)
+                    reborrow = expected if annotation.mutable and isinstance(expected, ReferenceType) else None
+                    cursor, loan = self.lower_reference(item, scope, cursor, reborrow=reborrow, extend_to=extend_to)
                 elif holds_references(annotation):
                     cursor, loan = self.lower_holding(item, scope, cursor, extend_to=extend_to)
                 else:
@@ -14246,6 +14300,12 @@ class Ownership:
             cursor, loan = self.lower_reference(expr, scope, cursor)
             cursor, holder = self.keep_loan(cursor, loan, expr.token)
             return self.emit(cursor, "static_reference", holder, expr.token)
+        actual = self.annotation(expr)
+        if (isinstance(expected, ReferenceType) and isinstance(actual, ReferenceType) and actual.mutable
+                and ungroup(expr).kind == "name"):
+            # A `&mut` local stored in a reference field is reborrowed, not moved.
+            cursor, _ = self.lower_reference(expr, scope, cursor, reborrow=expected)
+            return cursor
         return self.lower(expr, scope, cursor)
 
     def lower_closure(self, expr, scope, cursor, *, consume=True):
@@ -14662,7 +14722,7 @@ def checked(value, token, integer="i32", *, runtime=False, operation=None):
         message = f"{integer} arithmetic overflow"
         if runtime and operation in OVERFLOW_OPERATIONS:
             message = f"attempt to {OVERFLOW_OPERATIONS[operation]} with overflow"
-        raise RustPanic(message) if runtime else token.error(message)
+        raise RustPanic(message, literal=True) if runtime else token.error(message)
     return value
 
 
@@ -14750,7 +14810,7 @@ def binary(word, left, right, token, integer="i32", *, runtime=False):
     if word in SHIFTS:
         if not 0 <= right < INTEGER_WIDTHS[integer]:
             if runtime:
-                raise RustPanic(f"attempt to shift {'left' if word == '<<' else 'right'} with overflow")
+                raise RustPanic(f"attempt to shift {'left' if word == '<<' else 'right'} with overflow", literal=True)
             raise token.error("shift amount is outside the integer width")
         if not runtime:
             checked(left, token, integer)
@@ -14761,19 +14821,19 @@ def binary(word, left, right, token, integer="i32", *, runtime=False):
     if word in ARITHMETIC:
         value = ARITHMETIC[word](left, right)
         if runtime and integer in INTEGER_BOUNDS and not INTEGER_BOUNDS[integer][0] <= value < INTEGER_BOUNDS[integer][1]:
-            raise RustPanic(f"attempt to {RUNTIME_OPERATIONS.get(word, 'compute')} with overflow")
+            raise RustPanic(f"attempt to {RUNTIME_OPERATIONS.get(word, 'compute')} with overflow", literal=True)
         return checked(value, token, integer, runtime=runtime)
     if right == 0:
         if runtime:
             raise RustPanic("attempt to divide by zero" if word == "/" else
-                            "attempt to calculate the remainder with a divisor of zero")
+                            "attempt to calculate the remainder with a divisor of zero", literal=True)
         raise token.error("division by zero")
     quotient = abs(left) // abs(right)
     if (left < 0) != (right < 0):
         quotient = -quotient
     if runtime and integer in INTEGER_BOUNDS and quotient >= INTEGER_BOUNDS[integer][1]:
         raise RustPanic("attempt to divide with overflow" if word == "/" else
-                        "attempt to calculate the remainder with overflow")
+                        "attempt to calculate the remainder with overflow", literal=True)
     checked(quotient, token, integer, runtime=runtime)
     return quotient if word == "/" else left - quotient * right
 
@@ -14784,7 +14844,7 @@ RUNTIME_OPERATIONS = {"+": "add", "-": "subtract", "*": "multiply"}
 def negated(value, integer):
     lower, upper = INTEGER_BOUNDS[integer]
     if not lower <= -value < upper:
-        raise RustPanic("attempt to negate with overflow")
+        raise RustPanic("attempt to negate with overflow", literal=True)
     return -value
 
 
@@ -14979,8 +15039,10 @@ def debug_format(value, annotation, spec):
     """Debug formatting: like the std impls, every leaf sees the formatter's width, fill, and flags."""
     while isinstance(value, (Address, DynAddress, SliceAddress, StringAddress, BoxValue, RcValue)):
         value = value.read()
-    while isinstance(annotation, ReferenceType):
-        annotation = annotation.inner
+    while isinstance(annotation, ReferenceType) or is_box(annotation):
+        annotation = annotation.inner if isinstance(annotation, ReferenceType) else annotation.arguments[0]
+    if isinstance(annotation, DynType) and annotation.trait == MODULE_SEPARATOR.join(("std", "any", "Any")):
+        return "Any { .. }"
     if isinstance(value, WeakValue):
         return "(Weak)"
     if USER_FORMAT is not None and isinstance(value, Value):
@@ -15026,7 +15088,7 @@ def debug_format(value, annotation, spec):
             if len(parts) == 1 and not spec.alternate:
                 return f"({parts[0]},)"
             return debug_join("(", parts, ")", spec.alternate)
-        kinds = [kind if kind in NUMBER_TYPES else None for _, kind in ctor.fields]
+        kinds = [kind if kind in NUMBER_TYPES or is_box(kind) else None for _, kind in ctor.fields]
         parts = [debug_format(item, kind, spec) for item, kind in zip(value.fields, kinds)]
         if ctor.style == "tuple":
             return debug_join(f"{name}(", parts, ")", spec.alternate)
@@ -15310,7 +15372,7 @@ class Interpreter:
         if iterator:
             collection, borrowed = iterator.collection, iterator.borrowed
         else:
-            borrowed = isinstance(annotation, ReferenceType)
+            borrowed = isinstance(concrete, ReferenceType)
         stored = collection.read() if borrowed else collection
         if iterator and iterator.string_mode:
             values = map(Character, stored) if iterator.string_mode == "chars" else stored.encode("utf-8")
@@ -15652,8 +15714,9 @@ class Interpreter:
 
     def call_value(self, callee, *arguments):
         """Call a closure, function pointer, or reference to one from Python."""
-        while isinstance(callee, (Address, BoxValue, DynAddress)):
-            callee = callee.read()
+        while isinstance(callee, (Address, BoxValue, DynAddress)) or (
+                isinstance(callee, Value) and callee.constructor.path == ASSERT_UNWIND_SAFE):
+            callee = callee.read() if not isinstance(callee, Value) else callee.fields[0]
         return self.call(callee.name, arguments, callee.arguments, callee.environment)
 
     def equal(self, left, right):
@@ -15770,7 +15833,8 @@ class Interpreter:
         align = {"<": 1, ">": 2, "^": 3}.get(spec.align if spec is not None else None, 0)
         return Value(ctor, ("", alternate, optional(width), optional(precision),
                             Character(spec.fill if spec is not None else " "), align,
-                            bool(spec is not None and spec.sign == "+"), bool(spec is not None and spec.zero),
+                            bool(spec is not None and spec.sign == "+"), bool(spec is not None and spec.sign == "-"),
+                            bool(spec is not None and spec.zero),
                             " xX".index(spec.debug_hex) if spec is not None and spec.debug_hex else 0))
 
     def call_trait_method(self, trait, name, receiver, values):
@@ -15911,9 +15975,9 @@ class Interpreter:
     @staticmethod
     def formatter_spec(stored, kind):
         """The FormatSpec a std::fmt::Formatter value carries."""
-        _, alternate, width, precision, fill, align, plus, zero, debug_hex = stored.fields
+        _, alternate, width, precision, fill, align, plus, minus, zero, debug_hex = stored.fields
         return FormatSpec(kind, str(fill), {1: "<", 2: ">", 3: "^"}.get(align),
-                          "+" if plus else None, alternate, zero,
+                          "+" if plus else "-" if minus else None, alternate, zero,
                           width.fields[0] if width.fields else 0, precision.fields[0] if precision.fields else None,
                           " xX"[debug_hex].strip() if kind == "?" else "")
 
@@ -16442,8 +16506,9 @@ class Interpreter:
                                         for parameter, value in arguments.items()}, environment)
         if kind == "indirect_call":
             callee = owned = self.eval(args[0], scope)
-            while isinstance(callee, (Address, BoxValue, DynAddress)):
-                callee = callee.read()
+            while isinstance(callee, (Address, BoxValue, DynAddress)) or (
+                    isinstance(callee, Value) and callee.constructor.path == ASSERT_UNWIND_SAFE):
+                callee = callee.read() if not isinstance(callee, Value) else callee.fields[0]
             values = tuple(self.eval(argument, scope) for argument in args[1:])
             result = self.call(callee.name, values, callee.arguments, callee.environment)
             if self.track_drops and id(args[0]) in self.program.moves:
@@ -16486,7 +16551,9 @@ class Interpreter:
                 message = f"called `Result::{token.text}()` on an `{actual}` value"
             if actual == "Err":
                 message += f": {display(value.fields[0], True)}"
-            raise located_panic(message, token)
+            error = located_panic(message, token)
+            error.literal = actual == "None" and token.text != "expect"
+            raise error
         if kind == "vector_method":
             address = self.eval(args[0], scope)
             if token.text in {"as_slice", "as_mut_slice"}:
@@ -16955,7 +17022,8 @@ class Interpreter:
                     result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
                     return self.builtin_operator(symbol, values, receiver, result, token)
                 if implementation is None and trait == "Clone" and name == "clone":
-                    return self.clone_value(map_of(values[0]))
+                    return self.clone_value(values[0].read() if isinstance(values[0], (Address, DynAddress))
+                                            else map_of(values[0]))
                 if implementation is None and trait == "Default" and name == "default":
                     return self.default_value(receiver)
                 if implementation is None and trait in {"PartialEq", "PartialOrd", "Ord"} and name in {
@@ -17026,8 +17094,7 @@ class Interpreter:
                         self.drop_value(value)
             if kind == "panic":
                 # Literal arguments are inlined into the format string, so the payload stays a &'static str.
-                raise macro_panic(token, rendered, literal=token.text == "panic" and all(
-                    ungroup(value).kind == "literal" for value in values))
+                raise macro_panic(token, rendered, literal=all(ungroup(value).kind == "literal" for value in values))
             if kind == "format":
                 return rendered
             destination = sys.stderr if token.text in {"eprint", "eprintln"} else self.stdout
@@ -17426,7 +17493,7 @@ def method_split_at(interpreter, result, items, middle):
     else:
         values = items_of(items)
         if middle > len(values):
-            raise RustPanic("mid > len")
+            raise RustPanic("mid > len", literal=True)
         parts = (shared(ArrayValue(values[:middle])), shared(ArrayValue(values[middle:])))
     return Value(interpreter.program.layout(result)[1][0], parts)
 
@@ -17613,7 +17680,7 @@ def method_windows(interpreter, result, items, size):
 @intrinsic
 def method_chunks(interpreter, result, items, size):
     if size == 0:
-        raise RustPanic("chunk size must be non-zero")
+        raise RustPanic("chunk size must be non-zero", literal=True)
     count = len(items_of(items))
     return views(items, ((start, min(start + size, count)) for start in range(0, count, size)))
 
@@ -17621,7 +17688,7 @@ def method_chunks(interpreter, result, items, size):
 @intrinsic
 def method_chunks_exact(interpreter, result, items, size):
     if size == 0:
-        raise RustPanic("chunk size must be non-zero")
+        raise RustPanic("chunk size must be non-zero", literal=True)
     count = len(items_of(items)) // size * size
     return views(items, ((start, start + size) for start in range(0, count, size)))
 
@@ -17629,7 +17696,7 @@ def method_chunks_exact(interpreter, result, items, size):
 @intrinsic
 def method_rchunks(interpreter, result, items, size):
     if size == 0:
-        raise RustPanic("chunk size must be non-zero")
+        raise RustPanic("chunk size must be non-zero", literal=True)
     count = len(items_of(items))
     return views(items, ((max(stop - size, 0), stop) for stop in range(count, 0, -size)))
 
@@ -17911,6 +17978,23 @@ def rust_range_inclusive_next(interpreter, result, address):
     done = interpreter.compare(start, end) == 0
     address.write(Value(value.constructor, (start if done else range_step(start, None, 1), end, done)))
     return option(interpreter, result, start)
+
+
+@intrinsic
+def rust_range_inclusive_nth(interpreter, result, address, n):
+    value = address.read()
+    start, end, exhausted = value.fields
+    if isinstance(start, Character):
+        for _ in range(n):
+            rust_range_inclusive_next(interpreter, result, address)
+        return rust_range_inclusive_next(interpreter, result, address)
+    if exhausted or start > end:
+        return option(interpreter, result)
+    if start + n >= end:
+        address.write(Value(value.constructor, (end, end, True)))
+        return option(interpreter, result, end) if start + n == end else option(interpreter, result)
+    address.write(Value(value.constructor, (start + n + 1, end, False)))
+    return option(interpreter, result, start + n)
 
 
 @intrinsic
@@ -18329,18 +18413,17 @@ ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 @intrinsic
 def method_to_uppercase(interpreter, result, text):
-    value = text_of(text)
-    if isinstance(value, Character):
-        return lazy(map(Character, value.upper()))
-    return value.upper()
+    return text_of(text).upper()
 
 
 @intrinsic
 def method_to_lowercase(interpreter, result, text):
-    value = text_of(text)
-    if isinstance(value, Character):
-        return lazy(map(Character, value.lower()))
-    return value.lower()
+    return text_of(text).lower()
+
+
+@intrinsic
+def rust_char_case_mapping(interpreter, result, character, upper):
+    return lazy(map(Character, character.upper() if upper else character.lower()))
 
 
 @intrinsic
@@ -18524,7 +18607,7 @@ def method_from_u32(interpreter, result, code):
 @intrinsic
 def method_from_digit(interpreter, result, number, radix):
     if radix > 36:
-        raise RustPanic("from_digit: radix is too high (maximum 36)")
+        raise RustPanic("from_digit: radix is too high (maximum 36)", literal=True)
     if number >= radix:
         return option(interpreter, result)
     return option(interpreter, result, Character("0123456789abcdefghijklmnopqrstuvwxyz"[number]))
@@ -18533,7 +18616,7 @@ def method_from_digit(interpreter, result, number, radix):
 def integer_result(value, annotation, operation="multiply"):
     low, high = INTEGER_BOUNDS[annotation]
     if not low <= value < high:
-        raise RustPanic(f"attempt to {operation} with overflow")
+        raise RustPanic(f"attempt to {operation} with overflow", literal=True)
     return value
 
 
@@ -18543,7 +18626,7 @@ def wrap(value, annotation):
 
 @intrinsic
 def method_pow(interpreter, result, base, exponent):
-    return integer_result(base ** exponent, result)
+    return integer_result(base ** exponent, result, "exponentiate")
 
 
 @intrinsic
@@ -19590,18 +19673,11 @@ INTRINSICS["refcell_value"] = rust_cell_value
 
 
 @intrinsic
-def rust_duration_debug(interpreter, result, nanos, formatter):
-    if nanos >= 1_000_000_000:
-        text = f"{format_float(nanos / 1e9, False)}s"
-    elif nanos >= 1_000_000:
-        text = f"{format_float(nanos / 1e6, False)}ms"
-    elif nanos >= 1_000:
-        text = f"{format_float(nanos / 1e3, False)}µs"
-    else:
-        text = f"{nanos}ns"
-    stored = formatter.read()
-    formatter.write(Value(stored.constructor, (stored.fields[0] + text, stored.fields[1])))
-    return interpreter.variant(result, "Ok", None)
+def rust_float_seconds_nanos(interpreter, result, secs):
+    from fractions import Fraction
+    if math.isnan(secs) or math.isinf(secs):
+        return -1
+    return round(Fraction(secs) * 1_000_000_000)
 
 
 @intrinsic
@@ -19613,7 +19689,7 @@ def rust_clock_nanos(interpreter, result):
 @intrinsic
 def rust_wall_nanos(interpreter, result):
     import time
-    return time.time_ns()
+    return time.time_ns() + getattr(interpreter, "clock_offset", 0)
 
 
 @intrinsic
@@ -19680,6 +19756,18 @@ def rust_detached_ref(interpreter, result, value):
     return shared(value)
 
 
+def claim_fd(interpreter, fd):
+    """Number a newly opened descriptor as a fresh rustc binary would see it: the lowest number from 3 not in use."""
+    numbers = interpreter.__dict__.setdefault("virtual_fds", {})
+    taken = set(numbers.values())
+    numbers[fd] = next(number for number in itertools.count(3) if number not in taken)
+    return fd
+
+
+def release_fd(interpreter, fd):
+    interpreter.__dict__.setdefault("virtual_fds", {}).pop(fd, None)
+
+
 def os_call(interpreter, result, action):
     """Ok(action()) for an OS operation, or Err(errno) when it raises, as std's raw OS results."""
     try:
@@ -19696,7 +19784,7 @@ def rust_fs_open(interpreter, result, path, read, write, append, truncate, creat
         flags |= os.O_CREAT | os.O_EXCL
     else:
         flags |= (os.O_CREAT if create else 0) | (os.O_TRUNC if truncate else 0)
-    return os_call(interpreter, result, lambda: os.open(text_of(path), flags, 0o666))
+    return os_call(interpreter, result, lambda: claim_fd(interpreter, os.open(text_of(path), flags, 0o666)))
 
 
 @intrinsic
@@ -19732,6 +19820,7 @@ def rust_fs_seek(interpreter, result, fd, offset, whence):
 
 @intrinsic
 def rust_fs_close(interpreter, result, fd):
+    release_fd(interpreter, fd)
     try:
         os.close(fd)
     except OSError:
@@ -19740,7 +19829,7 @@ def rust_fs_close(interpreter, result, fd):
 
 @intrinsic
 def rust_fs_dup(interpreter, result, fd):
-    return os_call(interpreter, result, lambda: os.dup(fd))
+    return os_call(interpreter, result, lambda: claim_fd(interpreter, os.dup(fd)))
 
 
 @intrinsic
@@ -19757,19 +19846,39 @@ def rust_fs_set_len(interpreter, result, fd, size):
 def rust_fs_describe(interpreter, result, fd):
     import fcntl
     access = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
-    return make_tuple(interpreter, result, os.readlink(f"/proc/self/fd/{fd}"), access != os.O_WRONLY,
-                      access != os.O_RDONLY)
+    return make_tuple(interpreter, result, rust_fs_raw_fd(interpreter, None, fd), os.readlink(f"/proc/self/fd/{fd}"),
+                      access != os.O_WRONLY, access != os.O_RDONLY)
+
+
+@intrinsic
+def rust_fs_raw_fd(interpreter, result, fd):
+    return interpreter.__dict__.setdefault("virtual_fds", {}).get(fd, fd)
+
+
+@intrinsic
+def rust_fs_real_fd(interpreter, result, number):
+    numbers = interpreter.__dict__.setdefault("virtual_fds", {})
+    return next((fd for fd, virtual in numbers.items() if virtual == number), number)
 
 
 @intrinsic
 def rust_fs_stat(interpreter, result, path, follow, fd):
-    import stat
+    import ctypes
 
     def status():
         info = os.stat(fd) if fd >= 0 else os.stat(text_of(path), follow_symlinks=follow)
-        kind = 1 if stat.S_ISDIR(info.st_mode) else 2 if stat.S_ISLNK(info.st_mode) else 0 if stat.S_ISREG(
-            info.st_mode) else 3
-        return make_tuple(interpreter, element_type(result), info.st_size, kind, info.st_mode & 0o7777)
+        birth, buffer = None, ctypes.create_string_buffer(256)
+        libc = ctypes.CDLL(None, use_errno=True)
+        if hasattr(libc, "statx"):
+            location = b"" if fd >= 0 else text_of(path).encode()
+            flags = 0x1000 if fd >= 0 else 0 if follow else 0x100
+            if libc.statx(fd if fd >= 0 else -100, location, flags, 0x800, buffer) == 0 and int.from_bytes(
+                    buffer.raw[:4], "little") & 0x800:
+                birth = int.from_bytes(buffer.raw[80:88], "little", signed=True) * 1_000_000_000 + int.from_bytes(
+                    buffer.raw[88:92], "little")
+        return ArrayValue((info.st_mode, info.st_size, info.st_ino, info.st_dev, info.st_nlink, info.st_uid, info.st_gid,
+                           info.st_rdev, info.st_blksize, info.st_blocks, info.st_atime_ns, info.st_mtime_ns,
+                           info.st_ctime_ns, birth or 0, int(birth is not None)))
     return os_call(interpreter, result, status)
 
 
@@ -19796,6 +19905,7 @@ def rust_fs_path_op(interpreter, result, operation, path, other):
         "rename": lambda: os.rename(path, other),
         "copy": copy,
         "hard_link": lambda: os.link(path, other),
+        "symlink": lambda: os.symlink(path, other),
         "set_current_dir": lambda: os.chdir(path),
     }
     return os_call(interpreter, result, lambda: actions[text_of(operation)]() or 0)
@@ -19858,16 +19968,24 @@ def rust_process_spawn(interpreter, result, program, arguments, variables, clear
         else:
             environment.pop(key, None)
     capture = interpreter.stdout is not sys.stdout and stdout.fields[0] == 0
-    opened, parents, streams = [], [], []
+    opened, parents, streams, temporary = [], [], [], []
     for (mode, fd), child_reads in zip((stdin.fields, stdout.fields, stderr.fields), (True, False, False)):
         if mode == 1 or (capture and not child_reads and not streams[1:]):
             read, write = os.pipe()
             opened.extend((read, write))
+            if mode == 1:
+                claim_fd(interpreter, read)
+                claim_fd(interpreter, write)
+                temporary.append(read if child_reads else write)
             streams.append(read if child_reads else write)
             parents.append(write if child_reads else read)
         else:
             streams.append(None if mode == 0 else subprocess.DEVNULL if mode == 2 else fd)
             parents.append(-1)
+            if mode == 2:
+                temporary.append(claim_fd(interpreter, ("null", len(streams))))
+    for fd in temporary:
+        release_fd(interpreter, fd)
     interpreter.stdout.flush()
     sys.stderr.flush()
     try:
@@ -19876,6 +19994,7 @@ def rust_process_spawn(interpreter, result, program, arguments, variables, clear
                                  stderr=streams[2])
     except OSError as failure:
         for fd in opened:
+            release_fd(interpreter, fd)
             os.close(fd)
         return interpreter.variant(result, "Err", failure.errno or 0)
     for fd in streams:
@@ -19909,6 +20028,30 @@ def rust_process_wait(interpreter, result, pid, block):
 
 
 @intrinsic
+def rust_process_exec(interpreter, result, program, arguments, variables, clear, directory):
+    import shutil
+    environment = {} if clear else dict(os.environ)
+    for pair in items_of(variables):
+        key, value = text_of(pair.fields[0]), pair.fields[1].fields
+        if value:
+            environment[key] = text_of(value[0])
+        else:
+            environment.pop(key, None)
+    interpreter.stdout.flush()
+    sys.stderr.flush()
+    try:
+        if text_of(directory):
+            os.chdir(text_of(directory))
+        program = text_of(program)
+        found = program if "/" in program else shutil.which(program, path=environment.get("PATH", os.defpath))
+        if found is None:
+            return 2
+        os.execve(found, [text_of(item) for item in items_of(arguments)], environment)
+    except OSError as failure:
+        return failure.errno or 0
+
+
+@intrinsic
 def rust_process_kill(interpreter, result, pid):
     return os_call(interpreter, result, lambda: CHILDREN[pid][0].kill())
 
@@ -19934,6 +20077,11 @@ def rust_process_read_pair(interpreter, result, stdout, stderr):
 @intrinsic
 def rust_process_id(interpreter, result):
     return os.getpid()
+
+
+@intrinsic
+def rust_available_parallelism(interpreter, result):
+    return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
 
 
 @intrinsic
@@ -20044,7 +20192,7 @@ def rust_iter_chunks(interpreter, result, iterator, size):
 def method_split_at_mut(interpreter, result, items, middle):
     count = len(items_of(items))
     if middle > count:
-        raise RustPanic("mid > len")
+        raise RustPanic("mid > len", literal=True)
     root, offset = interpreter.slice_parts(items)
     return make_tuple(interpreter, result, SliceAddress(root, offset, offset + middle),
                       SliceAddress(root, offset + middle, offset + count))
@@ -20871,6 +21019,12 @@ def rust_green_current_name(interpreter, result):
 
 
 @intrinsic
+def rust_panic_unwinding(interpreter, result):
+    # Drops during unwinding run in Python finally blocks, where the panic in flight is the handled exception.
+    return isinstance(sys.exc_info()[1], RustPanic)
+
+
+@intrinsic
 def rust_green_sleep(interpreter, result, nanos):
     interpreter.clock_offset = getattr(interpreter, "clock_offset", 0) + nanos
     if getattr(interpreter, "green_scheduler", None) is not None:
@@ -20887,6 +21041,17 @@ def panic_payload(interpreter, error):
     return BoxValue(Address(Binding(message, True)), STRING)
 
 
+BACKTRACE_NOTED = [False]
+
+
+def backtrace_note():
+    """The default panic hook mentions RUST_BACKTRACE only for the first panic of the process."""
+    if BACKTRACE_NOTED[0]:
+        return ""
+    BACKTRACE_NOTED[0] = True
+    return "\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+
+
 def report_panic(interpreter, error, thread):
     """Run the hook std::panic::set_hook installed for a panic, or print rustc's default message to stderr."""
     if error.resumed or error.reported:
@@ -20900,8 +21065,7 @@ def report_panic(interpreter, error, thread):
     hook = getattr(interpreter, "panic_hook", None)
     if hook is None or not map_of(hook).fields:
         place = f"{file}:{line}:{column}" if isinstance(location, Token) else file
-        print(f"\nthread '{thread}' panicked at {place}:\n{error}\n"
-              "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace", file=sys.stderr)
+        print(f"\nthread '{thread}' panicked at {place}:\n{error}{backtrace_note()}", file=sys.stderr)
         return
     interpreter.call(MODULE_SEPARATOR.join(("std", "panic", "call_hook")),
                      (Address(Binding(map_of(hook).fields[0], False)), panic_payload(interpreter, error),
@@ -20976,6 +21140,7 @@ def socket_handle(interpreter, sock):
     sock.setblocking(False)
     handle = max(sockets, default=-1) + 1
     sockets[handle] = sock
+    claim_fd(interpreter, sock.fileno())
     return handle
 
 
@@ -21099,7 +21264,9 @@ def rust_net_clone(interpreter, result, handle):
 
 @intrinsic
 def rust_net_close(interpreter, result, handle):
-    interpreter.sockets.pop(handle).close()
+    sock = interpreter.sockets.pop(handle)
+    release_fd(interpreter, sock.fileno())
+    sock.close()
 
 
 @intrinsic
@@ -21281,6 +21448,7 @@ def compile_program(source, *, proc_extern=(), extern_source=(), source_path=Non
     TYPE_BOUNDS.clear()
     STATIC_PARAMETERS.clear()
     OVERFLOWING_LITERALS[0] = False
+    BACKTRACE_NOTED[0] = False
     ALLOWED_LINTS.clear()
     UNSAFE_FUNCTIONS.clear()
     UNSAFE_TOKENS.clear()
@@ -21390,8 +21558,7 @@ def main():
         location = error.location
         if location is not None and not isinstance(location, str):
             location = f"{location.source_file or label}:{location.line}:{location.column}"
-        print(f"\nthread 'main' panicked at {location or label}:\n{error}\n"
-              "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace", file=sys.stderr)
+        print(f"\nthread 'main' panicked at {location or label}:\n{error}{backtrace_note()}", file=sys.stderr)
         return 101
     except RecursionError:
         print(f"{label}: Python recursion limit reached", file=sys.stderr)

@@ -1,0 +1,15 @@
+0
+Ok(0ns)
+Err(TryFromFloatSecsError { kind: Negative })
+Err(TryFromFloatSecsError { kind: OverflowOrNan })
+Err(TryFromFloatSecsError { kind: OverflowOrNan })
+Err(TryFromFloatSecsError { kind: OverflowOrNan })
+Ok(1ns)
+Ok(3ns)
+Ok(10000000000s)
+3s
+5ms 2.000000005s
+None
+true
+3.5s
+5ns

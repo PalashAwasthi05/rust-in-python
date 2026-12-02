@@ -1,0 +1,19 @@
+0
+""             ->                  roundtrip=true fnv=cbf29ce484222325 adler=00000001 crc=00000000
+"f"            -> Zg==             roundtrip=true fnv=af63db4c8601ead9 adler=00670067 crc=76D32BE0
+"fo"           -> Zm8=             roundtrip=true fnv=08985907b541d342 adler=013d00d6 crc=AF73A217
+"foo"          -> Zm9v             roundtrip=true fnv=dcb27518fed9d577 adler=02820145 crc=8C736521
+"foobar"       -> Zm9vYmFy         roundtrip=true fnv=85944171f73967e8 adler=08ab027a crc=9EF61F95
+"héllo ✓"      -> aMOpbGxvIOKckw== roundtrip=true fnv=cab09e47690f70e7 adler=1cd5054d crc=83164AEC
+Err(InvalidLength(5))
+Err(InvalidByte(4, 33))
+Ok([102])
+Err(InvalidByte(0, 61))
+crc32 0x414fa339 1095738169
+[492, 156, 383, 150, 730, 991, 924, 999, 593]
+[239, 190, 173, 222] [222, 173, 190, 239] 0xefbeadde 0b11111101
+0 0 24 -559038737
+777 FF 1.5e6
+18446744073709551615
+Ok(-128)
+Err(ParseIntError { kind: PosOverflow })

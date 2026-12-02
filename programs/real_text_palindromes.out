@@ -1,0 +1,34 @@
+0
+"A man, a plan, a canal: Panama" palindrome=true  chars=30 bytes=30
+"No 'x' in Nixon"                palindrome=true  chars=15 bytes=15
+"Was it a car or a cat I saw?"   palindrome=true  chars=28 bytes=28
+"Ésope reste ici et se repose"   palindrome=false chars=28 bytes=29
+"hello"                          palindrome=false chars= 5 bytes= 5
+""                               palindrome=true  chars= 0 bytes= 0
+"Ὅμηρος"                         palindrome=false chars= 6 bytes=13
+"ΣΑΣ σας"                        palindrome=false chars= 7 bytes=13
+longest in "babad": "bab"
+longest in "cbbd": "bb"
+longest in "forgeeksskeegfor": "geeksskeeg"
+longest in "αβγβα!": "αβγβα"
+longest in "x": "x"
+longest in "": ""
+longest in "日本日本本日": "日本本日"
+blue is sky the
+hello -> olleh (5 -> 5 bytes, first char Some('o'), last Some('h'))
+naïve café -> éfac evïan (12 -> 12 bytes, first char Some('é'), last Some('n'))
+ab́c -> ćba (5 -> 5 bytes, first char Some('c'), last Some('a'))
+🦀 rust 🐍 -> 🐍 tsur 🦀 (14 -> 14 bytes, first char Some('🐍'), last Some('🦀'))
+ᾈ -> ᾈ (3 -> 3 bytes, first char Some('ᾈ'), last Some('ᾈ'))
+STRASSE straße 7 7
+"i\u{307}stanbul"
+[(false, false), (false, true), (false, true), (false, true), (false, true), (false, true)]
+"SS"
+"FFI"
+σ
+"ὀδυσσεύς"
+[(0, 'a'), (1, 'é'), (3, '😀'), (7, 'b')]
+[(7, 1, 1), (3, 4, 2), (1, 2, 1), (0, 1, 1)]
+rac|ecar true
+true
+false

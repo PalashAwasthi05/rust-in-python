@@ -1,0 +1,24 @@
+0
+11 entries, 1 unparseable
+{Debug: 1, Info: 6, Warn: 1, Error: 3}
+10:00 total=5 warn+=2 !!
+10:01 total=3 warn+=1 !
+10:02 total=3 warn+=1 !
+requests=8 p50=12 p90=44 p99=120 max=Some(120)
+2xx: ["/users", "/users/42", "/health", "/users/42", "/orders"]
+3xx: ["/users"]
+4xx: ["/orders/x"]
+5xx: ["/orders"]
+GET    /health        n=1 avg=   1.0ms
+GET    /orders        n=1 avg=  44.0ms
+POST   /orders        n=1 avg= 120.0ms
+GET    /orders/x      n=1 avg=   2.0ms
+GET    /users         n=2 avg=   7.5ms
+DELETE /users/:id     n=1 avg=  15.0ms
+GET    /users/:id     n=1 avg=   8.0ms
+[10:00] api: POST /orders 500 120ms
+[10:01] worker: job 17 failed: timeout after 30s
+[10:02] api: GET /orders/x 400 2ms
+Some("950ms")
+None
+Some(("10:00", Info, "api"))

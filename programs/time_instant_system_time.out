@@ -1,0 +1,18 @@
+0
+5ms
+Some(5ms)
+None
+0ns
+true
+true
+true
+Ok(100s)
+100s
+second time provided was later than self
+SystemTime { tv_sec: 0, tv_nsec: 0 }
+SystemTime { tv_sec: 100, tv_nsec: 0 }
+true
+50s
+true
+true
+true

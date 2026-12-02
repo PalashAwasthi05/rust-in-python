@@ -1,0 +1,23 @@
+0
+parsed 7 sales, 3 errors
+  ! line 5: units "abc": invalid digit found in string
+  ! line 9: expected 4 fields, got 1
+  ! line 11: cents "x0": invalid digit found in string
+REGION   PRODUCT                 UNITS        REVENUE
+=====================================================
+east     Gizmo                      12         $57.00
+         subtotal                              $57.00
+north    Gizmo                       7         $35.00
+north    Widget                     15         $37.50
+         subtotal                              $72.50
+south    Gadget, deluxe              3         $59.97
+south    Widget                      4         $10.00
+         subtotal                              $69.97
+west     Quote "Q" Thing             1  $1,234,567.89
+         subtotal                       $1,234,567.89
+-----------------------------------------------------
+TOTAL                                   $1,234,767.36
+best single line: west / Quote "Q" Thing ($1,234,567.89)
+second report has 9 lines, 482 bytes; last: Some("best single line: south / Gadget, deluxe ($59.97)")
+["a", "b,c", "", "d\"e"]
+$0.00 $1,000,000.00 $0.99

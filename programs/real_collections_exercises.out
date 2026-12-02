@@ -1,0 +1,25 @@
+0
+median Some(4.0) mode Some(3)
+median Some(5.0) mode None
+mean 5.091
+irst-fay apple-hay anana-bay Orange-hay uick-qay rown-bay ox-fay
+""
+ok: added Sally to Engineering
+ok: added Amir to Sales
+ok: added bob to Engineering
+ok: added Zed to Engineering
+ok: added Carol to Sales
+ok: Engineering: Sally, Zed, bob
+ok: removed Amir
+error: Nobody not in Sales
+error: no department Marketing
+error: unknown command: ["Fire", "everyone"]
+error: empty command
+ok: added Dana to Marketing
+ok: removed Carol
+ok: Engineering (3): ["bob", "Sally", "Zed"]
+Marketing (1): ["Dana"]
+[("world", 3), ("hello", 2), ("there", 1), ("wonderful", 1)]
+third 107 get(9) None
+foobar!-BAZ foo
+З д 208 151 208 180 

@@ -1,0 +1,33 @@
+0
+Board { w: 6, h: 6, pop: 5 }
+·█····
+··█···
+███···
+······
+······
+······
+gen 1: Board { w: 6, h: 6, pop: 5 }
+gen 2: Board { w: 6, h: 6, pop: 5 }
+gen 3: Board { w: 6, h: 6, pop: 5 }
+gen 4: Board { w: 6, h: 6, pop: 5 }
+······
+··█···
+···█··
+·███··
+······
+······
+glider repeats after 24 generations
+blinker period 2: true true
+·····
+·····
+·███·
+·····
+·····
+offsets: [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
+r-pentomino pops: [5, 6, 7, 9, 8, 9, 12, 11, 18, 11, 12, 11]
+max 18 at gen 8
+Board {
+    w: 1,
+    h: 1,
+    pop: 1,
+}

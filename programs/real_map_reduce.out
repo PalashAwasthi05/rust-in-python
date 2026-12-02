@@ -1,0 +1,19 @@
+0
+the         8
+and         3
+dog         3
+fox         3
+over        3
+quick       3
+distinct 26 partial sizes [11, 15, 12]
+[(0, 1460418), (1, 4373750), (2, 7294582), (3, 10212918)]
+grand total 23341668
+returns [0, 10, 20, 30]
+["msg-0", "msg-1", "msg-2", "msg-3", "msg-4"] producer done
+recv on closed: Err(RecvError)
+try_recv: Err(Disconnected)
+try_recv empty: Err(Empty)
+send to closed: Err(SendError { .. })
+[1, 4, 9, 16, 25, 36, 49, 64]
+Some("worker-7")
+join err: true

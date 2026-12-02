@@ -1,0 +1,58 @@
+0
+Dublin: 53.348°N 6.260°W
+Oslo: 59.950°N 10.750°E
+Vancouver: 49.250°N 123.100°W
+Color { red: 128, green: 255, blue: 90 } -> RGB (128, 255, 90) 0x80FF5A
+Color { red: 0, green: 3, blue: 254 } -> RGB (0, 3, 254) 0x0003FE
+Color { red: 0, green: 0, blue: 0 } -> RGB (0, 0, 0) 0x000000
+[0: 1, 1: 2, 2: 3]
+[]
+3.3 - 7.2i | 3.30 - 7.20i | Complex { real: 3.3, imag: -7.2 }
+Complex {
+    real: 3.3,
+    imag: -7.2,
+}
+Matrix:
+( 1.1 1.2 )
+( 2.1 2.2 )
+[      ab] [cd      ] [   ef   ] [---gh----] [tr]
+Alice, this is Bob. Bob, this is Alice
+the quick brown fox jumps over the lazy dog
+Base 10: 69420  Base 2: 10000111100101100  Base 8: 207454  hex: 10f2c 10F2C 0xff 0b101 0o10
+    1|1    |  1  |00001|+1
+     7|0042
+Pi is roughly 3.142     3.14 3.1     | 3.141592e0
+1.0 0.3 1e21 1.5e-7
+NaN -inf -0 1000000000000000
+-9223372036854775808 340282366920938463463374607431768211455
+'a' '\n' "tab\there \"quoted\" \u{7f} é"
+Deep { name: "outer", tags: ["x", "y"], inner: Some(Deep { name: "inner", tags: [], inner: None, pair: (0, '\0') }), pair: (-1, 'q') }
+Deep {
+    name: "outer",
+    tags: [
+        "x",
+        "y",
+    ],
+    inner: Some(
+        Deep {
+            name: "inner",
+            tags: [],
+            inner: None,
+            pair: (
+                0,
+                '\0',
+            ),
+        },
+    ),
+    pair: (
+        -1,
+        'q',
+    ),
+}
+Unit Tuple(1, "t") (
+    1,
+    "a",
+)
+Some(         1)|[1           , 2           ]|
+-003.142 +0002.50    +1.2e4
+true |x    |  ü  |  1.5

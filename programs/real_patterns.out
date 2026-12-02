@@ -1,0 +1,36 @@
+0
+quit
+vertical move to 5
+horizontal move to 3
+diagonal 4
+move to (-1, 2)
+empty write
+write "héllo" (6 bytes)
+rgb #ff0aAB
+hsv(240, 50%, 75%)
+Found an id in range: 5
+Found an id in another range
+Found some other id: 42
+negative zero small medium large 
+empty
+one: 7
+bookends 1
+1..4 with 2 inside: [2, 3]
+0 7
+On the y axis at 7
+3'10" 3,-10
+sum of squares 91
+3 2 1 
+a is at index 0; b is at index 1; c is at index 2; 
+2 4 32
+Can't overwrite an existing customized value
+setting is Some(5)
+no
+Name: Bors
+still have Some("Bors")
+late ASCII letter
+These are opposites
+starts with h, 5 more bytes
+nested 3
+1 4
+1 two

@@ -1,0 +1,31 @@
+0
+count after creating a = 1
+count after creating b = 2
+count after creating c = 3 sum c = 19
+count after c goes out of scope = 2
+Cons(3, Cons(5, Cons(10, Nil))) sum=18
+4 messages: [
+    "Warning: You've used up over 75% of your quota!",
+    "Urgent warning: You've used up over 90% of your quota!",
+    "Error: You are over your quota!",
+    "Error: You are over your quota!",
+]
+a after = MCons(RefCell { value: 15 }, MNil)
+b after = MCons(RefCell { value: 3 }, MCons(RefCell { value: 15 }, MNil))
+c after = MCons(RefCell { value: 4 }, MCons(RefCell { value: 15 }, MNil))
+leaf parent = None
+branch strong = 1, weak = 1
+leaf strong = 2, weak = 1
+twig depth = 2
+leaf parent = Some(5)
+branch kids [3]
+dropping node 5
+leaf parent = None
+leaf strong = 1, weak = 1
+[1, 2, 3] 6 3
+try_borrow_mut while borrowed: true
+[1]
+RefCell { value: [1, 2] }
+end of main
+dropping node 3
+dropping node 7

@@ -1,0 +1,17 @@
+0
+21 candidate edges
+  0 - 1  2.000
+  0 - 3  2.000
+  1 - 2  2.000
+  4 - 5  2.500
+  1 - 4  3.162
+  2 - 6  3.640
+total weight 15.3023
+first edge Some(Edge { w: 2.0, a: 0, b: 1 })
+15.302332
+unions: [true, true, true, true, true, false, true, false]
+sets left: 4
+groups: [[0, 1, 2, 3], [4, 5, 6], [7, 8], [9]]
+sizes desc: [4, 3, 2, 1]
+None Some(Less) false
+big: merged 1987 sets 13

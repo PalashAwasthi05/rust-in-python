@@ -1,0 +1,23 @@
+0
+"abracadabra"
+  codes: 'a'=0 'b'=110 'c'=1110 'd'=1111 'r'=10
+  bits=23 bytes=[69, cf, 68] ratio=0.261
+  roundtrip ok: true root freq 11
+  avg code len 2.0909
+"the quick brown fox jumps over the lazy dog"
+  codes: ' '=110 'a'=101100 'b'=101101 'c'=101110 'd'=101111 'e'=1010 'f'=111000 'g'=111001 'h'=11101 'i'=111100 'j'=111101 'k'=111110 'l'=111111 'm'=00000 'n'=00001 'o'=001 'p'=00010 'q'=00011 'r'=0100 's'=01010 't'=0110 'u'=0111 'v'=01011 'w'=10000 'x'=10001 'y'=10010 'z'=10011
+  bits=192 bytes=[6e, d6, 1b, f9, 77, da] ratio=0.558
+  roundtrip ok: true root freq 43
+  avg code len 4.4651
+"aaaa"
+  codes: 'a'=0
+  bits=4 bytes=[00] ratio=0.125
+  roundtrip ok: true root freq 4
+  avg code len 1.0000
+"héllo wörld ✓✓"
+  codes: ' '=001 'd'=1000 'h'=1001 'l'=01 'o'=1010 'r'=1011 'w'=1100 'é'=1101 'ö'=000 '✓'=111
+  bits=45 bytes=[9d, 5a, 38, 2d, 83, f8] ratio=0.281
+  roundtrip ok: true root freq 14
+  avg code len 3.2143
+None
+Node { freq: 2, left: Leaf { freq: 1, ch: 'a' }, right: Leaf { freq: 1, ch: 'b' } }

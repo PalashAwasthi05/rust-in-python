@@ -1,0 +1,26 @@
+0
+Select("chips")  !! machine is not accepting input
+Insert(Dollar)   -> Collecting { credit: 100 }
+Select("chips")  !! insert 25 more cents (have 100)
+Insert(Quarter)  -> Collecting { credit: 125 }
+Insert(Dime)     -> Collecting { credit: 135 }
+Select("chips")  -> vend chips, change 10c [(Dime, 1)]
+Insert(Dollar)   -> Collecting { credit: 100 }
+Insert(Dollar)   -> Collecting { credit: 200 }
+Select("soda")   -> vend soda, change 50c [(Quarter, 2)]
+Insert(Quarter)  -> Collecting { credit: 25 }
+Select("gum")    !! gum is sold out
+Select("candy")  !! no such item: candy
+Cancel           -> refund, change 25c [(Quarter, 1)]
+Service(true)    -> OutOfService("maintenance")
+Insert(Nickel)   !! machine is not accepting input
+Service(false)   -> Idle
+Insert(Dollar)   -> Collecting { credit: 100 }
+Insert(Quarter)  -> Collecting { credit: 125 }
+Select("chips")  -> vend chips, change 0c []
+Insert(Dollar)   -> Collecting { credit: 100 }
+Insert(Dollar)   -> Collecting { credit: 200 }
+Select("chips")  !! chips is sold out
+bank 400c stock {"chips": (125, 0), "gum": (35, 0), "soda": (150, 0)}
+Dime 25 true
+[Nickel, Dime, Quarter, Dollar]

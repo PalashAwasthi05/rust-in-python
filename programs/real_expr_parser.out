@@ -1,0 +1,16 @@
+0
+1 + 2 * 3                  (1 + (2 * 3)) = 7.0000
+(1 + 2) * 3                ((1 + 2) * 3) = 9.0000
+2 ^ 3 ^ 2                  (2 ^ (3 ^ 2)) = 512.0000
+-x + y * 2                 ((-x) + (y * 2)) = 5.0000
+sqrt(x*x + y*y)            sqrt(((x * x) + (y * y))) = 5.0000
+hypot(x, y) / 0            (hypot(x, y) / 0) -> error: division by zero [DivZero]
+max(1, 7, 3) - min(4, 2)   (max(1, 7, 3) - min(4, 2)) = 5.0000
+z + 1                      (z + 1) -> error: unknown variable 'z' [UnknownVar("z")]
+foo(1)                     foo(1) -> error: unknown function 'foo' [UnknownFn("foo")]
+sqrt(1, 2)                 sqrt(1, 2) -> error: sqrt expects 1 args, got 2 [Arity { name: "sqrt", expected: 1, got: 2 }]
+2 * (3 + 4                 parse error: expected ')', found None
+3 $ 4                      lex error: unexpected character '$'
+1.2.3                      lex error: bad number "1.2.3": invalid float literal
+pi * 2                     (pi * 2) = 6.2832
+max()                      max() = -inf

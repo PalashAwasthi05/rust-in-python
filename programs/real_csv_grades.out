@@ -1,0 +1,15 @@
+0
+parsed 7 rows
+courses: {"art", "math", "physics"}
+ana   n=2 avg= 89.88 min= 88.2 grade=B
+ben   n=2 avg= 81.00 min= 78.0 grade=B
+cy    n=2 avg= 77.45 min= 59.9 grade=C
+dee   n=1 avg= 66.60 min= 66.6 grade=D
+Fall: 2 rows avg 84.75
+Spring: 5 rows avg 78.75
+podium: cy@art=95, ana@math=91.5, ana@physics=88.25
+stddev 12.1148
+Ok(Fall)
+Err("unknown term 'summer'")
+Err("score out of range: 1000")
+Err("invalid float literal in \"nan?\"")

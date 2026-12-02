@@ -1,0 +1,14 @@
+0
+linked list has length: 3
+3, 2, 1, Nil
+[50 -> 40 -> 30 -> 20 -> 10] len=5 peek=Some(50)
+pop Some(51) pop Some(40)
+reversed [10 -> 20 -> 30]
+total 60 doubled [20, 40, 60] max Some(30)
+[fox -> brown -> quick -> the]
+fox 
+Stack { head: None, len: 0 } None
+Stack { head: Some(Node { value: 'x', next: None }), len: 1 }
+dropped stack with 1 nodes
+dropped stack with 2 nodes
+dropped stack with 3 nodes

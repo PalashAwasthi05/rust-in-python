@@ -1,0 +1,36 @@
+0
+1 2 fizz 4 buzz fizz 7 8 fizz buzz 11 fizz 13 14 fizzbuzz
+5 -> 50
+Let's count until infinity!
+1
+2
+three
+4
+5
+OK, that's enough
+Entered the outer loop
+Entered the inner loop
+result 20
+names: ["Hello", "Hello", "There is a rustacean among us!"]
+I'm a teen of age 15
+The Answer: 42!
+0 3 6 9 Greater than 9, quit!
+
+I said hello.
+Then I screamed goodbye!!!.
+3 doubled: 6
+I'm a closure!
+I'm a function!
+This is a: FnMut (call 1)
+This is a: FnMut (call 2)
+FnOnce!
+Find the sum of all the numbers with odd squares under 1000
+imperative style: 5456
+functional style: 5456
+Sum of odd numbers up to 9 (excluding): 16
+2 in vec1: true
+2 in vec2: false
+Find 2 in array1: Some(2)
+next after find: Some(3)
+Some(1)
+-1

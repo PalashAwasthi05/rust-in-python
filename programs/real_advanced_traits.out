@@ -1,0 +1,27 @@
+0
+Point { x: 3, y: 3 } true
+(90, 90) Point { x: 90, y: 90 }
+Millimeters(2525) true
+This is your captain speaking.
+Up!
+*waving arms furiously*
+Up!
+Human Captain Merlin
+A baby dog is called a Spot
+A baby dog is called a puppy
+**********
+*        *
+* (3, 3) *
+*        *
+**********
+***************
+*             *
+* (-10, 2000) *
+*             *
+***************
+w = [hello, world], len via deref = 2, upper = ["HELLO", "WORLD"]
+2 items, first=Some("hello")
+0 items, first=None
+(6, 6)       (6, 6)|(6, 6)      |
+(6, 6)
+(1, 1) -> (2, 2) -> (3, 3)

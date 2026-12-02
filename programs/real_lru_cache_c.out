@@ -1,0 +1,19 @@
+0
+get a Some(1)
+evicted Some(("b", 2))
+get b None
+keys ["c", "a", "d"]
+update c None keys ["a", "d", "c"]
+evicted Some(("a", 1))
+26 26 keys ["c", "e", "z"] hits 2 misses 2
+fib(60) = 1548008755920
+memo keys [53, 54, 55, 56, 57, 59, 58, 60] hits 57 misses 59
+peek Some(Task { priority: 1, name: "answer pager" }) len 4
+  1 answer pager
+  1 fix prod
+  2 review
+  3 write docs
+[-3, -3, 0, 5, 9]
+max Some((6, 'o')) sorted [(3, 'e'), (3, 'l'), (3, 'l'), (6, 'h'), (6, 'o')]
+3
+zero cap panics: true

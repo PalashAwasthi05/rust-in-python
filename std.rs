@@ -55,6 +55,7 @@ pub mod intrinsics {
     pub fn range_inclusive_next<A>(range: &mut crate::ops::RangeInclusive<A>) -> Option<A>;
     pub fn range_from_next<A>(range: &mut crate::ops::RangeFrom<A>) -> Option<A>;
     pub fn range_nth<A>(range: &mut crate::ops::Range<A>, n: usize) -> Option<A>;
+    pub fn range_inclusive_nth<A>(range: &mut crate::ops::RangeInclusive<A>, n: usize) -> Option<A>;
     pub fn compare<T>(left: &T, right: &T) -> i32;
     pub fn parse_int<T>(text: &str) -> Result<T, crate::num::ParseIntError>;
     pub fn try_integer<S, T>(value: S) -> Result<T, crate::num::TryFromIntError>;
@@ -92,7 +93,7 @@ pub mod intrinsics {
     pub fn set_pop<S, R>(set: &mut S, last: bool) -> R;
     pub fn set_range<S, B, R>(set: &S, range: B) -> R;
     pub fn lazy_elements<C, R>(items: C) -> R;
-    pub fn duration_debug(nanos: u128, f: &mut crate::fmt::Formatter) -> crate::fmt::Result;
+    pub fn float_seconds_nanos(secs: f64) -> i128;
     pub fn debug_entry(value: &dyn crate::fmt::Debug, f: &crate::fmt::Formatter) -> String;
     pub fn arguments_text<A>(value: A) -> String;
     pub fn kind_fmt<T>(value: &T, f: &mut crate::fmt::Formatter, kind: char) -> crate::fmt::Result;
@@ -122,8 +123,10 @@ pub mod intrinsics {
     pub fn fs_dup(fd: i32) -> Result<i32, i32>;
     pub fn fs_sync(fd: i32) -> Result<(), i32>;
     pub fn fs_set_len(fd: i32, size: u64) -> Result<(), i32>;
-    pub fn fs_describe(fd: i32) -> (String, bool, bool);
-    pub fn fs_stat(path: &str, follow: bool, fd: i32) -> Result<(u64, u8, u32), i32>;
+    pub fn fs_describe(fd: i32) -> (i32, String, bool, bool);
+    pub fn fs_raw_fd(fd: i32) -> i32;
+    pub fn fs_real_fd(fd: i32) -> i32;
+    pub fn fs_stat(path: &str, follow: bool, fd: i32) -> Result<[i128; 15], i32>;
     pub fn fs_chmod(path: &str, fd: i32, mode: u32) -> Result<(), i32>;
     pub fn fs_path_op(operation: &str, path: &str, other: &str) -> Result<u64, i32>;
     pub fn fs_path_text(operation: &str, path: &str) -> Result<String, i32>;
@@ -134,8 +137,10 @@ pub mod intrinsics {
                          stdin: (u8, i32), stdout: (u8, i32), stderr: (u8, i32)) -> Result<(u32, i32, i32, i32), i32>;
     pub fn process_wait(pid: u32, block: bool) -> Result<i32, i32>;
     pub fn process_kill(pid: u32) -> Result<(), i32>;
+    pub fn process_exec(program: &str, args: &Vec<String>, envs: &Vec<(String, Option<String>)>, clear: bool, dir: &str) -> i32;
     pub fn process_read_pair(stdout: i32, stderr: i32) -> (Vec<u8>, Vec<u8>);
     pub fn process_id() -> u32;
+    pub fn available_parallelism() -> usize;
     pub fn signal_name(signal: i32) -> String;
     pub fn env_args() -> crate::iter::Lazy<String>;
     pub fn env_var(key: &str) -> Option<String>;
@@ -403,6 +408,7 @@ pub mod iter {
         fn into_iter(self) -> Self::IntoIter;
     }
 
+    #[derive(Clone)]
     pub struct StepBy<I> { iter: I, step: usize, first: bool }
     impl<I: Iterator> Iterator for StepBy<I> {
         type Item = I::Item;
@@ -425,6 +431,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Chain<A, B> { first: Option<A>, second: B }
     impl<A: Iterator, B: Iterator<Item = A::Item>> Iterator for Chain<A, B> {
         type Item = A::Item;
@@ -454,6 +461,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Zip<A, B> { a: A, b: B }
     impl<A: Iterator, B: Iterator> Iterator for Zip<A, B> {
         type Item = (A::Item, B::Item);
@@ -475,6 +483,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Map<I, F> { iter: I, f: F }
     impl<B, I: Iterator, F: FnMut(I::Item) -> B> Iterator for Map<I, F> {
         type Item = B;
@@ -487,6 +496,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Filter<I, P> { iter: I, predicate: P }
     impl<I: Iterator, P: FnMut(&I::Item) -> bool> Iterator for Filter<I, P> {
         type Item = I::Item;
@@ -499,6 +509,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct FilterMap<I, F> { iter: I, f: F }
     impl<B, I: Iterator, F: FnMut(I::Item) -> Option<B>> Iterator for FilterMap<I, F> {
         type Item = B;
@@ -511,6 +522,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Enumerate<I> { iter: I, count: usize }
     impl<I: Iterator> Iterator for Enumerate<I> {
         type Item = (usize, I::Item);
@@ -524,6 +536,9 @@ pub mod iter {
     }
 
     pub struct Peekable<I: Iterator> { iter: I, peeked: Option<Option<I::Item>> }
+    impl<I: Iterator + Clone> Clone for Peekable<I> where I::Item: Clone {
+        fn clone(&self) -> Self { Peekable { iter: self.iter.clone(), peeked: self.peeked.clone() } }
+    }
     impl<I: Iterator> Iterator for Peekable<I> {
         type Item = I::Item;
         fn size_hint(&self) -> (usize, Option<usize>) {
@@ -575,6 +590,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct SkipWhile<I, P> { iter: I, done: bool, predicate: P }
     impl<I: Iterator, P: FnMut(&I::Item) -> bool> Iterator for SkipWhile<I, P> {
         type Item = I::Item;
@@ -590,6 +606,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct TakeWhile<I, P> { iter: I, done: bool, predicate: P }
     impl<I: Iterator, P: FnMut(&I::Item) -> bool> Iterator for TakeWhile<I, P> {
         type Item = I::Item;
@@ -605,6 +622,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct MapWhile<I, P> { iter: I, done: bool, predicate: P }
     impl<B, I: Iterator, P: FnMut(I::Item) -> Option<B>> Iterator for MapWhile<I, P> {
         type Item = B;
@@ -620,6 +638,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Skip<I> { iter: I, n: usize }
     impl<I: Iterator> Iterator for Skip<I> {
         type Item = I::Item;
@@ -636,6 +655,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Take<I> { iter: I, n: usize }
     impl<I: Iterator> Iterator for Take<I> {
         type Item = I::Item;
@@ -656,6 +676,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Scan<I, St, F> { iter: I, f: F, state: St }
     impl<B, I: Iterator, St, F: FnMut(&mut St, I::Item) -> Option<B>> Iterator for Scan<I, St, F> {
         type Item = B;
@@ -667,6 +688,9 @@ pub mod iter {
     }
 
     pub struct FlatMap<I, U: IntoIterator, F> { iter: I, f: F, front: Option<U::IntoIter> }
+    impl<I: Clone, U: IntoIterator, F: Clone> Clone for FlatMap<I, U, F> where U::IntoIter: Clone {
+        fn clone(&self) -> Self { FlatMap { iter: self.iter.clone(), f: self.f.clone(), front: self.front.clone() } }
+    }
     impl<I: Iterator, U: IntoIterator, F: FnMut(I::Item) -> U> Iterator for FlatMap<I, U, F> {
         type Item = <U::IntoIter as Iterator>::Item;
         fn next(&mut self) -> Option<<U::IntoIter as Iterator>::Item> {
@@ -680,6 +704,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Lazy<T> { items: Vec<T> }
     impl<I: Iterator + ?Sized> Iterator for &mut I {
         type Item = I::Item;
@@ -703,6 +728,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Fuse<I> { iter: Option<I> }
     impl<I: Iterator> Iterator for Fuse<I> {
         type Item = I::Item;
@@ -722,6 +748,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Inspect<I, F> { iter: I, f: F }
     impl<I: Iterator, F: FnMut(&I::Item)> Iterator for Inspect<I, F> {
         type Item = I::Item;
@@ -735,6 +762,9 @@ pub mod iter {
 
     // Rev walks a DoubleEndedIterator from the back; other iterators are buffered on first use.
     pub struct Rev<I: Iterator> { iter: I, buffer: Option<Vec<I::Item>> }
+    impl<I: Iterator + Clone> Clone for Rev<I> where I::Item: Clone {
+        fn clone(&self) -> Self { Rev { iter: self.iter.clone(), buffer: self.buffer.clone() } }
+    }
     impl<I: Iterator> Iterator for Rev<I> {
         type Item = I::Item;
         fn next(&mut self) -> Option<I::Item> {
@@ -755,6 +785,7 @@ pub mod iter {
         }
     }
 
+    #[derive(Clone)]
     pub struct Empty<T> { items: Vec<T> }
     impl<T> Iterator for Empty<T> {
         type Item = T;
@@ -763,6 +794,7 @@ pub mod iter {
     }
     pub fn empty<T>() -> Empty<T> { Empty { items: Vec::new() } }
 
+    #[derive(Clone)]
     pub struct Once<T> { item: Option<T> }
     impl<T> Iterator for Once<T> {
         type Item = T;
@@ -774,6 +806,7 @@ pub mod iter {
     }
     pub fn once<T>(value: T) -> Once<T> { Once { item: Some(value) } }
 
+    #[derive(Clone)]
     pub struct Repeat<T> { item: T }
     impl<T: Clone> Iterator for Repeat<T> {
         type Item = T;
@@ -784,6 +817,7 @@ pub mod iter {
 
     pub fn repeat_n<T: Clone>(value: T, count: usize) -> Take<Repeat<T>> { repeat(value).take(count) }
 
+    #[derive(Clone)]
     pub struct FromFn<F> { f: F }
     impl<T, F: FnMut() -> Option<T>> Iterator for FromFn<F> {
         type Item = T;
@@ -791,6 +825,7 @@ pub mod iter {
     }
     pub fn from_fn<T, F: FnMut() -> Option<T>>(f: F) -> FromFn<F> { FromFn { f: f } }
 
+    #[derive(Clone)]
     pub struct Successors<T, F> { next: Option<T>, f: F }
     impl<T, F: FnMut(&T) -> Option<T>> Iterator for Successors<T, F> {
         type Item = T;
@@ -807,6 +842,7 @@ pub mod iter {
         Successors { next: first, f: succ }
     }
 
+    #[derive(Clone)]
     pub struct RepeatWith<F> { f: F }
     impl<T, F: FnMut() -> T> Iterator for RepeatWith<F> {
         type Item = T;
@@ -1148,6 +1184,17 @@ pub mod slice {
         }
         pub fn rchunks(&self, size: usize) -> Lazy<&[T]>;
         pub fn split<F: FnMut(&T) -> bool>(&self, pred: F) -> Lazy<&[T]>;
+        pub fn chunk_by<F: FnMut(&T, &T) -> bool>(&self, mut pred: F) -> Lazy<&[T]> {
+            let mut groups = Vec::new();
+            let mut start = 0;
+            for end in 1..=self.len() {
+                if end == self.len() || !pred(&self[end - 1], &self[end]) {
+                    groups.push(&self[start..end]);
+                    start = end;
+                }
+            }
+            crate::intrinsics::lazy_elements(groups)
+        }
         pub fn iter_positions(&self) -> usize { self.len() }
         pub fn concat(&self) -> <T as crate::intrinsics::Join>::Output where T: crate::intrinsics::Join;
         pub fn join<S: crate::intrinsics::Separator>(&self, separator: S) -> <T as crate::intrinsics::Join>::Output where T: crate::intrinsics::Join;
@@ -1165,6 +1212,8 @@ pub mod vec {
     use crate::iter::Lazy;
 
     pub type IntoIter<T> = Lazy<T>;
+
+    pub fn from_elem<T: Clone>(elem: T, n: usize) -> Vec<T> { vec![elem; n] }
 
     impl<T> Vec<T> {
         pub fn with_capacity(capacity: usize) -> Vec<T> { Vec::new() }
@@ -1722,6 +1771,7 @@ pub mod fmt {
         fill: char,
         align: u8,
         sign_plus: bool,
+        sign_minus: bool,
         sign_aware_zero_pad: bool,
         debug_hex: u8,
     }
@@ -1734,7 +1784,7 @@ pub mod fmt {
         pub fn precision(&self) -> Option<usize> { self.precision }
         pub fn fill(&self) -> char { self.fill }
         pub fn sign_plus(&self) -> bool { self.sign_plus }
-        pub fn sign_minus(&self) -> bool { false }
+        pub fn sign_minus(&self) -> bool { self.sign_minus }
         pub fn sign_aware_zero_pad(&self) -> bool { self.sign_aware_zero_pad }
         pub fn align(&self) -> Option<Alignment> {
             match self.align { 1 => Some(Alignment::Left), 2 => Some(Alignment::Right), 3 => Some(Alignment::Center), _ => None }
@@ -1774,6 +1824,21 @@ pub mod fmt {
         pub fn pad(&mut self, data: &str) -> Result {
             let text = crate::intrinsics::pad_text(data, self.width, self.precision, self.fill, self.align);
             self.buf.push_str(&text);
+            Ok(())
+        }
+        pub fn pad_integral(&mut self, is_nonnegative: bool, prefix: &str, buf: &str) -> Result {
+            let mut sign = String::new();
+            if !is_nonnegative { sign.push('-'); } else if self.sign_plus { sign.push('+'); }
+            if self.alternate { sign.push_str(prefix); }
+            if self.sign_aware_zero_pad {
+                let width = self.width.map(|width| width.saturating_sub(sign.chars().count()));
+                self.buf.push_str(&sign);
+                self.buf.push_str(&crate::intrinsics::pad_text(buf, width, None, '0', 2));
+            } else {
+                sign.push_str(buf);
+                let align = if self.align == 0 { 2 } else { self.align };
+                self.buf.push_str(&crate::intrinsics::pad_text(&sign, self.width, None, self.fill, align));
+            }
             Ok(())
         }
         pub fn alternate(&self) -> bool { self.alternate }
@@ -1887,6 +1952,11 @@ pub mod fmt {
             self.push_str(s);
             Ok(())
         }
+    }
+
+    impl Write for Formatter {
+        fn write_str(&mut self, s: &str) -> Result { Formatter::write_str(self, s) }
+        fn write_char(&mut self, c: char) -> Result { Formatter::write_char(self, c) }
     }
 
     // What format_args! builds: the formatted text, written verbatim by both Display and Debug.
@@ -2058,6 +2128,7 @@ pub mod ops {
             (n, Some(n))
         }
         fn next(&mut self) -> Option<A> { crate::intrinsics::range_inclusive_next(self) }
+        fn nth(&mut self, n: usize) -> Option<A> { crate::intrinsics::range_inclusive_nth(self, n) }
     }
     impl<A: Copy> Iterator for RangeFrom<A> {
         type Item = A;
@@ -2076,6 +2147,9 @@ pub mod ops {
     }
     impl<Idx: fmt::Debug> fmt::Debug for RangeTo<Idx> {
         fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("..")?; fmt::Debug::fmt(&self.end, f) }
+    }
+    impl<Idx: fmt::Debug> fmt::Debug for RangeToInclusive<Idx> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("..=")?; fmt::Debug::fmt(&self.end, f) }
     }
     impl fmt::Debug for RangeFull {
         fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "..") }
@@ -2374,6 +2448,7 @@ pub mod str {
         pub fn to_ascii_uppercase(&self) -> String;
         pub fn to_ascii_lowercase(&self) -> String;
         pub fn repeat(&self, n: usize) -> String;
+        pub fn into_string(&self) -> String { String::from(self) }
         pub fn get<R: crate::ops::RangeBounds>(&self, range: R) -> Option<&str>;
         pub fn is_char_boundary(&self, index: usize) -> bool;
         pub fn as_bytes(&self) -> &[u8];
@@ -2425,7 +2500,7 @@ pub mod string {
         pub fn from_utf8(vec: Vec<u8>) -> Result<String, FromUtf8Error>;
         pub fn from_utf8_lossy(v: &[u8]) -> String;
         pub fn replace_range<R: crate::ops::RangeBounds>(&mut self, range: R, replace_with: &str);
-        pub fn into_boxed_str(self) -> String { self }
+        pub fn into_boxed_str(self) -> Box<str> { crate::intrinsics::box_unsized(self) }
         pub fn from_iter<I: IntoIterator>(iter: I) -> String {
             let mut text = String::new();
             text.extend(iter);
@@ -2474,8 +2549,8 @@ pub mod char {
         pub fn to_ascii_lowercase(&self) -> char;
         pub fn make_ascii_uppercase(&mut self);
         pub fn make_ascii_lowercase(&mut self);
-        pub fn to_uppercase(self) -> crate::iter::Lazy<char>;
-        pub fn to_lowercase(self) -> crate::iter::Lazy<char>;
+        pub fn to_uppercase(self) -> ToUppercase { ToUppercase(char_case_mapping(self, true)) }
+        pub fn to_lowercase(self) -> ToLowercase { ToLowercase(char_case_mapping(self, false)) }
         pub fn eq_ignore_ascii_case(&self, other: &char) -> bool;
         pub fn len_utf8(self) -> usize;
         pub fn from_u32(i: u32) -> Option<char>;
@@ -2510,6 +2585,29 @@ pub mod char {
         }
     }
     impl crate::convert::From<char> for u128 { fn from(value: char) -> u128 { value as u128 } }
+    fn char_case_mapping(c: char, upper: bool) -> crate::iter::Lazy<char>;
+    macro_rules! case_mapping {
+        ($($name:ident)*) => {$(
+            #[derive(Clone)]
+            pub struct $name(crate::iter::Lazy<char>);
+            impl Iterator for $name {
+                type Item = char;
+                fn size_hint(&self) -> (usize, Option<usize>) { let n = self.0.len(); (n, Some(n)) }
+                fn next(&mut self) -> Option<char> { self.0.next() }
+            }
+            impl DoubleEndedIterator for $name {
+                fn next_back(&mut self) -> Option<char> { self.0.next_back() }
+            }
+            impl ExactSizeIterator for $name {}
+            impl crate::fmt::Display for $name {
+                fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+                    for c in self.0.clone() { write!(f, "{}", c)?; }
+                    Ok(())
+                }
+            }
+        )*};
+    }
+    case_mapping!(ToUppercase ToLowercase);
     pub fn from_u32(i: u32) -> Option<char> { char::from_u32(i) }
     pub fn from_digit(num: u32, radix: u32) -> Option<char> { char::from_digit(num, radix) }
 
@@ -2665,6 +2763,9 @@ pub mod error {
         pub fn downcast_mut<T: Error + 'static>(&mut self) -> Option<&mut T> {
             crate::intrinsics::downcast_mut::<T>(self)
         }
+    }
+    impl Box<dyn Error> {
+        pub fn downcast<T: Error + 'static>(self) -> Result<Box<T>, Box<dyn Error>>;
     }
 
     impl<E: Error> From<E> for Box<dyn Error> {
@@ -2864,7 +2965,8 @@ pub mod collections {
             impl<K, Q: ?Sized, V> Index<&Q> for $map<K, V> {
                 type Output = V;
                 fn index(&self, key: &Q) -> &V {
-                    match crate::intrinsics::map_get(self, key) { Some(value) => value, None => panic!("no entry found for key") }
+                    let found: Option<&V> = crate::intrinsics::map_get(self, key);
+                    found.expect("no entry found for key")
                 }
             }
             impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for $map<K, V> {
@@ -2884,6 +2986,18 @@ pub mod collections {
     }
     map_methods!(HashMap, Eq + crate::hash::Hash);
     map_methods!(BTreeMap, Ord);
+
+    impl<K: Ord, V> BTreeMap<K, V> {
+        pub fn split_off(&mut self, key: &K) -> BTreeMap<K, V> {
+            let mut tail = BTreeMap::new();
+            while let Some((last, _)) = self.last_key_value() {
+                if last < key { break; }
+                let (k, v) = self.pop_last().unwrap();
+                tail.insert(k, v);
+            }
+            tail
+        }
+    }
 
     macro_rules! set_methods {
         ($set:ident, $($key:tt)+) => {
@@ -2958,6 +3072,17 @@ pub mod collections {
     }
     set_methods!(HashSet, Eq + crate::hash::Hash);
     set_methods!(BTreeSet, Ord);
+
+    impl<T: Ord> BTreeSet<T> {
+        pub fn split_off(&mut self, value: &T) -> BTreeSet<T> {
+            let mut tail = BTreeSet::new();
+            while let Some(last) = self.last() {
+                if last < value { break; }
+                tail.insert(self.pop_last().unwrap());
+            }
+            tail
+        }
+    }
 
     #[derive(Clone, PartialEq, Eq, Default, PartialOrd, Ord, Hash)]
     pub struct VecDeque<T> { items: Vec<T> }
@@ -3135,6 +3260,11 @@ pub mod collections {
         }
         pub fn into_vec(self) -> Vec<T> { self.items }
         pub fn into_sorted_vec(self) -> Vec<T> { let mut items = self.items; items.sort(); items }
+        pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) {
+            let mut items = crate::mem::take(&mut self.items);
+            items.retain(f);
+            *self = BinaryHeap::from_vec(items);
+        }
         pub fn iter(&self) -> Lazy<&T> { crate::intrinsics::lazy_elements(&self.items) }
         pub fn drain(&mut self) -> Lazy<T> { self.items.drain(..) }
         pub fn extend<It: Iterator<Item = T>, I: IntoIterator<IntoIter = It>>(&mut self, iter: I) {
@@ -3149,6 +3279,9 @@ pub mod collections {
     }
     impl<T: Ord> From<Vec<T>> for BinaryHeap<T> {
         fn from(items: Vec<T>) -> BinaryHeap<T> { BinaryHeap::from_vec(items) }
+    }
+    impl<T: Ord, const N: usize> From<[T; N]> for BinaryHeap<T> {
+        fn from(items: [T; N]) -> BinaryHeap<T> { BinaryHeap::from_vec(Vec::from(items)) }
     }
     impl<T> IntoIterator for BinaryHeap<T> {
         type Item = T;
@@ -3580,27 +3713,38 @@ pub mod sync {
     }
     pub type TryLockResult<T> = Result<T, TryLockError<T>>;
 
-    pub struct Mutex<T> { value: RefCell<T>, locked: Cell<bool> }
-    pub struct MutexGuard<'a, T> { lock: &'a Mutex<T> }
+    // A guard taken before a panic and dropped while its thread unwinds poisons the lock, as in std.
+    pub struct Mutex<T> { value: RefCell<T>, locked: Cell<bool>, poisoned: Cell<bool> }
+    pub struct MutexGuard<'a, T> { lock: &'a Mutex<T>, panicking: bool }
 
     impl<T> Mutex<T> {
-        pub fn new(value: T) -> Mutex<T> { Mutex { value: RefCell::new(value), locked: Cell::new(false) } }
+        pub fn new(value: T) -> Mutex<T> {
+            Mutex { value: RefCell::new(value), locked: Cell::new(false), poisoned: Cell::new(false) }
+        }
         pub fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
             while self.locked.get() {
                 if !green_block() { panic!("deadlock: Mutex::lock can never acquire the lock"); }
             }
             self.locked.set(true);
-            Ok(MutexGuard { lock: self })
+            let guard = MutexGuard { lock: self, panicking: crate::thread::panicking() };
+            if self.poisoned.get() { Err(PoisonError::new(guard)) } else { Ok(guard) }
         }
         pub fn try_lock(&self) -> TryLockResult<MutexGuard<'_, T>> {
             if self.locked.get() { return Err(TryLockError::WouldBlock); }
             self.locked.set(true);
-            Ok(MutexGuard { lock: self })
+            let guard = MutexGuard { lock: self, panicking: crate::thread::panicking() };
+            if self.poisoned.get() { Err(TryLockError::Poisoned(PoisonError::new(guard))) } else { Ok(guard) }
         }
-        pub fn is_poisoned(&self) -> bool { false }
-        pub fn clear_poison(&self) {}
-        pub fn into_inner(self) -> LockResult<T> { Ok(self.value.into_inner()) }
-        pub fn get_mut(&mut self) -> LockResult<&mut T> { Ok(self.value.get_mut()) }
+        pub fn is_poisoned(&self) -> bool { self.poisoned.get() }
+        pub fn clear_poison(&self) { self.poisoned.set(false) }
+        pub fn into_inner(self) -> LockResult<T> {
+            let poisoned = self.poisoned.get();
+            let value = self.value.into_inner();
+            if poisoned { Err(PoisonError::new(value)) } else { Ok(value) }
+        }
+        pub fn get_mut(&mut self) -> LockResult<&mut T> {
+            if self.poisoned.get() { Err(PoisonError::new(self.value.get_mut())) } else { Ok(self.value.get_mut()) }
+        }
     }
     impl<T: Default> Default for Mutex<T> {
         fn default() -> Mutex<T> { Mutex::new(T::default()) }
@@ -3616,7 +3760,7 @@ pub mod sync {
             } else {
                 d.field("data", &*crate::intrinsics::refcell_value(&self.value));
             }
-            d.field("poisoned", &false);
+            d.field("poisoned", &self.poisoned.get());
             d.finish_non_exhaustive()
         }
     }
@@ -3629,6 +3773,7 @@ pub mod sync {
     }
     impl<'a, T> Drop for MutexGuard<'a, T> {
         fn drop(&mut self) {
+            if !self.panicking && crate::thread::panicking() { self.lock.poisoned.set(true); }
             self.lock.locked.set(false);
             green_progress();
         }
@@ -3641,25 +3786,29 @@ pub mod sync {
     }
 
     // `state` counts readers above zero and marks a writer with -1.
-    pub struct RwLock<T> { value: RefCell<T>, state: Cell<isize> }
+    pub struct RwLock<T> { value: RefCell<T>, state: Cell<isize>, poisoned: Cell<bool> }
     pub struct RwLockReadGuard<'a, T> { lock: &'a RwLock<T> }
-    pub struct RwLockWriteGuard<'a, T> { lock: &'a RwLock<T> }
+    pub struct RwLockWriteGuard<'a, T> { lock: &'a RwLock<T>, panicking: bool }
 
     impl<T> RwLock<T> {
-        pub fn new(value: T) -> RwLock<T> { RwLock { value: RefCell::new(value), state: Cell::new(0) } }
+        pub fn new(value: T) -> RwLock<T> {
+            RwLock { value: RefCell::new(value), state: Cell::new(0), poisoned: Cell::new(false) }
+        }
         pub fn read(&self) -> LockResult<RwLockReadGuard<'_, T>> {
             while self.state.get() < 0 {
                 if !green_block() { panic!("deadlock: RwLock::read can never acquire the lock"); }
             }
             self.state.set(self.state.get() + 1);
-            Ok(RwLockReadGuard { lock: self })
+            let guard = RwLockReadGuard { lock: self };
+            if self.poisoned.get() { Err(PoisonError::new(guard)) } else { Ok(guard) }
         }
         pub fn write(&self) -> LockResult<RwLockWriteGuard<'_, T>> {
             while self.state.get() != 0 {
                 if !green_block() { panic!("deadlock: RwLock::write can never acquire the lock"); }
             }
             self.state.set(-1);
-            Ok(RwLockWriteGuard { lock: self })
+            let guard = RwLockWriteGuard { lock: self, panicking: crate::thread::panicking() };
+            if self.poisoned.get() { Err(PoisonError::new(guard)) } else { Ok(guard) }
         }
         pub fn try_read(&self) -> TryLockResult<RwLockReadGuard<'_, T>> {
             if self.state.get() < 0 { return Err(TryLockError::WouldBlock); }
@@ -3669,11 +3818,18 @@ pub mod sync {
         pub fn try_write(&self) -> TryLockResult<RwLockWriteGuard<'_, T>> {
             if self.state.get() != 0 { return Err(TryLockError::WouldBlock); }
             self.state.set(-1);
-            Ok(RwLockWriteGuard { lock: self })
+            Ok(RwLockWriteGuard { lock: self, panicking: crate::thread::panicking() })
         }
-        pub fn is_poisoned(&self) -> bool { false }
-        pub fn into_inner(self) -> LockResult<T> { Ok(self.value.into_inner()) }
-        pub fn get_mut(&mut self) -> LockResult<&mut T> { Ok(self.value.get_mut()) }
+        pub fn is_poisoned(&self) -> bool { self.poisoned.get() }
+        pub fn clear_poison(&self) { self.poisoned.set(false) }
+        pub fn into_inner(self) -> LockResult<T> {
+            let poisoned = self.poisoned.get();
+            let value = self.value.into_inner();
+            if poisoned { Err(PoisonError::new(value)) } else { Ok(value) }
+        }
+        pub fn get_mut(&mut self) -> LockResult<&mut T> {
+            if self.poisoned.get() { Err(PoisonError::new(self.value.get_mut())) } else { Ok(self.value.get_mut()) }
+        }
     }
     impl<T: Default> Default for RwLock<T> {
         fn default() -> RwLock<T> { RwLock::new(T::default()) }
@@ -3686,7 +3842,7 @@ pub mod sync {
             } else {
                 d.field("data", &*crate::intrinsics::refcell_value(&self.value));
             }
-            d.field("poisoned", &false);
+            d.field("poisoned", &self.poisoned.get());
             d.finish_non_exhaustive()
         }
     }
@@ -3709,6 +3865,7 @@ pub mod sync {
     }
     impl<'a, T> Drop for RwLockWriteGuard<'a, T> {
         fn drop(&mut self) {
+            if !self.panicking && crate::thread::panicking() { self.lock.poisoned.set(true); }
             self.lock.state.set(0);
             green_progress();
         }
@@ -3765,7 +3922,7 @@ pub mod sync {
             if timed_out { crate::green::green_sleep(dur.as_nanos()); }
             match lock.lock() {
                 Ok(guard) => Ok((guard, WaitTimeoutResult(timed_out))),
-                Err(_) => panic!("poisoned lock"),
+                Err(error) => Err(PoisonError::new((error.into_inner(), WaitTimeoutResult(timed_out)))),
             }
         }
         pub fn wait_timeout_while<'a, T, F: FnMut(&mut T) -> bool>(&self, guard: MutexGuard<'a, T>, dur: crate::time::Duration, mut condition: F) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)> {
@@ -3974,13 +4131,13 @@ pub mod cell {
         pub fn borrow(&self) -> Ref<'_, T> {
             match self.try_borrow() {
                 Ok(guard) => guard,
-                Err(_) => panic!("RefCell already mutably borrowed"),
+                Err(err) => panic!("{}", err),
             }
         }
         pub fn borrow_mut(&self) -> RefMut<'_, T> {
             match self.try_borrow_mut() {
                 Ok(guard) => guard,
-                Err(_) => panic!("RefCell already borrowed"),
+                Err(err) => panic!("{}", err),
             }
         }
         pub fn try_borrow(&self) -> Result<Ref<'_, T>, BorrowError> {
@@ -4036,8 +4193,16 @@ pub mod cell {
 
     #[derive(Debug)]
     pub struct BorrowError;
+    impl fmt::Display for BorrowError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("RefCell already mutably borrowed") }
+    }
+    impl crate::error::Error for BorrowError {}
     #[derive(Debug)]
     pub struct BorrowMutError;
+    impl fmt::Display for BorrowMutError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("RefCell already borrowed") }
+    }
+    impl crate::error::Error for BorrowMutError {}
 }
 
 pub mod thread {
@@ -4070,7 +4235,10 @@ pub mod thread {
     pub fn sleep_ms(ms: u32) { crate::green::green_sleep(ms as u128 * 1_000_000) }
     pub fn yield_now() { crate::green::green_yield() }
     pub fn park() { crate::green::green_yield() }
-    pub fn panicking() -> bool { false }
+    pub fn available_parallelism() -> crate::io::Result<crate::num::NonZero<usize>> {
+        Ok(crate::num::NonZero::new(crate::intrinsics::available_parallelism()).unwrap())
+    }
+    pub fn panicking() -> bool { crate::green::panic_unwinding() }
 
     #[derive(Clone)]
     pub struct Thread { id: u64, name: Option<String> }
@@ -4566,68 +4734,267 @@ pub mod panic {
 }
 
 pub mod time {
+    use crate::fmt;
+
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
     pub struct Duration { nanos: u128 }
     impl Duration {
         pub const ZERO: Duration = Duration { nanos: 0 };
-        pub fn from_secs(secs: u64) -> Duration { Duration { nanos: secs as u128 * 1_000_000_000 } }
-        pub fn from_millis(millis: u64) -> Duration { Duration { nanos: millis as u128 * 1_000_000 } }
-        pub fn from_micros(micros: u64) -> Duration { Duration { nanos: micros as u128 * 1_000 } }
-        pub fn from_nanos(nanos: u64) -> Duration { Duration { nanos: nanos as u128 } }
-        pub fn from_secs_f64(secs: f64) -> Duration { Duration { nanos: (secs * 1e9) as u128 } }
-        pub fn as_secs(&self) -> u64 { (self.nanos / 1_000_000_000) as u64 }
-        pub fn as_millis(&self) -> u128 { self.nanos / 1_000_000 }
-        pub fn as_micros(&self) -> u128 { self.nanos / 1_000 }
-        pub fn as_nanos(&self) -> u128 { self.nanos }
-        pub fn as_secs_f64(&self) -> f64 { self.nanos as f64 / 1e9 }
-        pub fn as_secs_f32(&self) -> f32 { self.nanos as f32 / 1e9 }
-        pub fn subsec_millis(&self) -> u32 { ((self.nanos % 1_000_000_000) / 1_000_000) as u32 }
-        pub fn subsec_nanos(&self) -> u32 { (self.nanos % 1_000_000_000) as u32 }
+        pub const MAX: Duration = Duration { nanos: 18446744073709551615999999999 };
+        pub const fn new(secs: u64, nanos: u32) -> Duration {
+            let total = secs as u128 * 1_000_000_000 + nanos as u128;
+            if total > 18446744073709551615999999999 { panic!("overflow in Duration::new"); }
+            Duration { nanos: total }
+        }
+        pub const fn from_secs(secs: u64) -> Duration { Duration { nanos: secs as u128 * 1_000_000_000 } }
+        pub const fn from_mins(mins: u64) -> Duration {
+            if mins > u64::MAX / 60 { panic!("overflow in Duration::from_mins"); }
+            Duration { nanos: mins as u128 * 60_000_000_000 }
+        }
+        pub const fn from_hours(hours: u64) -> Duration {
+            if hours > u64::MAX / 3600 { panic!("overflow in Duration::from_hours"); }
+            Duration { nanos: hours as u128 * 3_600_000_000_000 }
+        }
+        pub const fn from_millis(millis: u64) -> Duration { Duration { nanos: millis as u128 * 1_000_000 } }
+        pub const fn from_micros(micros: u64) -> Duration { Duration { nanos: micros as u128 * 1_000 } }
+        pub const fn from_nanos(nanos: u64) -> Duration { Duration { nanos: nanos as u128 } }
+        pub const fn from_nanos_u128(nanos: u128) -> Duration {
+            if nanos > 18446744073709551615999999999 { panic!("overflow in `Duration::from_nanos_u128`"); }
+            Duration { nanos: nanos }
+        }
+        pub fn from_secs_f64(secs: f64) -> Duration {
+            match Duration::try_from_secs_f64(secs) { Ok(duration) => duration, Err(error) => panic!("{}", error) }
+        }
+        pub fn from_secs_f32(secs: f32) -> Duration {
+            match Duration::try_from_secs_f32(secs) { Ok(duration) => duration, Err(error) => panic!("{}", error) }
+        }
+        pub fn try_from_secs_f64(secs: f64) -> Result<Duration, TryFromFloatSecsError> {
+            if secs < 0.0 { return Err(TryFromFloatSecsError { kind: TryFromFloatSecsErrorKind::Negative }); }
+            let nanos = crate::intrinsics::float_seconds_nanos(secs);
+            if nanos < 0 || nanos > 18446744073709551615999999999 {
+                return Err(TryFromFloatSecsError { kind: TryFromFloatSecsErrorKind::OverflowOrNan });
+            }
+            Ok(Duration { nanos: nanos as u128 })
+        }
+        pub fn try_from_secs_f32(secs: f32) -> Result<Duration, TryFromFloatSecsError> { Duration::try_from_secs_f64(secs as f64) }
+        pub const fn is_zero(&self) -> bool { self.nanos == 0 }
+        pub const fn as_secs(&self) -> u64 { (self.nanos / 1_000_000_000) as u64 }
+        pub const fn as_millis(&self) -> u128 { self.nanos / 1_000_000 }
+        pub const fn as_micros(&self) -> u128 { self.nanos / 1_000 }
+        pub const fn as_nanos(&self) -> u128 { self.nanos }
+        pub fn as_secs_f64(&self) -> f64 { self.as_secs() as f64 + self.subsec_nanos() as f64 / 1e9 }
+        pub fn as_secs_f32(&self) -> f32 { self.as_secs() as f32 + self.subsec_nanos() as f32 / 1e9 }
+        pub const fn subsec_millis(&self) -> u32 { ((self.nanos % 1_000_000_000) / 1_000_000) as u32 }
+        pub const fn subsec_micros(&self) -> u32 { ((self.nanos % 1_000_000_000) / 1_000) as u32 }
+        pub const fn subsec_nanos(&self) -> u32 { (self.nanos % 1_000_000_000) as u32 }
+        pub fn checked_add(self, rhs: Duration) -> Option<Duration> {
+            let total = self.nanos + rhs.nanos;
+            if total > Duration::MAX.nanos { None } else { Some(Duration { nanos: total }) }
+        }
+        pub fn checked_sub(self, rhs: Duration) -> Option<Duration> {
+            if rhs.nanos > self.nanos { None } else { Some(Duration { nanos: self.nanos - rhs.nanos }) }
+        }
+        pub fn checked_mul(self, rhs: u32) -> Option<Duration> {
+            let total = self.nanos * rhs as u128;
+            if total > Duration::MAX.nanos { None } else { Some(Duration { nanos: total }) }
+        }
+        pub fn checked_div(self, rhs: u32) -> Option<Duration> {
+            if rhs == 0 { None } else { Some(Duration { nanos: self.as_secs() as u128 / rhs as u128 * 1_000_000_000 + (self.as_secs() as u128 % rhs as u128 * 1_000_000_000 + self.subsec_nanos() as u128) / rhs as u128 }) }
+        }
+        pub fn saturating_add(self, rhs: Duration) -> Duration { self.checked_add(rhs).unwrap_or(Duration::MAX) }
+        pub fn saturating_sub(self, rhs: Duration) -> Duration { self.checked_sub(rhs).unwrap_or(Duration::ZERO) }
+        pub fn saturating_mul(self, rhs: u32) -> Duration { self.checked_mul(rhs).unwrap_or(Duration::MAX) }
+        pub fn abs_diff(self, other: Duration) -> Duration {
+            if self.nanos > other.nanos { Duration { nanos: self.nanos - other.nanos } } else { Duration { nanos: other.nanos - self.nanos } }
+        }
+        pub fn mul_f64(self, rhs: f64) -> Duration { Duration::from_secs_f64(rhs * self.as_secs_f64()) }
+        pub fn mul_f32(self, rhs: f32) -> Duration { Duration::from_secs_f64(rhs as f64 * self.as_secs_f64()) }
+        pub fn div_f64(self, rhs: f64) -> Duration { Duration::from_secs_f64(self.as_secs_f64() / rhs) }
+        pub fn div_f32(self, rhs: f32) -> Duration { Duration::from_secs_f64(self.as_secs_f64() / rhs as f64) }
+        pub fn div_duration_f64(self, rhs: Duration) -> f64 {
+            (self.as_secs() as f64 * 1e9 + self.subsec_nanos() as f64) / (rhs.as_secs() as f64 * 1e9 + rhs.subsec_nanos() as f64)
+        }
+        pub fn div_duration_f32(self, rhs: Duration) -> f32 {
+            (self.as_secs() as f32 * 1e9 + self.subsec_nanos() as f32) / (rhs.as_secs() as f32 * 1e9 + rhs.subsec_nanos() as f32)
+        }
     }
     impl crate::ops::Add for Duration {
         type Output = Duration;
-        fn add(self, other: Duration) -> Duration { Duration { nanos: self.nanos + other.nanos } }
+        fn add(self, other: Duration) -> Duration { self.checked_add(other).expect("overflow when adding durations") }
     }
     impl crate::ops::Sub for Duration {
         type Output = Duration;
-        fn sub(self, other: Duration) -> Duration { Duration { nanos: self.nanos - other.nanos } }
-    }
-    impl crate::fmt::Debug for Duration {
-        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result { crate::intrinsics::duration_debug(self.nanos, f) }
-    }
-    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-    pub struct Instant { nanos: u128 }
-    impl Instant {
-        pub fn now() -> Instant { Instant { nanos: crate::intrinsics::clock_nanos() } }
-        pub fn elapsed(&self) -> Duration { Duration { nanos: crate::intrinsics::clock_nanos() - self.nanos } }
-        pub fn duration_since(&self, earlier: Instant) -> Duration { Duration { nanos: self.nanos - earlier.nanos } }
-    }
-    impl crate::ops::Sub for Instant {
-        type Output = Duration;
-        fn sub(self, other: Instant) -> Duration { Duration { nanos: self.nanos - other.nanos } }
+        fn sub(self, other: Duration) -> Duration { self.checked_sub(other).expect("overflow when subtracting durations") }
     }
     impl crate::ops::Mul<u32> for Duration {
         type Output = Duration;
-        fn mul(self, factor: u32) -> Duration { Duration { nanos: self.nanos * factor as u128 } }
+        fn mul(self, factor: u32) -> Duration { self.checked_mul(factor).expect("overflow when multiplying duration by scalar") }
     }
     impl crate::ops::Div<u32> for Duration {
         type Output = Duration;
-        fn div(self, divisor: u32) -> Duration { Duration { nanos: self.nanos / divisor as u128 } }
+        fn div(self, divisor: u32) -> Duration { self.checked_div(divisor).expect("divide by zero error when dividing duration by scalar") }
+    }
+    impl crate::ops::AddAssign for Duration { fn add_assign(&mut self, other: Duration) { *self = *self + other; } }
+    impl crate::ops::SubAssign for Duration { fn sub_assign(&mut self, other: Duration) { *self = *self - other; } }
+    impl crate::ops::MulAssign<u32> for Duration { fn mul_assign(&mut self, factor: u32) { *self = *self * factor; } }
+    impl crate::ops::DivAssign<u32> for Duration { fn div_assign(&mut self, divisor: u32) { *self = *self / divisor; } }
+    impl crate::iter::Sum for Duration {
+        fn sum<I: Iterator<Item = Duration>>(iter: I) -> Duration {
+            iter.fold(Duration::ZERO, |total, item| total.checked_add(item).expect("overflow in iter::sum"))
+        }
+    }
+    impl<'a> crate::iter::Sum<&'a Duration> for Duration {
+        fn sum<I: Iterator<Item = &'a Duration>>(iter: I) -> Duration {
+            iter.fold(Duration::ZERO, |total, item| total.checked_add(*item).expect("overflow in iter::sum"))
+        }
+    }
+    impl fmt::Debug for Duration {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            let (integer, mut fraction, mut divisor, unit) = if self.nanos >= 1_000_000_000 {
+                (self.nanos / 1_000_000_000, (self.nanos % 1_000_000_000) as u32, 100_000_000, "s")
+            } else if self.nanos >= 1_000_000 {
+                (self.nanos / 1_000_000, (self.nanos % 1_000_000) as u32, 100_000, "ms")
+            } else if self.nanos >= 1_000 {
+                (self.nanos / 1_000, (self.nanos % 1_000) as u32, 100, "µs")
+            } else {
+                (self.nanos, 0, 1, "ns")
+            };
+            let mut digits = [b'0'; 9];
+            let mut pos = 0;
+            let limit = match f.precision() { Some(p) if p < 9 => p, _ => 9 };
+            while fraction > 0 && pos < limit {
+                digits[pos] = b'0' + (fraction / divisor) as u8;
+                fraction %= divisor;
+                divisor /= 10;
+                pos += 1;
+            }
+            let mut integer = integer;
+            let odd = if pos > 0 { digits[pos - 1] % 2 == 1 } else { integer % 2 == 1 };
+            if fraction > 0 && (fraction > divisor * 5 || fraction == divisor * 5 && odd) {
+                let mut carry = true;
+                let mut back = pos;
+                while carry && back > 0 {
+                    back -= 1;
+                    if digits[back] < b'9' { digits[back] += 1; carry = false; } else { digits[back] = b'0'; }
+                }
+                if carry { integer += 1; }
+            }
+            let end = match f.precision() { Some(p) if p < 9 => p, Some(_) => 9, None => pos };
+            let mut text = String::new();
+            if f.sign_plus() { text.push('+'); }
+            text.push_str(&integer.to_string());
+            if end > 0 {
+                text.push('.');
+                for index in 0..end { text.push(digits[index] as char); }
+                for _ in end..f.precision().unwrap_or(pos) { text.push('0'); }
+            }
+            text.push_str(unit);
+            let align = match f.align() { Some(fmt::Alignment::Right) => 2, Some(fmt::Alignment::Center) => 3, _ => 1 };
+            f.write_str(&crate::intrinsics::pad_text(&text, f.width(), None, f.fill(), align))
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct TryFromFloatSecsError { kind: TryFromFloatSecsErrorKind }
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum TryFromFloatSecsErrorKind { Negative, OverflowOrNan }
+    impl fmt::Display for TryFromFloatSecsError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            match self.kind {
+                TryFromFloatSecsErrorKind::Negative => f.write_str("cannot convert float seconds to Duration: value is negative"),
+                TryFromFloatSecsErrorKind::OverflowOrNan => f.write_str("cannot convert float seconds to Duration: value is either too big or NaN"),
+            }
+        }
+    }
+    impl crate::error::Error for TryFromFloatSecsError {}
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct Instant { nanos: u128 }
+    impl Instant {
+        pub fn now() -> Instant { Instant { nanos: crate::intrinsics::clock_nanos() } }
+        pub fn elapsed(&self) -> Duration { Instant::now().duration_since(*self) }
+        pub fn duration_since(&self, earlier: Instant) -> Duration { self.saturating_duration_since(earlier) }
+        pub fn checked_duration_since(&self, earlier: Instant) -> Option<Duration> {
+            if earlier.nanos > self.nanos { None } else { Some(Duration { nanos: self.nanos - earlier.nanos }) }
+        }
+        pub fn saturating_duration_since(&self, earlier: Instant) -> Duration { self.checked_duration_since(earlier).unwrap_or(Duration::ZERO) }
+        pub fn checked_add(&self, duration: Duration) -> Option<Instant> {
+            let total = self.nanos + duration.nanos;
+            if total > 9223372036854775807999999999 { None } else { Some(Instant { nanos: total }) }
+        }
+        pub fn checked_sub(&self, duration: Duration) -> Option<Instant> {
+            if duration.nanos > self.nanos { None } else { Some(Instant { nanos: self.nanos - duration.nanos }) }
+        }
+    }
+    impl fmt::Debug for Instant {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.debug_struct("Instant").field("tv_sec", &((self.nanos / 1_000_000_000) as i64))
+                .field("tv_nsec", &((self.nanos % 1_000_000_000) as i64)).finish()
+        }
+    }
+    impl crate::ops::Sub for Instant {
+        type Output = Duration;
+        fn sub(self, other: Instant) -> Duration { self.duration_since(other) }
     }
     impl crate::ops::Add<Duration> for Instant {
         type Output = Instant;
-        fn add(self, other: Duration) -> Instant { Instant { nanos: self.nanos + other.nanos } }
+        fn add(self, other: Duration) -> Instant { self.checked_add(other).expect("overflow when adding duration to instant") }
     }
     impl crate::ops::Sub<Duration> for Instant {
         type Output = Instant;
-        fn sub(self, other: Duration) -> Instant { Instant { nanos: self.nanos - other.nanos } }
+        fn sub(self, other: Duration) -> Instant { self.checked_sub(other).expect("overflow when subtracting duration from instant") }
     }
-    pub struct SystemTime { nanos: u128 }
+    impl crate::ops::AddAssign<Duration> for Instant { fn add_assign(&mut self, other: Duration) { *self = *self + other; } }
+    impl crate::ops::SubAssign<Duration> for Instant { fn sub_assign(&mut self, other: Duration) { *self = *self - other; } }
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct SystemTime { nanos: i128 }
     pub const UNIX_EPOCH: SystemTime = SystemTime { nanos: 0 };
     impl SystemTime {
-        pub fn now() -> SystemTime { SystemTime { nanos: crate::intrinsics::wall_nanos() } }
-        pub fn duration_since(&self, earlier: SystemTime) -> Result<Duration, ()> { Ok(Duration { nanos: self.nanos - earlier.nanos }) }
+        pub const UNIX_EPOCH: SystemTime = SystemTime { nanos: 0 };
+        pub fn now() -> SystemTime { SystemTime { nanos: crate::intrinsics::wall_nanos() as i128 } }
+        pub fn duration_since(&self, earlier: SystemTime) -> Result<Duration, SystemTimeError> {
+            if earlier.nanos > self.nanos {
+                Err(SystemTimeError(Duration { nanos: (earlier.nanos - self.nanos) as u128 }))
+            } else {
+                Ok(Duration { nanos: (self.nanos - earlier.nanos) as u128 })
+            }
+        }
+        pub fn elapsed(&self) -> Result<Duration, SystemTimeError> { SystemTime::now().duration_since(*self) }
+        pub fn checked_add(&self, duration: Duration) -> Option<SystemTime> {
+            let total = self.nanos + duration.nanos as i128;
+            if total > 9223372036854775807999999999 { None } else { Some(SystemTime { nanos: total }) }
+        }
+        pub fn checked_sub(&self, duration: Duration) -> Option<SystemTime> {
+            let total = self.nanos - duration.nanos as i128;
+            if total < -9223372036854775808000000000 { None } else { Some(SystemTime { nanos: total }) }
+        }
     }
+    impl fmt::Debug for SystemTime {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.debug_struct("SystemTime").field("tv_sec", &(self.nanos.div_euclid(1_000_000_000) as i64))
+                .field("tv_nsec", &(self.nanos.rem_euclid(1_000_000_000) as i64)).finish()
+        }
+    }
+    impl crate::ops::Add<Duration> for SystemTime {
+        type Output = SystemTime;
+        fn add(self, other: Duration) -> SystemTime { self.checked_add(other).expect("overflow when adding duration to `SystemTime`") }
+    }
+    impl crate::ops::Sub<Duration> for SystemTime {
+        type Output = SystemTime;
+        fn sub(self, other: Duration) -> SystemTime { self.checked_sub(other).expect("overflow when subtracting duration from instant") }
+    }
+    impl crate::ops::AddAssign<Duration> for SystemTime { fn add_assign(&mut self, other: Duration) { *self = *self + other; } }
+    impl crate::ops::SubAssign<Duration> for SystemTime { fn sub_assign(&mut self, other: Duration) { *self = *self - other; } }
+    #[derive(Clone, Debug)]
+    pub struct SystemTimeError(Duration);
+    impl SystemTimeError {
+        pub fn duration(&self) -> Duration { self.0 }
+    }
+    impl fmt::Display for SystemTimeError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("second time provided was later than self") }
+    }
+    impl crate::error::Error for SystemTimeError {}
 }
 
 pub mod io {
@@ -5400,9 +5767,9 @@ pub mod ffi {
 
 
     #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-    pub struct OsString { inner: String }
+    pub struct OsString { pub(crate) inner: String }
     #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub struct OsStr { inner: String }
+    pub struct OsStr { pub(crate) inner: String }
     impl OsStr {
         pub fn new<S: AsRef<OsStr> + ?Sized>(s: &S) -> &OsStr { s.as_ref() }
         pub fn to_str(&self) -> Option<&str> { Some(self.inner.as_str()) }
@@ -5824,7 +6191,7 @@ pub mod fs {
 
     fn text<P: AsRef<Path>>(path: &P) -> String { path.as_ref().to_str().unwrap().to_string() }
 
-    pub struct File { fd: i32 }
+    pub struct File { pub(crate) fd: i32 }
     impl File {
         pub fn open<P: AsRef<Path>>(path: P) -> io::Result<File> { OpenOptions::new().read(true).open(path) }
         pub fn create<P: AsRef<Path>>(path: P) -> io::Result<File> {
@@ -5843,7 +6210,7 @@ pub mod fs {
             os_result(crate::intrinsics::fs_chmod("", self.fd, permissions.mode))
         }
         pub(crate) fn duplicate_fd(&self) -> i32 { os_result(crate::intrinsics::fs_dup(self.fd)).unwrap() }
-        fn from_fd(fd: i32) -> File {
+        pub(crate) fn from_fd(fd: i32) -> File {
             crate::intrinsics::track_drops();
             File { fd: fd }
         }
@@ -5879,8 +6246,8 @@ pub mod fs {
     }
     impl crate::fmt::Debug for File {
         fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
-            let (path, read, write) = crate::intrinsics::fs_describe(self.fd);
-            f.debug_struct("File").field("fd", &self.fd).field("path", &PathBuf::from(path))
+            let (fd, path, read, write) = crate::intrinsics::fs_describe(self.fd);
+            f.debug_struct("File").field("fd", &fd).field("path", &PathBuf::from(path))
                 .field("read", &read).field("write", &write).finish()
         }
     }
@@ -5912,11 +6279,11 @@ pub mod fs {
     }
 
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-    pub struct FileType { kind: u8 }
+    pub struct FileType { pub(crate) mode: u32 }
     impl FileType {
-        pub fn is_dir(&self) -> bool { self.kind == 1 }
-        pub fn is_file(&self) -> bool { self.kind == 0 }
-        pub fn is_symlink(&self) -> bool { self.kind == 2 }
+        pub fn is_dir(&self) -> bool { self.mode & 0o170000 == 0o040000 }
+        pub fn is_file(&self) -> bool { self.mode & 0o170000 == 0o100000 }
+        pub fn is_symlink(&self) -> bool { self.mode & 0o170000 == 0o120000 }
     }
     impl crate::fmt::Debug for FileType {
         fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
@@ -5925,26 +6292,75 @@ pub mod fs {
         }
     }
     #[derive(Clone, PartialEq, Eq)]
-    pub struct Permissions { mode: u32 }
+    pub struct Permissions { pub(crate) mode: u32 }
     impl Permissions {
         pub fn readonly(&self) -> bool { self.mode & 0o222 == 0 }
         pub fn set_readonly(&mut self, readonly: bool) {
             if readonly { self.mode &= !0o222; } else { self.mode |= 0o222; }
         }
-        pub fn mode(&self) -> u32 { self.mode }
-        pub fn set_mode(&mut self, mode: u32) { self.mode = mode; }
-        pub fn from_mode(mode: u32) -> Permissions { Permissions { mode: mode } }
+    }
+    impl crate::fmt::Debug for Permissions {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            f.debug_tuple("Permissions").field(&FilePermissions(self.mode)).finish()
+        }
+    }
+    struct FilePermissions(u32);
+    impl crate::fmt::Debug for FilePermissions {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            f.debug_struct("FilePermissions").field("mode", &Mode(self.0)).finish()
+        }
+    }
+    struct Mode(u32);
+    impl crate::fmt::Debug for Mode {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            let mode = self.0;
+            write!(f, "0o{:06o}", mode)?;
+            let entry = match mode & 0o170000 {
+                0o040000 => 'd', 0o060000 => 'b', 0o020000 => 'c', 0o120000 => 'l', 0o010000 => 'p', 0o100000 => '-',
+                _ => return Ok(()),
+            };
+            let bit = |mask: u32, c: char| if mode & mask != 0 { c } else { '-' };
+            let special = |execute: bool, flag: bool, on: char| match (execute, flag) {
+                (true, true) => on, (false, true) => on.to_ascii_uppercase(), (true, false) => 'x', (false, false) => '-',
+            };
+            write!(f, " ({}{}{}{}{}{}{}{}{}{})", entry, bit(0o400, 'r'), bit(0o200, 'w'),
+                   special(mode & 0o100 != 0, mode & 0o4000 != 0, 's'), bit(0o040, 'r'), bit(0o020, 'w'),
+                   special(mode & 0o010 != 0, mode & 0o2000 != 0, 's'), bit(0o004, 'r'), bit(0o002, 'w'),
+                   special(mode & 0o001 != 0, entry == 'd' && mode & 0o1000 != 0, 't'))
+        }
     }
     #[derive(Clone)]
-    pub struct Metadata { len: u64, kind: u8, mode: u32 }
+    pub struct Metadata { pub(crate) stat: [i128; 15] }
     impl Metadata {
-        fn from_stat(stat: (u64, u8, u32)) -> Metadata { Metadata { len: stat.0, kind: stat.1, mode: stat.2 } }
-        pub fn len(&self) -> u64 { self.len }
-        pub fn is_file(&self) -> bool { self.kind == 0 }
-        pub fn is_dir(&self) -> bool { self.kind == 1 }
-        pub fn is_symlink(&self) -> bool { self.kind == 2 }
-        pub fn file_type(&self) -> FileType { FileType { kind: self.kind } }
-        pub fn permissions(&self) -> Permissions { Permissions { mode: self.mode } }
+        fn from_stat(stat: [i128; 15]) -> Metadata { Metadata { stat: stat } }
+        fn time(&self, index: usize) -> io::Result<crate::time::SystemTime> {
+            Ok(crate::time::UNIX_EPOCH + crate::time::Duration::from_nanos_u128(self.stat[index].max(0) as u128)
+               - crate::time::Duration::from_nanos_u128((-self.stat[index]).max(0) as u128))
+        }
+        pub fn len(&self) -> u64 { self.stat[1] as u64 }
+        pub fn is_file(&self) -> bool { self.file_type().is_file() }
+        pub fn is_dir(&self) -> bool { self.file_type().is_dir() }
+        pub fn is_symlink(&self) -> bool { self.file_type().is_symlink() }
+        pub fn file_type(&self) -> FileType { FileType { mode: self.stat[0] as u32 } }
+        pub fn permissions(&self) -> Permissions { Permissions { mode: self.stat[0] as u32 } }
+        pub fn modified(&self) -> io::Result<crate::time::SystemTime> { self.time(11) }
+        pub fn accessed(&self) -> io::Result<crate::time::SystemTime> { self.time(10) }
+        pub fn created(&self) -> io::Result<crate::time::SystemTime> {
+            if self.stat[14] == 0 {
+                return Err(io::message_error(io::ErrorKind::Unsupported, "creation time is not available for the filesystem"));
+            }
+            self.time(13)
+        }
+    }
+    impl crate::fmt::Debug for Metadata {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            let mut debug = f.debug_struct("Metadata");
+            debug.field("file_type", &self.file_type()).field("permissions", &self.permissions()).field("len", &self.len());
+            if let Ok(modified) = self.modified() { debug.field("modified", &modified); }
+            if let Ok(accessed) = self.accessed() { debug.field("accessed", &accessed); }
+            if let Ok(created) = self.created() { debug.field("created", &created); }
+            debug.finish_non_exhaustive()
+        }
     }
 
     pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
@@ -6600,6 +7016,28 @@ pub mod env {
     pub fn set_current_dir<P: AsRef<Path>>(path: P) -> crate::io::Result<()> {
         crate::io::os_result(crate::intrinsics::fs_path_op("set_current_dir", path.as_ref().to_str().unwrap(), "")).map(|_| ())
     }
+    pub mod consts {
+        #[cfg(target_arch = "x86_64")]
+        pub const ARCH: &str = "x86_64";
+        #[cfg(target_arch = "aarch64")]
+        pub const ARCH: &str = "aarch64";
+        pub const FAMILY: &str = "unix";
+        #[cfg(target_os = "linux")]
+        pub const OS: &str = "linux";
+        #[cfg(target_os = "linux")]
+        pub const DLL_SUFFIX: &str = ".so";
+        #[cfg(target_os = "linux")]
+        pub const DLL_EXTENSION: &str = "so";
+        #[cfg(target_os = "macos")]
+        pub const OS: &str = "macos";
+        #[cfg(target_os = "macos")]
+        pub const DLL_SUFFIX: &str = ".dylib";
+        #[cfg(target_os = "macos")]
+        pub const DLL_EXTENSION: &str = "dylib";
+        pub const DLL_PREFIX: &str = "lib";
+        pub const EXE_SUFFIX: &str = "";
+        pub const EXE_EXTENSION: &str = "";
+    }
     pub fn temp_dir() -> PathBuf { var_os("TMPDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp")) }
     pub fn home_dir() -> Option<PathBuf> { var_os("HOME").map(PathBuf::from) }
 }
@@ -6635,11 +7073,11 @@ pub mod process {
     }
 
     pub struct Command {
-        program: String,
-        args: Vec<String>,
-        envs: Vec<(String, Option<String>)>,
-        clear: bool,
-        dir: Option<String>,
+        pub(crate) program: String,
+        pub(crate) args: Vec<String>,
+        pub(crate) envs: Vec<(String, Option<String>)>,
+        pub(crate) clear: bool,
+        pub(crate) dir: Option<String>,
         stdin: Option<Stdio>,
         stdout: Option<Stdio>,
         stderr: Option<Stdio>,
@@ -6801,7 +7239,7 @@ pub mod process {
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub struct ExitStatus { raw: i32 }
+    pub struct ExitStatus { pub(crate) raw: i32 }
     impl ExitStatus {
         pub fn success(&self) -> bool { self.code() == Some(0) }
         pub fn code(&self) -> Option<i32> { if self.raw & 0x7f == 0 { Some((self.raw >> 8) & 0xff) } else { None } }
@@ -6843,6 +7281,157 @@ pub mod os {
     pub mod raw {
         pub use crate::ffi::{c_char, c_double, c_float, c_int, c_long, c_longlong, c_schar, c_short, c_uchar, c_uint,
                              c_ulong, c_ulonglong, c_ushort, c_void};
+    }
+    pub mod fd {
+        pub type RawFd = i32;
+        pub trait AsRawFd { fn as_raw_fd(&self) -> RawFd; }
+        pub trait FromRawFd { unsafe fn from_raw_fd(fd: RawFd) -> Self; }
+        pub trait IntoRawFd { fn into_raw_fd(self) -> RawFd; }
+        impl AsRawFd for crate::fs::File { fn as_raw_fd(&self) -> RawFd { crate::intrinsics::fs_raw_fd(self.fd) } }
+        impl IntoRawFd for crate::fs::File {
+            fn into_raw_fd(self) -> RawFd {
+                let fd = crate::intrinsics::fs_raw_fd(self.fd);
+                crate::mem::forget(self);
+                fd
+            }
+        }
+        impl FromRawFd for crate::fs::File {
+            unsafe fn from_raw_fd(fd: RawFd) -> crate::fs::File { crate::fs::File::from_fd(crate::intrinsics::fs_real_fd(fd)) }
+        }
+        impl AsRawFd for crate::io::Stdin { fn as_raw_fd(&self) -> RawFd { 0 } }
+        impl AsRawFd for crate::io::Stdout { fn as_raw_fd(&self) -> RawFd { 1 } }
+        impl AsRawFd for crate::io::Stderr { fn as_raw_fd(&self) -> RawFd { 2 } }
+    }
+    pub mod unix {
+        pub mod io {
+            pub use crate::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+        }
+        pub mod ffi {
+            use crate::ffi::{OsStr, OsString};
+            pub trait OsStrExt {
+                fn from_bytes(slice: &[u8]) -> &Self;
+                fn as_bytes(&self) -> &[u8];
+            }
+            impl OsStrExt for OsStr {
+                fn from_bytes(slice: &[u8]) -> &OsStr {
+                    crate::intrinsics::detached_ref(OsStr { inner: String::from_utf8_lossy(slice).into_owned() })
+                }
+                fn as_bytes(&self) -> &[u8] { self.inner.as_bytes() }
+            }
+            pub trait OsStringExt {
+                fn from_vec(vec: Vec<u8>) -> Self;
+                fn into_vec(self) -> Vec<u8>;
+            }
+            impl OsStringExt for OsString {
+                fn from_vec(vec: Vec<u8>) -> OsString { OsString { inner: String::from_utf8_lossy(&vec).into_owned() } }
+                fn into_vec(self) -> Vec<u8> { self.inner.into_bytes() }
+            }
+        }
+        pub mod fs {
+            use crate::fs::{DirEntry, FileType, Metadata, OpenOptions, Permissions};
+            pub trait PermissionsExt {
+                fn mode(&self) -> u32;
+                fn set_mode(&mut self, mode: u32);
+                fn from_mode(mode: u32) -> Self;
+            }
+            impl PermissionsExt for Permissions {
+                fn mode(&self) -> u32 { self.mode }
+                fn set_mode(&mut self, mode: u32) { self.mode = mode; }
+                fn from_mode(mode: u32) -> Permissions { Permissions { mode: mode } }
+            }
+            pub trait MetadataExt {
+                fn dev(&self) -> u64;
+                fn ino(&self) -> u64;
+                fn mode(&self) -> u32;
+                fn nlink(&self) -> u64;
+                fn uid(&self) -> u32;
+                fn gid(&self) -> u32;
+                fn rdev(&self) -> u64;
+                fn size(&self) -> u64;
+                fn atime(&self) -> i64;
+                fn atime_nsec(&self) -> i64;
+                fn mtime(&self) -> i64;
+                fn mtime_nsec(&self) -> i64;
+                fn ctime(&self) -> i64;
+                fn ctime_nsec(&self) -> i64;
+                fn blksize(&self) -> u64;
+                fn blocks(&self) -> u64;
+            }
+            impl MetadataExt for Metadata {
+                fn dev(&self) -> u64 { self.stat[3] as u64 }
+                fn ino(&self) -> u64 { self.stat[2] as u64 }
+                fn mode(&self) -> u32 { self.stat[0] as u32 }
+                fn nlink(&self) -> u64 { self.stat[4] as u64 }
+                fn uid(&self) -> u32 { self.stat[5] as u32 }
+                fn gid(&self) -> u32 { self.stat[6] as u32 }
+                fn rdev(&self) -> u64 { self.stat[7] as u64 }
+                fn size(&self) -> u64 { self.stat[1] as u64 }
+                fn atime(&self) -> i64 { self.stat[10].div_euclid(1_000_000_000) as i64 }
+                fn atime_nsec(&self) -> i64 { self.stat[10].rem_euclid(1_000_000_000) as i64 }
+                fn mtime(&self) -> i64 { self.stat[11].div_euclid(1_000_000_000) as i64 }
+                fn mtime_nsec(&self) -> i64 { self.stat[11].rem_euclid(1_000_000_000) as i64 }
+                fn ctime(&self) -> i64 { self.stat[12].div_euclid(1_000_000_000) as i64 }
+                fn ctime_nsec(&self) -> i64 { self.stat[12].rem_euclid(1_000_000_000) as i64 }
+                fn blksize(&self) -> u64 { self.stat[8] as u64 }
+                fn blocks(&self) -> u64 { self.stat[9] as u64 }
+            }
+            pub trait FileTypeExt {
+                fn is_block_device(&self) -> bool;
+                fn is_char_device(&self) -> bool;
+                fn is_fifo(&self) -> bool;
+                fn is_socket(&self) -> bool;
+            }
+            impl FileTypeExt for FileType {
+                fn is_block_device(&self) -> bool { self.mode & 0o170000 == 0o060000 }
+                fn is_char_device(&self) -> bool { self.mode & 0o170000 == 0o020000 }
+                fn is_fifo(&self) -> bool { self.mode & 0o170000 == 0o010000 }
+                fn is_socket(&self) -> bool { self.mode & 0o170000 == 0o140000 }
+            }
+            pub trait DirEntryExt { fn ino(&self) -> u64; }
+            impl DirEntryExt for DirEntry {
+                fn ino(&self) -> u64 { self.metadata().map(|metadata| metadata.ino()).unwrap_or(0) }
+            }
+            pub fn symlink<P: AsRef<crate::path::Path>, Q: AsRef<crate::path::Path>>(original: P, link: Q) -> crate::io::Result<()> {
+                crate::io::os_result(crate::intrinsics::fs_path_op("symlink", original.as_ref().to_str().unwrap(),
+                                                                   link.as_ref().to_str().unwrap())).map(|_| ())
+            }
+        }
+        pub mod process {
+            use crate::process::{Command, ExitStatus};
+            pub trait ExitStatusExt {
+                fn from_raw(raw: i32) -> Self;
+                fn signal(&self) -> Option<i32>;
+                fn core_dumped(&self) -> bool;
+                fn stopped_signal(&self) -> Option<i32>;
+                fn continued(&self) -> bool;
+                fn into_raw(self) -> i32;
+            }
+            impl ExitStatusExt for ExitStatus {
+                fn from_raw(raw: i32) -> ExitStatus { ExitStatus { raw: raw } }
+                fn signal(&self) -> Option<i32> {
+                    let signal = self.raw & 0x7f;
+                    if signal != 0 && signal != 0x7f { Some(signal) } else { None }
+                }
+                fn core_dumped(&self) -> bool { self.signal().is_some() && self.raw & 0x80 != 0 }
+                fn stopped_signal(&self) -> Option<i32> { if self.raw & 0xff == 0x7f { Some((self.raw >> 8) & 0xff) } else { None } }
+                fn continued(&self) -> bool { self.raw == 0xffff }
+                fn into_raw(self) -> i32 { self.raw }
+            }
+            pub trait CommandExt {
+                fn arg0<S: AsRef<crate::ffi::OsStr>>(&mut self, arg: S) -> &mut Command;
+                fn exec(&mut self) -> crate::io::Error;
+            }
+            impl CommandExt for Command {
+                fn arg0<S: AsRef<crate::ffi::OsStr>>(&mut self, arg: S) -> &mut Command {
+                    self.args[0] = arg.as_ref().to_str().unwrap().to_string();
+                    self
+                }
+                fn exec(&mut self) -> crate::io::Error {
+                    let dir = match &self.dir { Some(dir) => dir.clone(), None => String::new() };
+                    crate::io::Error::from_raw_os_error(crate::intrinsics::process_exec(&self.program, &self.args, &self.envs, self.clear, &dir))
+                }
+            }
+        }
     }
 }
 pub mod borrow {
@@ -7166,4 +7755,5 @@ pub mod green {
     pub fn panic_catch<R, F: FnOnce() -> R>(f: F) -> Result<R, Box<dyn crate::any::Any + Send + 'static>>;
     pub fn panic_raise(payload: Box<dyn crate::any::Any + Send>, resumed: bool) -> !;
     pub fn panic_swap_hook<H>(hook: Option<H>) -> Option<H>;
+    pub fn panic_unwinding() -> bool;
 }

@@ -1,0 +1,25 @@
+0
+rc counts: alice=2 weak=3
+ok   1->2   $30.25 left $69.75
+fail 2->3   $60.00 ACC-0002: insufficient funds (need $60.00, have $55.75)
+ok   2->3   $55.75 left $0.00
+fail 3->3    $0.01 cannot transfer to same account
+fail 1->9    $0.05 no account #9
+fail 1->2   -$0.04 invalid amount -4
+ok   3->1   $10.00 left $45.75
+ACC-0002 is frozen
+downcast: Frozen(AccountId(2))
+invalid amount 0 / is BankError: false
+ACC-0001 Alice      $79.75 frozen=false entries=3 check=true
+ACC-0002 Bob         $0.00 frozen=true  entries=3 check=true
+ACC-0003 Carol      $45.75 frozen=false entries=3 check=true
+total $125.50
+audit: opened ACC-0001 for Alice
+audit: opened ACC-0002 for Bob
+audit: opened ACC-0003 for Carol
+audit: ACC-0001 -> ACC-0002: $30.25
+audit: ACC-0002 -> ACC-0003: $55.75
+audit: ACC-0003 -> ACC-0001: $10.00
+via weak: Some(3)
+double borrow panicked: true
+cents(-5) = -$0.05
