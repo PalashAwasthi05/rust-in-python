@@ -1182,7 +1182,7 @@ pub mod vec {
         pub fn resize(&mut self, new_len: usize, value: T) where T: Clone;
         pub fn resize_with<F: FnMut() -> T>(&mut self, new_len: usize, f: F);
         pub fn drain<R: crate::ops::RangeBounds>(&mut self, range: R) -> Lazy<T>;
-        pub fn into_boxed_slice(self) -> Vec<T> { self }
+        pub fn into_boxed_slice(self) -> Box<[T]> { crate::intrinsics::box_unsized(self) }
         pub fn splice<R: crate::ops::RangeBounds, I: IntoIterator<Item = T>>(&mut self, range: R, replace_with: I) -> Lazy<T> {
             let (start, end) = crate::intrinsics::range_resolve(range, self.len());
             let tail = self.split_off(end);
@@ -1217,6 +1217,8 @@ pub mod mem {
     pub unsafe fn transmute_copy<Src, Dst>(src: &Src) -> Dst;
     pub unsafe fn zeroed<T>() -> T;
     pub fn align_of_val<T: ?Sized>(value: &T) -> usize { align_of::<T>() }
+    // offset_of!(T, field) expands to a call of this intrinsic.
+    pub fn offset_of_field<T>(field: &str) -> usize;
 
     // Values in a ManuallyDrop are never dropped by the interpreter's drop glue.
     pub struct ManuallyDrop<T> { value: T }
@@ -1241,7 +1243,7 @@ pub mod mem {
     pub struct MaybeUninit<T> { value: ManuallyDrop<T> }
     impl<T> MaybeUninit<T> {
         pub const fn new(value: T) -> MaybeUninit<T> { MaybeUninit { value: ManuallyDrop::new(value) } }
-        pub fn uninit() -> MaybeUninit<T> { MaybeUninit { value: ManuallyDrop::new(unsafe { zeroed::<T>() }) } }
+        pub const fn uninit() -> MaybeUninit<T> { MaybeUninit { value: ManuallyDrop::new(unsafe { zeroed::<T>() }) } }
         pub fn zeroed() -> MaybeUninit<T> { MaybeUninit { value: ManuallyDrop::new(unsafe { zeroed::<T>() }) } }
         pub fn write(&mut self, value: T) -> &mut T {
             self.value = ManuallyDrop::new(value);
@@ -1285,7 +1287,15 @@ pub mod ptr {
                 pub fn wrapping_offset(self, count: isize) -> $p<T>;
                 pub unsafe fn offset_from(self, origin: *const T) -> isize;
                 pub unsafe fn read(self) -> T;
+                pub unsafe fn read_unaligned(self) -> T { unsafe { self.read() } }
+                pub unsafe fn read_volatile(self) -> T { unsafe { self.read() } }
+                pub unsafe fn copy_to(self, dest: *mut T, count: usize) { unsafe { copy(self as *const T, dest, count) } }
+                pub unsafe fn copy_to_nonoverlapping(self, dest: *mut T, count: usize) {
+                    unsafe { copy(self as *const T, dest, count) }
+                }
                 pub unsafe fn as_ref<'a>(self) -> Option<&'a T>;
+                pub fn align_offset(self, align: usize) -> usize;
+                pub fn is_aligned(self) -> bool { self.addr() % crate::mem::align_of::<T>() == 0 }
             }
             impl<T: ?Sized> Clone for $p<T> {
                 fn clone(&self) -> $p<T>;
@@ -1295,6 +1305,12 @@ pub mod ptr {
                 fn eq(&self, other: &$p<T>) -> bool;
             }
             impl<T: ?Sized> Eq for $p<T> {}
+            impl<T: ?Sized> PartialOrd for $p<T> {
+                fn partial_cmp(&self, other: &$p<T>) -> Option<crate::cmp::Ordering> { self.addr().partial_cmp(&other.addr()) }
+            }
+            impl<T: ?Sized> Ord for $p<T> {
+                fn cmp(&self, other: &$p<T>) -> crate::cmp::Ordering { self.addr().cmp(&other.addr()) }
+            }
             impl<T: ?Sized> fmt::Debug for $p<T> {
                 fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "{:p}", *self) }
             }
@@ -1311,10 +1327,54 @@ pub mod ptr {
         pub unsafe fn as_mut<'a>(self) -> Option<&'a mut T>;
         pub unsafe fn replace(self, value: T) -> T { unsafe { replace(self, value) } }
         pub unsafe fn swap(self, other: *mut T) { unsafe { swap(self, other) } }
+        pub unsafe fn write_unaligned(self, value: T) { unsafe { self.write(value) } }
+        pub unsafe fn write_volatile(self, value: T) { unsafe { self.write(value) } }
+        pub unsafe fn write_bytes(self, value: u8, count: usize) { unsafe { write_bytes(self, value, count) } }
+        pub unsafe fn copy_from(self, src: *const T, count: usize) { unsafe { copy(src, self, count) } }
+        pub unsafe fn copy_from_nonoverlapping(self, src: *const T, count: usize) { unsafe { copy(src, self, count) } }
         pub fn cast_const(self) -> *const T { self as *const T }
     }
     impl<T> ConstPtr<T> {
         pub fn cast_mut(self) -> *mut T { self as *mut T }
+    }
+
+    pub struct NonNull<T: ?Sized> { pointer: *mut T }
+    impl<T: ?Sized> NonNull<T> {
+        pub const fn as_ptr(self) -> *mut T { self.pointer }
+    }
+    impl<T> NonNull<T> {
+        pub fn new(ptr: *mut T) -> Option<NonNull<T>> { if ptr.is_null() { None } else { Some(NonNull { pointer: ptr }) } }
+        pub const unsafe fn new_unchecked(ptr: *mut T) -> NonNull<T> { NonNull { pointer: ptr } }
+        pub fn dangling() -> NonNull<T> { NonNull { pointer: crate::mem::align_of::<T>() as *mut T } }
+        pub unsafe fn as_ref<'a>(&self) -> &'a T { unsafe { &*self.pointer } }
+        pub unsafe fn as_mut<'a>(&mut self) -> &'a mut T { unsafe { &mut *self.pointer } }
+        pub fn cast<U>(self) -> NonNull<U> { NonNull { pointer: self.pointer.cast::<U>() } }
+        pub unsafe fn add(self, count: usize) -> NonNull<T> { NonNull { pointer: unsafe { self.pointer.add(count) } } }
+        pub unsafe fn sub(self, count: usize) -> NonNull<T> { NonNull { pointer: unsafe { self.pointer.sub(count) } } }
+        pub unsafe fn offset_from(self, origin: NonNull<T>) -> isize { unsafe { self.pointer.offset_from(origin.pointer as *const T) } }
+        pub unsafe fn read(self) -> T { unsafe { self.pointer.read() } }
+        pub unsafe fn write(self, value: T) { unsafe { self.pointer.write(value) } }
+        pub fn addr(self) -> usize { self.pointer.addr() }
+    }
+    impl<T: ?Sized> Clone for NonNull<T> {
+        fn clone(&self) -> NonNull<T> { NonNull { pointer: self.pointer } }
+    }
+    impl<T: ?Sized> Copy for NonNull<T> {}
+    impl<T: ?Sized> PartialEq for NonNull<T> {
+        fn eq(&self, other: &NonNull<T>) -> bool { self.pointer == other.pointer }
+    }
+    impl<T: ?Sized> Eq for NonNull<T> {}
+    impl<T: ?Sized> fmt::Debug for NonNull<T> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "{:p}", self.pointer) }
+    }
+    impl<T: ?Sized> fmt::Pointer for NonNull<T> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "{:p}", self.pointer) }
+    }
+    impl<T> From<&mut T> for NonNull<T> {
+        fn from(r: &mut T) -> NonNull<T> { NonNull { pointer: r as *mut T } }
+    }
+    impl<T> From<&T> for NonNull<T> {
+        fn from(r: &T) -> NonNull<T> { NonNull { pointer: r as *const T as *mut T } }
     }
 
     pub fn null<T>() -> *const T { 0 as *const T }
@@ -1342,6 +1402,14 @@ pub mod ptr {
     }
     pub unsafe fn copy<T>(src: *const T, dst: *mut T, count: usize);
     pub unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) { unsafe { copy(src, dst, count) } }
+    pub unsafe fn write_bytes<T>(dst: *mut T, value: u8, count: usize) {
+        let bytes = dst as *mut u8;
+        let mut index = 0;
+        while index < count * crate::mem::size_of::<T>() {
+            unsafe { *bytes.add(index) = value; }
+            index += 1;
+        }
+    }
     pub unsafe fn drop_in_place<T>(to_drop: *mut T) { unsafe { crate::mem::drop(to_drop.read()) } }
     pub fn eq<T: ?Sized>(a: *const T, b: *const T) -> bool { a == b }
     pub fn from_ref<T: ?Sized>(r: &T) -> *const T { r as *const T }
@@ -5144,7 +5212,9 @@ pub mod ffi {
     pub type c_double = f64;
     pub type c_size_t = usize;
     pub type c_ssize_t = isize;
-    pub enum c_void {}
+    // Like rustc's c_void: one byte that no Rust code constructs.
+    #[repr(u8)]
+    pub enum c_void { __variant1, __variant2 }
 
     // The bytes of a C string up to and including its nul terminator, read through a pointer.
     pub unsafe fn c_string_bytes(ptr: *const c_char) -> Vec<u8>;
