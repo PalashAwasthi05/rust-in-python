@@ -48,16 +48,19 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - Same-block reference reassignment and deferred initialization of reference bindings
 - Reassigned references, `Option<&T>` locals, and `split_at_mut` halves tracked flow by flow, so each holds only the borrow it was last given
 - Borrows stored in containers, like `refs.push(&mut x)` or a `HashMap<&str, _>` key, held for as long as the container is used
+- Borrows stored in tuples, arrays, `Some(&mut x)`, and the program's own structs and enums with reference fields, held for as long as the local holding them is used, including when it is passed on or returned
+- Calls like `Option<&T>::copied` and `cloned` that strip a borrowed reference end that borrow, so `peekable.peek().copied()` leaves the iterator free
+- `'static` bounds on type parameters, so `thread::spawn` rejects closures that borrow or move references to locals while `thread::scope` accepts them
 - Calls to `unsafe fn` checked for an enclosing `unsafe` block or function
 - Immutable `'static` references in records, tuples, arrays, and supported generic values
 - Reference returns, lifetime elision, named lifetime bounds, and immutable `'static` references
 - Generic functions, structs, and enums with inferred and explicit type arguments, associated-type constraints, and argument-position `impl Trait`
-- Opaque owned return types in free functions and inherent methods with `-> impl Trait` and associated-type bindings
+- Opaque owned return types in free functions, inherent methods, and trait methods (each impl with its own type, defaults included) with `-> impl Trait` and associated-type bindings
 - Type aliases in type positions, including lifetime, type, and const parameters
 - Built-in trait bounds for copying, cloning, formatting, comparing, and constructing defaults
 - User-defined traits, supertraits, inherent and trait `impl` blocks, default methods, and associated items
 - Const generic parameters and fixed-size arrays with length inference, indexing, repeat literals, and patterns
-- Scalar `const fn` calls, inline const blocks, and conditional constant expressions
+- `const fn` evaluated at compile time with recursion, loops, mutable locals, early return, `match`, and struct, array, and tuple values, in const items, statics, array lengths, const generic arguments, and inline const blocks
 - Immutable scalar `static` items with shared borrows and macro-expanded initializers
 - Borrowed slices, array-to-slice coercion, range indexing, and patterns on dereferenced slices
 - `Vec<T>`, `vec!`, indexing, slice views, and basic vector mutation
@@ -74,7 +77,8 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - Inline and file-backed modules, grouped and glob imports, re-exports, and module visibility
 - Unicode and raw identifiers, NFC normalization, and edition-aware raw lifetimes
 - Prelude `Option` and `Result`, `?` propagation, and selected assertion and matching macros
-- Program termination with `Result`, `ExitCode`, custom `Termination` implementations, and `process::exit`
+- Program termination with `Result`, `ExitCode`, custom `Termination` implementations, `process::exit`, and `process::abort`
+- Panics caught with `panic::catch_unwind`, rethrown with `resume_unwind` or raised with `panic_any`, whose `Box<dyn Any + Send>` payload downcasts to `&str`, `String`, or the value given, and custom panic hooks
 - Function pointers, indirect calls, and closures with shared, mutable, and explicit move captures, including references
 - Signed and unsigned integer widths, inferred numeric bindings, casts and ranges, Unicode `char`, raw strings, byte strings, `bool`, and `()`
 - Owned `String` values with concatenation and UTF-8-aware lengths and mutation
@@ -93,6 +97,16 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - Lifetime parameters on structs and impls, and references stored in structs, tuples, vectors, and maps
 - Items nested inside function bodies, non-scalar `const` items, `static mut`, and `unsafe` blocks
 - Drops in Rust order at scope exit, on reassignment, for discarded temporaries, and through `mem::drop`
+- Files, directories, paths, environment variables, command-line arguments, and child processes, with OS errors reported as rustc reports them
+- Raw pointers: `*const T` and `*mut T`, casts from references and between pointers, `&raw const`, `&raw mut`, `ptr::addr_of!`, dereferences that must be inside `unsafe`, element arithmetic with `add`, `sub`, `offset`, and `offset_from`, null pointers, pointer-to-integer casts, and `{:p}` formatting
+- Unions with one-field construction, field reads that must be inside `unsafe`, and reinterpretation between integer, float, bool, char, and array fields as little-endian bytes
+- `mem::transmute` between same-sized plain types, rejected at compile time when the sizes differ
+- `extern "C"` and `unsafe extern "C"` blocks whose functions run from the C library through ctypes, with scalar, pointer, and C string arguments, plus `extern "C" fn` definitions and pointer types
+- `c"..."` C string literals
+- `async fn`, including methods, `async` and `async move` blocks, async closures, and `.await` on futures and `IntoFuture` values, with `await` outside an async body rejected
+- Lazy futures: an async body runs only when polled, suspends at an `.await` whose future is pending, and drops its live locals when an unfinished future is dropped
+- `async fn` in traits, with default bodies and per-impl overrides, called through generic bounds
+- Hand-written `Future` impls with `self: Pin<&mut Self>` receivers, `self: Arc<Self>` and `self: &Arc<Self>` receivers, and block_on loops and task-queue executors over `Pin<Box<dyn Future>>`
 
 ## What the standard library has
 
@@ -104,9 +118,21 @@ It prints `I borrowed 15 integers.` The loan was unsecured.
 - Slice and `Vec` methods including sorting, binary search, `windows`, `chunks`, `dedup`, `retain`, `drain`, `split_at_mut`, and `join`
 - `str`, `String`, and `char` methods with Rust's UTF-8 byte offsets and patterns that can be a char, a string, a char set, or a closure
 - Integer and float methods with Rust's overflow, wrapping, saturating, and rounding rules
-- `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `VecDeque`, and `BinaryHeap`, with the entry API
-- `Rc`, `Weak`, `RefCell`, `Cell`, `Mutex`, `RwLock`, and atomics
-- `thread::spawn` and `mpsc` channels, `std::io` for stdin and stdout, `std::env`, and `std::time`
+- `std::num` with `NonZero<T>` and its `NonZeroU8` to `NonZeroIsize` aliases, `Wrapping`, `Saturating`, and the parse and conversion errors with `IntErrorKind`
+- `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `VecDeque`, `LinkedList`, and `BinaryHeap`, with the entry API
+- `Rc`, `Weak`, `RefCell`, `Cell`, `Mutex`, `RwLock`, `Condvar`, `Barrier`, `Once`, `OnceLock`, `LazyLock`, and atomics
+- `thread::spawn`, `thread::scope`, and `mpsc` channels, and `std::time`
+- `std::io` with the `Read`, `Write`, `BufRead`, and `Seek` traits and their default methods, `BufReader`, `BufWriter`, `LineWriter`, `Cursor`, `copy`, `read_to_string`, `sink`, `empty`, stdin, stdout, and stderr, and `io::Error` with every stable `ErrorKind`, raw OS error codes, and rustc's `Display` and `Debug` text such as `No such file or directory (os error 2)`
+- `std::fs` with `File`, `OpenOptions`, `read_to_string`, `read`, `write`, `copy`, `rename`, `remove_file`, `create_dir_all`, `remove_dir_all`, `metadata`, `read_dir` with `DirEntry`, and permissions
+- `std::path` with `Path`, `PathBuf`, `Components`, `ancestors`, `strip_prefix`, and the file name, stem, and extension methods, plus `std::ffi::OsStr` and `OsString`; `AsRef<Path>` accepts `&str`, `String`, `Path`, `PathBuf`, and references to them
+- `std::process` with `Command` (arguments, environment, working directory, and piped, null, or inherited stdio), `Child` with `wait`, `try_wait`, `kill`, and `wait_with_output`, `Output`, `ExitStatus`, `exit`, and `ExitCode`
+- `std::env` with `args` (the source path without `.rs`, then any arguments given after it on the command line), `var`, `var_os`, `vars`, `set_var`, `remove_var`, `current_dir`, `set_current_dir`, and `temp_dir`
+- `std::ptr` with `read`, `write`, `swap`, `replace`, `copy`, `copy_nonoverlapping`, `null`, and `null_mut`, plus `as_ptr`, `as_mut_ptr`, `slice::from_raw_parts`, and `Box::into_raw`, `from_raw`, and `leak`
+- `std::mem` layout queries that follow rustc's rules for primitives, arrays, tuples, reordered and `#[repr(C)]` structs, `#[repr(u8)]`-style enums, unions, and pointer niches, plus `MaybeUninit` and `ManuallyDrop`
+- `std::ffi` with the `c_int`-style aliases, `CString`, `CStr`, `NulError`, `OsString`, and `OsStr`, and `std::os::raw`
+- `std::net` with `TcpListener`, `TcpStream`, `UdpSocket`, `SocketAddr`, `IpAddr`, `Ipv4Addr`, and `Ipv6Addr` parsing and display, and `ToSocketAddrs` for strings and `(host, port)` pairs. Blocking socket calls let other threads run, so a server thread and a client on the main thread can talk
+- `std::future` (`Future`, `IntoFuture`, `ready`, `pending`, `poll_fn`), `std::pin` (`Pin`, `pin!`, `Box::pin`), and `std::task` (`Context`, `Poll`, `Waker` with `Waker::noop` and `Waker::from_raw`, `RawWaker`, `RawWakerVTable`, and `Wake` for `Arc` wakers)
+- `std::panic` with `catch_unwind`, `resume_unwind`, `panic_any`, `set_hook`, `take_hook`, `PanicHookInfo`, `Location`, and `AssertUnwindSafe`
 
 ## Match something
 
@@ -297,14 +323,18 @@ Both commands accept `--edition`, which defaults to 2021. Edition 2024 enables l
 
 This is a tree-walking interpreter, so it is slow. A program that does a few million operations takes a while. Startup parses and checks the whole standard library each run, which costs about a third of a second.
 
+A raw pointer is a place in the interpreter plus an element offset, so pointer arithmetic works within one array, slice, or `Vec`. Casting a pointer to another pointee type only works between an array and its element type. The addresses that `{:p}` and pointer-to-integer casts show are made up, though they stay consistent within a run. Unions and `transmute` reinterpret bytes only for plain types: integers, floats, `bool`, `char`, and arrays of them. Foreign functions run from the C library already loaded into the Python process. Variadic functions such as `printf` and foreign statics are not supported. `ToSocketAddrs` always yields a vector iterator rather than declaring an associated `Iter` type.
+
 The move checker tracks record and tuple-struct fields separately and treats enum payloads as a single storage location. Function signatures can tie reference returns, including string slices, to input lifetimes, and at calls the borrow checker uses those declared input regions, including bounds between lifetimes.
 
-The borrow checker is strict where it can trace a reference and permissive where it cannot. References stored inside tuples, vectors, structs, and maps, references returned without a traceable input, references produced by closures, and the results of interior mutability like `RefCell::borrow_mut` are not tracked. Programs that rustc accepts run. Some programs that rustc rejects for those reasons also run.
+The borrow checker is strict where it can trace a reference and permissive where it cannot. References stored in tuples, arrays, vectors, maps, and the program's own structs and enums are held by the local that stores them. References destructured out of a tuple built in the same `let`, a struct result tied to a named lifetime the struct type no longer shows, references returned without a traceable input, references produced by closures, and borrows held by standard library types such as iterators and lock guards are not tracked. `RefCell` checks its borrows at runtime and panics on a conflict, as in Rust. Programs that rustc accepts run. Some programs that rustc rejects for those reasons also run.
 
-Generic bodies are checked against their declared trait bounds. Const parameters support integer widths, `bool`, and `char`. Dependent const expressions cover checked arithmetic and comparisons with structural matching, plus Rust's unit-array bound syntax. Recursion and mutation in constant evaluation remain open.
+Generic bodies are checked against their declared trait bounds. Const parameters support integer widths, `bool`, and `char`. Dependent const expressions cover checked arithmetic and comparisons with structural matching, plus Rust's unit-array bound syntax. Constant evaluation reports overflow, division by zero, out-of-bounds indexing, and panics as compile errors and stops runaway loops after 500,000 steps; `const fn` methods and enum values in constant contexts still run at first use.
 
 Trait objects support shared and mutable references, `Box`, and `Rc`. Generic associated types support type, const, and lifetime parameters. Higher-ranked equalities can tie a projected reference to its receiver's borrow. Trait specialization and inference for unconstrained lending projections remain open.
 
 Declarative macros preserve definition-site local bindings and labels, caller-supplied tokens, and fragment opacity. Textual inheritance, `#[macro_use]` modules, `#[macro_export(local_inner_macros)]`, crate-root paths, and macro re-exports work within a crate. Python diagnostics for source files point to the original file and use the invocation location for generated macro tokens. The optional host supports compiled cross-crate macro expansion and generated local bindings.
 
-Threads run one at a time: `thread::spawn` runs its closure to completion before returning, which is one valid schedule but deadlocks on programs that need two threads to make progress together. `HashMap` and `HashSet` iterate in insertion order, which rustc never promises, so output that prints them unsorted can differ from a compiled run. `RefCell` does not panic on conflicting borrows. File and network IO, processes, `async`, procedural derive macros other than the built-in derives, Cargo integration, and native code generation are not implemented.
+Threads are green threads that run one at a time. A spawned thread starts at once, and the scheduler switches threads when one blocks on a lock, channel, condition variable, barrier, or join, when one yields or sleeps, and after a time slice of loop iterations, so a thread spinning on an atomic another thread sets still finishes. Every run takes the same schedule, so programs whose output rustc fixes print the same output, while output that depends on timing shows one valid interleaving. `HashMap` and `HashSet` iterate in insertion order, which rustc never promises, so output that prints them unsorted can differ from a compiled run. Associated constants on `NonZero` types, such as `NonZeroU8::MAX`, are not available. An async body runs on its own Python thread that hands control back and forth with whoever polls it, so only one runs at a time, and `Unpin` is not checked, so `Pin::new` accepts any pointer. Procedural derive macros other than the built-in derives, Cargo integration, and native code generation are not implemented.
+
+File, process, and environment operations call the host operating system through Python, so their results are real. Paths, OS strings, and environment values are UTF-8, so non-UTF-8 file names are out of reach. `Metadata` has no timestamps, and the platform extension traits under `std::os` are not provided. When the interpreter's standard output is captured in memory rather than being the real terminal, a child's inherited standard output is collected and written when the parent waits for it. Inference does not pick an element type from a single matching impl, so `Cursor::new(Vec::new())` used as a writer needs `Vec::<u8>::new()`.

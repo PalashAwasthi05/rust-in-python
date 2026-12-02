@@ -1,0 +1,8 @@
+0
+spinner saw the flag: true
+all 3 workers met
+waiter: woken
+leaders: 1
+once ran 1 time(s), lengths [10, 10, 10, 10]
+config Some("configured"), table [1, 4, 9, 16]
+total 12499

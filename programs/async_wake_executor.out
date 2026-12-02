@@ -1,0 +1,10 @@
+0
+polling task 1
+waiter started
+polling task 2
+trigger running
+waking waiter
+polling task 1
+flag ready after 2 polls
+waiter done (2)
+all done

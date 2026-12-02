@@ -1,0 +1,24 @@
+0
+before poll: 0
+body ran
+[ready after 0 pending polls]
+after poll: 1 -> 7
+dropping unpolled future
+[ready after 0 pending polls]
+closure: 5
+[ready after 0 pending polls]
+move closure: 105
+[ready after 0 pending polls]
+41
+[ready after 2 pending polls]
+6
+[ready after 0 pending polls]
+["#1", "#2", "#3"]
+[ready after 0 pending polls]
+nested 3
+Pending
+Ready("ok")
+Ready(42)
+Ready(4)
+true
+drop captured

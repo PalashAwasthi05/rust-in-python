@@ -1,0 +1,13 @@
+0
+a step 0
+b step 0
+a step 1
+b step 1
+a step 2
+task 2 finished
+task 1 finished
+sum: Ok(14)
+err: Err("20 too big")
+task 3 finished
+wakes: 13
+log: ["a0", "b0", "a1", "b1", "a2", "c"]

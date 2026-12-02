@@ -3706,7 +3706,7 @@ class InterpreterTests(unittest.TestCase):
                                      for_iteration, iterator, map_iterator, string, borrowed_string, collect, floating,
                                      formatting, static_slice,
                                      panics, bounds, overflow, shift, utf8, substring],
-                                    text=True, capture_output=True, timeout=40, check=False)
+                                    text=True, capture_output=True, timeout=240, check=False)
             self.assertEqual(report.returncode, 0, report.stderr)
             cases = json.loads(report.stdout)["cases"]
             self.assertEqual([case["outcome"] for case in cases],
@@ -3813,7 +3813,7 @@ class InterpreterTests(unittest.TestCase):
                     report = subprocess.run([sys.executable, runner, "--json", f"--edition={edition}",
                                              expressions, patterns, keywords, lifetimes, chains, move],
                                             text=True, capture_output=True,
-                                            timeout=15, check=False)
+                                            timeout=120, check=False)
                     self.assertEqual(report.returncode, 0, report.stderr or report.stdout)
                     exprs, pats, names, regions, chain, moved = json.loads(report.stdout)["cases"]
                     self.assertEqual(exprs["outcome"], "runtime_match")

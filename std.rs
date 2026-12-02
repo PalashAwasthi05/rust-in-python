@@ -105,6 +105,37 @@ pub mod intrinsics {
     pub fn stdin_read_line(buf: &mut String) -> usize;
     pub fn stdin_read_all(buf: &mut String) -> usize;
     pub fn stdin_lines() -> crate::iter::Lazy<crate::io::Result<String>>;
+    pub fn stdin_read(buf: &mut [u8]) -> usize;
+    pub fn stdin_fill_buf<'a>(stdin: &'a crate::io::Stdin) -> &'a [u8];
+    pub fn stdin_consume(amount: usize);
+    pub fn flush_output(error: bool);
+    pub fn errno_name(code: i32) -> String;
+    pub fn os_error_message(code: i32) -> String;
+    pub fn detached_ref<'a, T>(value: T) -> &'a T;
+    pub fn fs_open(path: &str, read: bool, write: bool, append: bool, truncate: bool, create: bool, create_new: bool) -> Result<i32, i32>;
+    pub fn fs_read(fd: i32, buf: &mut [u8]) -> Result<usize, i32>;
+    pub fn fs_read_all(fd: i32, buf: &mut Vec<u8>) -> Result<usize, i32>;
+    pub fn fs_write(fd: i32, buf: &[u8]) -> Result<usize, i32>;
+    pub fn fs_seek(fd: i32, offset: i64, whence: i32) -> Result<u64, i32>;
+    pub fn fs_close(fd: i32);
+    pub fn fs_dup(fd: i32) -> Result<i32, i32>;
+    pub fn fs_sync(fd: i32) -> Result<(), i32>;
+    pub fn fs_set_len(fd: i32, size: u64) -> Result<(), i32>;
+    pub fn fs_describe(fd: i32) -> (String, bool, bool);
+    pub fn fs_stat(path: &str, follow: bool, fd: i32) -> Result<(u64, u8, u32), i32>;
+    pub fn fs_chmod(path: &str, fd: i32, mode: u32) -> Result<(), i32>;
+    pub fn fs_path_op(operation: &str, path: &str, other: &str) -> Result<u64, i32>;
+    pub fn fs_path_text(operation: &str, path: &str) -> Result<String, i32>;
+    pub fn fs_read_dir(path: &str) -> Result<Vec<String>, i32>;
+    pub fn env_vars() -> Vec<(String, String)>;
+    pub fn env_set_var(key: &str, value: Option<&str>);
+    pub fn process_spawn(program: &str, args: &Vec<String>, envs: &Vec<(String, Option<String>)>, clear: bool, dir: &str,
+                         stdin: (u8, i32), stdout: (u8, i32), stderr: (u8, i32)) -> Result<(u32, i32, i32, i32), i32>;
+    pub fn process_wait(pid: u32, block: bool) -> Result<i32, i32>;
+    pub fn process_kill(pid: u32) -> Result<(), i32>;
+    pub fn process_read_pair(stdout: i32, stderr: i32) -> (Vec<u8>, Vec<u8>);
+    pub fn process_id() -> u32;
+    pub fn signal_name(signal: i32) -> String;
     pub fn env_args() -> crate::iter::Lazy<String>;
     pub fn env_var(key: &str) -> Option<String>;
     pub fn rc_deref<P, T: ?Sized>(rc: &P) -> &T;
@@ -1056,6 +1087,9 @@ pub mod slice {
     pub type Windows<'a, T> = Lazy<&'a [T]>;
     pub type Chunks<'a, T> = Lazy<&'a [T]>;
 
+    pub unsafe fn from_raw_parts<'a, T>(data: *const T, len: usize) -> &'a [T];
+    pub unsafe fn from_raw_parts_mut<'a, T>(data: *mut T, len: usize) -> &'a mut [T];
+
     pub struct ChunksExact<'a, T> { chunks: Lazy<&'a [T]>, rem: &'a [T] }
     impl<'a, T> Iterator for ChunksExact<'a, T> {
         type Item = &'a [T];
@@ -1114,6 +1148,8 @@ pub mod slice {
         pub fn concat(&self) -> <T as crate::intrinsics::Join>::Output where T: crate::intrinsics::Join;
         pub fn join<S: crate::intrinsics::Separator>(&self, separator: S) -> <T as crate::intrinsics::Join>::Output where T: crate::intrinsics::Join;
         pub fn max_len(&self) -> usize { self.len() }
+        pub fn as_ptr(&self) -> *const T;
+        pub fn as_mut_ptr(&mut self) -> *mut T;
     }
 
     impl<T> [T] {
@@ -1177,6 +1213,148 @@ pub mod mem {
     pub fn take<T: Default>(dest: &mut T) -> T { replace(dest, T::default()) }
     pub fn drop<T>(_value: T) {}
     pub fn forget<T>(value: T);
+    pub unsafe fn transmute<Src, Dst>(src: Src) -> Dst;
+    pub unsafe fn transmute_copy<Src, Dst>(src: &Src) -> Dst;
+    pub unsafe fn zeroed<T>() -> T;
+    pub fn align_of_val<T: ?Sized>(value: &T) -> usize { align_of::<T>() }
+
+    // Values in a ManuallyDrop are never dropped by the interpreter's drop glue.
+    pub struct ManuallyDrop<T> { value: T }
+    impl<T> ManuallyDrop<T> {
+        pub const fn new(value: T) -> ManuallyDrop<T> { ManuallyDrop { value: value } }
+        pub fn into_inner(slot: ManuallyDrop<T>) -> T { slot.value }
+        pub unsafe fn take(slot: &mut ManuallyDrop<T>) -> T { unsafe { crate::ptr::read(&slot.value as *const T) } }
+        pub unsafe fn drop(slot: &mut ManuallyDrop<T>) { unsafe { crate::ptr::drop_in_place(&mut slot.value as *mut T) } }
+    }
+    impl<T> crate::ops::Deref for ManuallyDrop<T> {
+        type Target = T;
+        fn deref(&self) -> &T { &self.value }
+    }
+    impl<T> crate::ops::DerefMut for ManuallyDrop<T> {
+        fn deref_mut(&mut self) -> &mut T { &mut self.value }
+    }
+    impl<T: Clone> Clone for ManuallyDrop<T> {
+        fn clone(&self) -> ManuallyDrop<T> { ManuallyDrop { value: self.value.clone() } }
+    }
+    impl<T: Copy> Copy for ManuallyDrop<T> {}
+
+    pub struct MaybeUninit<T> { value: ManuallyDrop<T> }
+    impl<T> MaybeUninit<T> {
+        pub const fn new(value: T) -> MaybeUninit<T> { MaybeUninit { value: ManuallyDrop::new(value) } }
+        pub fn uninit() -> MaybeUninit<T> { MaybeUninit { value: ManuallyDrop::new(unsafe { zeroed::<T>() }) } }
+        pub fn zeroed() -> MaybeUninit<T> { MaybeUninit { value: ManuallyDrop::new(unsafe { zeroed::<T>() }) } }
+        pub fn write(&mut self, value: T) -> &mut T {
+            self.value = ManuallyDrop::new(value);
+            &mut self.value.value
+        }
+        pub unsafe fn assume_init(self) -> T { ManuallyDrop::into_inner(self.value) }
+        pub unsafe fn assume_init_read(&self) -> T { unsafe { crate::ptr::read(&self.value.value as *const T) } }
+        pub unsafe fn assume_init_ref(&self) -> &T { &self.value.value }
+        pub unsafe fn assume_init_mut(&mut self) -> &mut T { &mut self.value.value }
+        pub unsafe fn assume_init_drop(&mut self) { unsafe { ManuallyDrop::drop(&mut self.value) } }
+        pub fn as_ptr(&self) -> *const T { &self.value.value as *const T }
+        pub fn as_mut_ptr(&mut self) -> *mut T { &mut self.value.value as *mut T }
+    }
+    impl<T: Copy> Clone for MaybeUninit<T> {
+        fn clone(&self) -> MaybeUninit<T> { MaybeUninit { value: self.value } }
+    }
+    impl<T: Copy> Copy for MaybeUninit<T> {}
+}
+
+pub mod ptr {
+    use crate::fmt;
+    use crate::marker::PhantomData;
+
+    // At runtime a raw pointer is a place in the interpreter plus an element offset.
+    pub struct ConstPtr<T: ?Sized> { marker: PhantomData<T> }
+    pub struct MutPtr<T: ?Sized> { marker: PhantomData<T> }
+
+    macro_rules! raw_pointer {
+        ($p:ident) => {
+            impl<T: ?Sized> $p<T> {
+                pub fn is_null(self) -> bool;
+                pub fn addr(self) -> usize;
+                pub fn cast<U>(self) -> $p<U>;
+            }
+            impl<T> $p<T> {
+                pub unsafe fn add(self, count: usize) -> $p<T>;
+                pub unsafe fn sub(self, count: usize) -> $p<T>;
+                pub unsafe fn offset(self, count: isize) -> $p<T>;
+                pub fn wrapping_add(self, count: usize) -> $p<T>;
+                pub fn wrapping_sub(self, count: usize) -> $p<T>;
+                pub fn wrapping_offset(self, count: isize) -> $p<T>;
+                pub unsafe fn offset_from(self, origin: *const T) -> isize;
+                pub unsafe fn read(self) -> T;
+                pub unsafe fn as_ref<'a>(self) -> Option<&'a T>;
+            }
+            impl<T: ?Sized> Clone for $p<T> {
+                fn clone(&self) -> $p<T>;
+            }
+            impl<T: ?Sized> Copy for $p<T> {}
+            impl<T: ?Sized> PartialEq for $p<T> {
+                fn eq(&self, other: &$p<T>) -> bool;
+            }
+            impl<T: ?Sized> Eq for $p<T> {}
+            impl<T: ?Sized> fmt::Debug for $p<T> {
+                fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "{:p}", *self) }
+            }
+            impl<T: ?Sized> fmt::Pointer for $p<T> {
+                fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "{:p}", *self) }
+            }
+        };
+    }
+    raw_pointer!(ConstPtr);
+    raw_pointer!(MutPtr);
+
+    impl<T> MutPtr<T> {
+        pub unsafe fn write(self, value: T);
+        pub unsafe fn as_mut<'a>(self) -> Option<&'a mut T>;
+        pub unsafe fn replace(self, value: T) -> T { unsafe { replace(self, value) } }
+        pub unsafe fn swap(self, other: *mut T) { unsafe { swap(self, other) } }
+        pub fn cast_const(self) -> *const T { self as *const T }
+    }
+    impl<T> ConstPtr<T> {
+        pub fn cast_mut(self) -> *mut T { self as *mut T }
+    }
+
+    pub fn null<T>() -> *const T { 0 as *const T }
+    pub fn null_mut<T>() -> *mut T { 0 as *mut T }
+    pub unsafe fn read<T>(src: *const T) -> T { unsafe { src.read() } }
+    pub unsafe fn read_volatile<T>(src: *const T) -> T { unsafe { src.read() } }
+    pub unsafe fn read_unaligned<T>(src: *const T) -> T { unsafe { src.read() } }
+    pub unsafe fn write<T>(dst: *mut T, value: T) { unsafe { dst.write(value) } }
+    pub unsafe fn write_volatile<T>(dst: *mut T, value: T) { unsafe { dst.write(value) } }
+    pub unsafe fn write_unaligned<T>(dst: *mut T, value: T) { unsafe { dst.write(value) } }
+    pub unsafe fn replace<T>(dst: *mut T, value: T) -> T {
+        unsafe {
+            let old = dst.read();
+            dst.write(value);
+            old
+        }
+    }
+    pub unsafe fn swap<T>(x: *mut T, y: *mut T) {
+        unsafe {
+            let first = x.read();
+            let second = y.read();
+            x.write(second);
+            y.write(first);
+        }
+    }
+    pub unsafe fn copy<T>(src: *const T, dst: *mut T, count: usize);
+    pub unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) { unsafe { copy(src, dst, count) } }
+    pub unsafe fn drop_in_place<T>(to_drop: *mut T) { unsafe { crate::mem::drop(to_drop.read()) } }
+    pub fn eq<T: ?Sized>(a: *const T, b: *const T) -> bool { a == b }
+    pub fn from_ref<T: ?Sized>(r: &T) -> *const T { r as *const T }
+    pub fn from_mut<T: ?Sized>(r: &mut T) -> *mut T { r as *mut T }
+    // addr_of! and addr_of_mut! expand to &raw borrows; these names let `use std::ptr::addr_of;` resolve.
+    pub fn addr_of() {}
+    pub fn addr_of_mut() {}
+
+    impl<T> Box<T> {
+        pub fn into_raw(b: Box<T>) -> *mut T;
+        pub unsafe fn from_raw(raw: *mut T) -> Box<T>;
+        pub fn leak<'a>(b: Box<T>) -> &'a mut T;
+    }
 }
 
 pub mod option {
@@ -1651,6 +1829,7 @@ pub mod fmt {
     pub trait Binary { fn fmt(&self, f: &mut Formatter) -> Result; }
     pub trait LowerExp { fn fmt(&self, f: &mut Formatter) -> Result; }
     pub trait UpperExp { fn fmt(&self, f: &mut Formatter) -> Result; }
+    pub trait Pointer { fn fmt(&self, f: &mut Formatter) -> Result; }
 
     macro_rules! integer_format_impls {
         ($($t:ident)*) => { $(
@@ -1723,6 +1902,24 @@ pub mod ops {
     pub trait IndexMut<Idx>: Index<Idx> { fn index_mut(&mut self, index: Idx) -> &mut Self::Output; }
     pub trait Deref { type Target: ?Sized; fn deref(&self) -> &Self::Target; }
     pub trait DerefMut: Deref { fn deref_mut(&mut self) -> &mut Self::Target; }
+    impl<T: ?Sized> Deref for &T {
+        type Target = T;
+        fn deref(&self) -> &T { *self }
+    }
+    impl<T: ?Sized> Deref for &mut T {
+        type Target = T;
+        fn deref(&self) -> &T { &**self }
+    }
+    impl<T: ?Sized> DerefMut for &mut T {
+        fn deref_mut(&mut self) -> &mut T { &mut **self }
+    }
+    impl<T: ?Sized> Deref for Box<T> {
+        type Target = T;
+        fn deref(&self) -> &T { &**self }
+    }
+    impl<T: ?Sized> DerefMut for Box<T> {
+        fn deref_mut(&mut self) -> &mut T { &mut **self }
+    }
     pub trait Drop { fn drop(&mut self); }
 
     #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -1900,6 +2097,73 @@ pub mod num_wrapping {
     impl<T> crate::ops::ShrAssign<usize> for Wrapping<T> {
         fn shr_assign(&mut self, amount: usize) { self.0 = crate::intrinsics::wrapping_shift(self.0, amount, false); }
     }
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+    pub struct Saturating<T>(pub T);
+    impl<T: fmt::Debug> fmt::Debug for Saturating<T> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Debug::fmt(&self.0, f) }
+    }
+    impl<T: fmt::Display> fmt::Display for Saturating<T> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(&self.0, f) }
+    }
+    macro_rules! saturating {
+        ($t:ty) => {
+            impl crate::ops::Add for Saturating<$t> {
+                type Output = Saturating<$t>;
+                fn add(self, other: Saturating<$t>) -> Saturating<$t> { Saturating(self.0.saturating_add(other.0)) }
+            }
+            impl crate::ops::Sub for Saturating<$t> {
+                type Output = Saturating<$t>;
+                fn sub(self, other: Saturating<$t>) -> Saturating<$t> { Saturating(self.0.saturating_sub(other.0)) }
+            }
+            impl crate::ops::Mul for Saturating<$t> {
+                type Output = Saturating<$t>;
+                fn mul(self, other: Saturating<$t>) -> Saturating<$t> { Saturating(self.0.saturating_mul(other.0)) }
+            }
+            impl crate::ops::Div for Saturating<$t> {
+                type Output = Saturating<$t>;
+                fn div(self, other: Saturating<$t>) -> Saturating<$t> { Saturating(self.0.saturating_div(other.0)) }
+            }
+            impl crate::ops::AddAssign for Saturating<$t> {
+                fn add_assign(&mut self, other: Saturating<$t>) { self.0 = self.0.saturating_add(other.0); }
+            }
+            impl crate::ops::SubAssign for Saturating<$t> {
+                fn sub_assign(&mut self, other: Saturating<$t>) { self.0 = self.0.saturating_sub(other.0); }
+            }
+            impl crate::ops::MulAssign for Saturating<$t> {
+                fn mul_assign(&mut self, other: Saturating<$t>) { self.0 = self.0.saturating_mul(other.0); }
+            }
+            impl crate::ops::DivAssign for Saturating<$t> {
+                fn div_assign(&mut self, other: Saturating<$t>) { self.0 = self.0.saturating_div(other.0); }
+            }
+        };
+    }
+    macro_rules! saturating_signed {
+        ($t:ty) => {
+            impl crate::ops::Neg for Saturating<$t> {
+                type Output = Saturating<$t>;
+                fn neg(self) -> Saturating<$t> { Saturating(self.0.saturating_neg()) }
+            }
+        };
+    }
+    saturating!(u8);
+    saturating!(u16);
+    saturating!(u32);
+    saturating!(u64);
+    saturating!(u128);
+    saturating!(usize);
+    saturating!(i8);
+    saturating_signed!(i8);
+    saturating!(i16);
+    saturating_signed!(i16);
+    saturating!(i32);
+    saturating_signed!(i32);
+    saturating!(i64);
+    saturating_signed!(i64);
+    saturating!(i128);
+    saturating_signed!(i128);
+    saturating!(isize);
+    saturating_signed!(isize);
 }
 
 pub mod hash {
@@ -2244,7 +2508,7 @@ pub mod convert {
     pub trait Into<T>: Sized { fn into(self) -> T; }
     pub trait TryFrom<T>: Sized { type Error; fn try_from(value: T) -> Result<Self, Self::Error>; }
     pub trait TryInto<T>: Sized { type Error; fn try_into(self) -> Result<T, Self::Error>; }
-    pub trait AsRef<T> { fn as_ref(&self) -> &T; }
+    pub trait AsRef<T: ?Sized> { fn as_ref(&self) -> &T; }
     pub trait AsMut<T> { fn as_mut(&mut self) -> &mut T; }
     pub fn identity<T>(x: T) -> T { x }
 
@@ -2300,8 +2564,11 @@ pub mod convert {
     impl AsRef<str> for String { fn as_ref(&self) -> &str { self.as_str() } }
     impl<T> AsRef<[T]> for [T] { fn as_ref(&self) -> &[T] { self } }
     impl<T> AsRef<[T]> for Vec<T> { fn as_ref(&self) -> &[T] { self.as_slice() } }
+    impl<T, const N: usize> AsRef<[T]> for [T; N] { fn as_ref(&self) -> &[T] { self } }
     impl AsRef<[u8]> for str { fn as_ref(&self) -> &[u8] { self.as_bytes() } }
     impl AsRef<[u8]> for String { fn as_ref(&self) -> &[u8] { self.as_bytes() } }
+    impl<'a, T: ?Sized + AsRef<U>, U: ?Sized> AsRef<U> for &'a T { fn as_ref(&self) -> &U { (**self).as_ref() } }
+    impl<'a, T: ?Sized + AsRef<U>, U: ?Sized> AsRef<U> for &'a mut T { fn as_ref(&self) -> &U { (**self).as_ref() } }
 }
 
 pub mod error {
@@ -2373,6 +2640,9 @@ pub mod collections {
     }
     pub mod vec_deque {
         pub use super::VecDeque;
+    }
+    pub mod linked_list {
+        pub use super::LinkedList;
     }
     pub mod binary_heap {
         pub use super::BinaryHeap;
@@ -2676,6 +2946,66 @@ pub mod collections {
     }
     impl<T> From<VecDeque<T>> for Vec<T> {
         fn from(deque: VecDeque<T>) -> Vec<T> { deque.items }
+    }
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+    pub struct LinkedList<T> { items: Vec<T> }
+
+    impl<T> LinkedList<T> {
+        pub const fn new() -> LinkedList<T> { LinkedList { items: Vec::new() } }
+        pub fn len(&self) -> usize { self.items.len() }
+        pub fn is_empty(&self) -> bool { self.items.is_empty() }
+        pub fn clear(&mut self) { self.items.clear() }
+        pub fn push_back(&mut self, value: T) { self.items.push(value) }
+        pub fn push_front(&mut self, value: T) { self.items.insert(0, value) }
+        pub fn pop_back(&mut self) -> Option<T> { self.items.pop() }
+        pub fn pop_front(&mut self) -> Option<T> { if self.items.is_empty() { None } else { Some(self.items.remove(0)) } }
+        pub fn front(&self) -> Option<&T> { self.items.first() }
+        pub fn back(&self) -> Option<&T> { self.items.last() }
+        pub fn front_mut(&mut self) -> Option<&mut T> { self.items.first_mut() }
+        pub fn back_mut(&mut self) -> Option<&mut T> { self.items.last_mut() }
+        pub fn contains(&self, x: &T) -> bool where T: PartialEq { self.items.contains(x) }
+        pub fn iter(&self) -> Lazy<&T> { crate::intrinsics::lazy_elements(&self.items) }
+        pub fn iter_mut(&mut self) -> Lazy<&mut T> { crate::intrinsics::lazy_elements(&mut self.items) }
+        pub fn append(&mut self, other: &mut LinkedList<T>) { self.items.append(&mut other.items) }
+        pub fn split_off(&mut self, at: usize) -> LinkedList<T> {
+            if at > self.items.len() { panic!("Cannot split off at a nonexistent index"); }
+            LinkedList { items: self.items.split_off(at) }
+        }
+        pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) { self.items.retain(f) }
+    }
+    impl<T> IntoIterator for LinkedList<T> {
+        type Item = T;
+        type IntoIter = Lazy<T>;
+        fn into_iter(self) -> Lazy<T> { crate::intrinsics::lazy_elements(self.items) }
+    }
+    impl<T> IntoIterator for &LinkedList<T> {
+        type Item = &T;
+        type IntoIter = Lazy<&T>;
+        fn into_iter(self) -> Lazy<&T> { crate::intrinsics::lazy_elements(&self.items) }
+    }
+    impl<T> IntoIterator for &mut LinkedList<T> {
+        type Item = &mut T;
+        type IntoIter = Lazy<&mut T>;
+        fn into_iter(self) -> Lazy<&mut T> { crate::intrinsics::lazy_elements(&mut self.items) }
+    }
+    impl<T: fmt::Debug> fmt::Debug for LinkedList<T> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Debug::fmt(&self.items, f) }
+    }
+    impl<T> crate::iter::FromIterator<T> for LinkedList<T> {
+        fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> LinkedList<T> {
+            let mut items = Vec::new();
+            for item in iter { items.push(item); }
+            LinkedList { items: items }
+        }
+    }
+    impl<T> crate::iter::Extend<T> for LinkedList<T> {
+        fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+            for item in iter { self.items.push(item); }
+        }
+    }
+    impl<T, const N: usize> From<[T; N]> for LinkedList<T> {
+        fn from(items: [T; N]) -> LinkedList<T> { LinkedList { items: Vec::from(items) } }
     }
 
     #[derive(Clone, Default)]
@@ -3632,20 +3962,13 @@ pub mod thread {
 
     pub type Result<T> = crate::result::Result<T, Box<dyn crate::any::Any + Send + 'static>>;
 
-    struct Panicked;
-    impl crate::any::Any for Panicked {}
     impl fmt::Debug for Box<dyn crate::any::Any> {
         fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("Any { .. }") }
     }
 
     pub struct JoinHandle<T> { id: usize, name: Option<String>, marker: PhantomData<T> }
     impl<T> JoinHandle<T> {
-        pub fn join(self) -> Result<T> {
-            match crate::green::green_join::<T>(self.id) {
-                Some(value) => Ok(value),
-                None => Err(Box::new(Panicked)),
-            }
-        }
+        pub fn join(self) -> Result<T> { crate::green::green_join::<T>(self.id) }
         pub fn is_finished(&self) -> bool { crate::green::green_finished(self.id) }
         pub fn thread(&self) -> Thread { Thread { id: self.id as u64, name: self.name.clone() } }
     }
@@ -3653,7 +3976,7 @@ pub mod thread {
         fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("JoinHandle { .. }") }
     }
 
-    pub fn spawn<T, F: FnOnce() -> T>(f: F) -> JoinHandle<T> where F: Send, T: Send {
+    pub fn spawn<T, F: FnOnce() -> T>(f: F) -> JoinHandle<T> where F: Send + 'static, T: Send + 'static {
         JoinHandle { id: crate::green::green_spawn::<F, T>(f, String::new(), false), name: None, marker: PhantomData }
     }
     pub fn sleep(duration: crate::time::Duration) { crate::green::green_sleep(duration.as_nanos()) }
@@ -3686,7 +4009,7 @@ pub mod thread {
         pub fn new() -> Builder { Builder { name: None, stack_size: None } }
         pub fn name(self, name: String) -> Builder { Builder { name: Some(name), stack_size: self.stack_size } }
         pub fn stack_size(self, size: usize) -> Builder { Builder { name: self.name, stack_size: Some(size) } }
-        pub fn spawn<T, F: FnOnce() -> T>(self, f: F) -> crate::io::Result<JoinHandle<T>> where F: Send, T: Send {
+        pub fn spawn<T, F: FnOnce() -> T>(self, f: F) -> crate::io::Result<JoinHandle<T>> where F: Send + 'static, T: Send + 'static {
             let named = self.name.is_some();
             let name = self.name.clone().unwrap_or_default();
             Ok(JoinHandle { id: crate::green::green_spawn::<F, T>(f, name, named), name: self.name, marker: PhantomData })
@@ -3703,12 +4026,7 @@ pub mod thread {
     pub struct Scope { threads: RefCell<Vec<usize>> }
     pub struct ScopedJoinHandle<T> { id: usize, marker: PhantomData<T> }
     impl<T> ScopedJoinHandle<T> {
-        pub fn join(self) -> Result<T> {
-            match crate::green::green_join::<T>(self.id) {
-                Some(value) => Ok(value),
-                None => Err(Box::new(Panicked)),
-            }
-        }
+        pub fn join(self) -> Result<T> { crate::green::green_join::<T>(self.id) }
         pub fn is_finished(&self) -> bool { crate::green::green_finished(self.id) }
         pub fn thread(&self) -> Thread { Thread { id: self.id as u64, name: None } }
     }
@@ -3765,6 +4083,267 @@ pub mod thread {
     }
 }
 
+pub mod pin {
+    use crate::fmt;
+    use crate::ops::{Deref, DerefMut};
+
+    pub struct Pin<P> { pointer: P }
+    impl<P: Deref> Pin<P> {
+        pub fn new(pointer: P) -> Pin<P> { Pin { pointer: pointer } }
+        pub unsafe fn new_unchecked(pointer: P) -> Pin<P> { Pin { pointer: pointer } }
+        pub fn into_inner(pin: Pin<P>) -> P { pin.pointer }
+        pub unsafe fn into_inner_unchecked(pin: Pin<P>) -> P { pin.pointer }
+        pub fn as_ref(&self) -> Pin<&P::Target> { Pin { pointer: self.pointer.deref() } }
+    }
+    impl<P: DerefMut> Pin<P> {
+        pub fn as_mut(&mut self) -> Pin<&mut P::Target> { Pin { pointer: self.pointer.deref_mut() } }
+        pub fn set(&mut self, value: P::Target) { *self.pointer.deref_mut() = value; }
+    }
+    impl<'a, T: ?Sized> Pin<&'a mut T> {
+        pub fn get_mut(self) -> &'a mut T { self.pointer }
+        pub unsafe fn get_unchecked_mut(self) -> &'a mut T { self.pointer }
+        pub unsafe fn map_unchecked_mut<U: ?Sized, F: FnOnce(&mut T) -> &mut U>(self, f: F) -> Pin<&'a mut U> {
+            Pin { pointer: f(self.pointer) }
+        }
+        pub fn into_ref(self) -> Pin<&'a T> { Pin { pointer: &*self.pointer } }
+    }
+    impl<'a, T: ?Sized> Pin<&'a T> {
+        pub fn get_ref(self) -> &'a T { self.pointer }
+    }
+    macro_rules! pin {
+        ($value:expr $(,)?) => { ::std::pin::Pin::new(&mut { $value }) };
+    }
+    pub use pin;
+    impl<T> Box<T> {
+        pub fn pin(x: T) -> Pin<Box<T>> { Pin { pointer: Box::new(x) } }
+        pub fn into_pin(boxed: Box<T>) -> Pin<Box<T>> { Pin { pointer: boxed } }
+    }
+    impl<P: Deref> Deref for Pin<P> {
+        type Target = P::Target;
+        fn deref(&self) -> &P::Target { self.pointer.deref() }
+    }
+    impl<P: DerefMut> DerefMut for Pin<P> {
+        fn deref_mut(&mut self) -> &mut P::Target { self.pointer.deref_mut() }
+    }
+    impl<P: Clone> Clone for Pin<P> {
+        fn clone(&self) -> Pin<P> { Pin { pointer: self.pointer.clone() } }
+    }
+    impl<P: fmt::Debug> fmt::Debug for Pin<P> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { self.pointer.fmt(f) }
+    }
+    impl<P: fmt::Display> fmt::Display for Pin<P> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { self.pointer.fmt(f) }
+    }
+}
+
+pub mod future {
+    use crate::marker::PhantomData;
+    use crate::ops::DerefMut;
+    use crate::pin::Pin;
+    use crate::task::{Context, Poll};
+
+    pub trait Future {
+        type Output;
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output>;
+    }
+    pub trait IntoFuture {
+        type Output;
+        type IntoFuture: Future;
+        fn into_future(self) -> Self::IntoFuture;
+    }
+    impl<F: Future> IntoFuture for F {
+        type Output = <F as Future>::Output;
+        type IntoFuture = F;
+        fn into_future(self) -> F { self }
+    }
+    impl<F: Future + ?Sized> Future for &mut F {
+        type Output = F::Output;
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+            unsafe { Pin::new_unchecked(&mut **self.get_mut()) }.poll(cx)
+        }
+    }
+    impl<F: Future + ?Sized> Future for Box<F> {
+        type Output = F::Output;
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+            unsafe { Pin::new_unchecked(&mut **self.get_mut()) }.poll(cx)
+        }
+    }
+    impl<P: DerefMut> Future for Pin<P> where P::Target: Future {
+        type Output = <P::Target as Future>::Output;
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<<P::Target as Future>::Output> {
+            self.get_mut().as_mut().poll(cx)
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct Ready<T>(Option<T>);
+    impl<T> Future for Ready<T> {
+        type Output = T;
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<T> {
+            Poll::Ready(self.get_mut().0.take().expect("`Ready` polled after completion"))
+        }
+    }
+    impl<T> Ready<T> {
+        pub fn into_inner(self) -> T { self.0.expect("Called `into_inner()` on `Ready` after completion") }
+    }
+    pub fn ready<T>(t: T) -> Ready<T> { Ready(Some(t)) }
+
+    #[derive(Debug)]
+    pub struct Pending<T> { marker: PhantomData<T> }
+    impl<T> Future for Pending<T> {
+        type Output = T;
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<T> { Poll::Pending }
+    }
+    pub fn pending<T>() -> Pending<T> { Pending { marker: PhantomData } }
+
+    pub struct PollFn<F> { f: F }
+    impl<T, F: FnMut(&mut Context<'_>) -> Poll<T>> Future for PollFn<F> {
+        type Output = T;
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> { (self.get_mut().f)(cx) }
+    }
+    pub fn poll_fn<T, F: FnMut(&mut Context<'_>) -> Poll<T>>(f: F) -> PollFn<F> { PollFn { f: f } }
+
+    // An async block or async fn body: a closure run as a coroutine the first time the future is polled.
+    pub struct AsyncBlock<T, F> { body: F, task: usize, marker: PhantomData<T> }
+    impl<T, F: FnOnce() -> T> Future for AsyncBlock<T, F> {
+        type Output = T;
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> { async_poll::<T, F>(self.get_mut(), cx) }
+    }
+    impl<T, F> Drop for AsyncBlock<T, F> {
+        fn drop(&mut self) { async_cancel(self.task); }
+    }
+    pub fn async_block<T, F: FnOnce() -> T>(body: F) -> AsyncBlock<T, F> {
+        AsyncBlock { body: body, task: 0, marker: PhantomData }
+    }
+    pub fn into_future<I: IntoFuture>(value: I) -> I::IntoFuture { value.into_future() }
+    pub fn await_future<F: Future>(future: F) -> F::Output {
+        let mut future = future;
+        loop {
+            match unsafe { Pin::new_unchecked(&mut future) }.poll(async_context()) {
+                Poll::Ready(value) => return value,
+                Poll::Pending => async_suspend(),
+            }
+        }
+    }
+    fn async_poll<T, F>(future: &mut AsyncBlock<T, F>, cx: &mut Context<'_>) -> Poll<T>;
+    fn async_context<'a>() -> &'a mut Context<'a>;
+    fn async_suspend();
+    fn async_cancel(task: usize);
+}
+
+pub mod task {
+    use crate::fmt;
+    use crate::sync::Arc;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum Poll<T> { Ready(T), Pending }
+    impl<T> Poll<T> {
+        pub fn map<U, F: FnOnce(T) -> U>(self, f: F) -> Poll<U> {
+            match self { Poll::Ready(t) => Poll::Ready(f(t)), Poll::Pending => Poll::Pending }
+        }
+        pub fn is_ready(&self) -> bool { match self { Poll::Ready(_) => true, Poll::Pending => false } }
+        pub fn is_pending(&self) -> bool { !self.is_ready() }
+    }
+    impl<T> From<T> for Poll<T> {
+        fn from(t: T) -> Poll<T> { Poll::Ready(t) }
+    }
+
+    pub trait Wake {
+        fn wake(self: Arc<Self>);
+        fn wake_by_ref(self: &Arc<Self>) { self.clone().wake(); }
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct RawWaker { data: *const (), vtable: &'static RawWakerVTable }
+    impl RawWaker {
+        pub const fn new(data: *const (), vtable: &'static RawWakerVTable) -> RawWaker { RawWaker { data: data, vtable: vtable } }
+        pub fn data(&self) -> *const () { self.data }
+        pub fn vtable(&self) -> &'static RawWakerVTable { self.vtable }
+    }
+    #[derive(Clone, Copy)]
+    pub struct RawWakerVTable {
+        clone: unsafe fn(*const ()) -> RawWaker,
+        wake: unsafe fn(*const ()),
+        wake_by_ref: unsafe fn(*const ()),
+        drop: unsafe fn(*const ()),
+    }
+    impl fmt::Debug for RawWaker {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.debug_struct("RawWaker").field("data", &self.data).finish_non_exhaustive() }
+    }
+    impl fmt::Debug for RawWakerVTable {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("RawWakerVTable { .. }") }
+    }
+    impl RawWakerVTable {
+        pub const fn new(clone: unsafe fn(*const ()) -> RawWaker, wake: unsafe fn(*const ()),
+                         wake_by_ref: unsafe fn(*const ()), drop: unsafe fn(*const ())) -> RawWakerVTable {
+            RawWakerVTable { clone: clone, wake: wake, wake_by_ref: wake_by_ref, drop: drop }
+        }
+    }
+
+    pub struct Waker { inner: Option<Arc<dyn Wake>>, raw: Option<RawWaker> }
+    static NOOP: Waker = Waker { inner: None, raw: None };
+    impl Waker {
+        pub fn noop() -> &'static Waker { &NOOP }
+        pub unsafe fn from_raw(raw: RawWaker) -> Waker {
+            crate::intrinsics::track_drops();
+            Waker { inner: None, raw: Some(raw) }
+        }
+        pub unsafe fn new(data: *const (), vtable: &'static RawWakerVTable) -> Waker { unsafe { Waker::from_raw(RawWaker::new(data, vtable)) } }
+        pub fn data(&self) -> *const () { match self.raw { Some(raw) => raw.data, None => crate::ptr::null() } }
+        pub fn wake(self) {
+            match self.raw {
+                Some(raw) => {
+                    crate::mem::forget(self);
+                    unsafe { (raw.vtable.wake)(raw.data) }
+                }
+                None => if let Some(inner) = self.inner.clone() { inner.wake(); },
+            }
+        }
+        pub fn wake_by_ref(&self) {
+            match self.raw {
+                Some(raw) => unsafe { (raw.vtable.wake_by_ref)(raw.data) },
+                None => if let Some(inner) = &self.inner { inner.wake_by_ref(); },
+            }
+        }
+        pub fn will_wake(&self, other: &Waker) -> bool {
+            match (&self.inner, &other.inner, &self.raw, &other.raw) {
+                (Some(a), Some(b), _, _) => Arc::ptr_eq(a, b),
+                (None, None, Some(a), Some(b)) => a.data == b.data,
+                (None, None, None, None) => true,
+                _ => false,
+            }
+        }
+    }
+    impl Drop for Waker {
+        fn drop(&mut self) {
+            if let Some(raw) = self.raw { unsafe { (raw.vtable.drop)(raw.data) } }
+        }
+    }
+    impl Clone for Waker {
+        fn clone(&self) -> Waker {
+            match self.raw {
+                Some(raw) => Waker { inner: None, raw: Some(unsafe { (raw.vtable.clone)(raw.data) }) },
+                None => Waker { inner: self.inner.clone(), raw: None },
+            }
+        }
+    }
+    impl fmt::Debug for Waker {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("Waker { .. }") }
+    }
+    impl<W: Wake + Send + Sync + 'static> From<Arc<W>> for Waker {
+        fn from(waker: Arc<W>) -> Waker { Waker { inner: Some(waker), raw: None } }
+    }
+
+    pub struct Context<'a> { waker: &'a Waker }
+    impl<'a> Context<'a> {
+        pub fn from_waker(waker: &'a Waker) -> Context<'a> { Context { waker: waker } }
+        pub fn waker(&self) -> &'a Waker { self.waker }
+    }
+    impl<'a> fmt::Debug for Context<'a> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("Context { waker: Waker { .. } }") }
+    }
+}
+
 pub mod any {
     #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
     pub struct TypeId { name: &'static str }
@@ -3794,6 +4373,107 @@ pub mod any {
         pub fn is<T>(&self) -> bool { any_downcast::<T>(self).is_some() }
         pub fn downcast_ref<T>(&self) -> Option<&T> { any_downcast::<T>(self) }
         pub fn downcast_mut<T>(&mut self) -> Option<&mut T> { any_downcast_mut::<T>(self) }
+    }
+}
+
+pub mod panic {
+    use crate::any::Any;
+    use crate::fmt;
+
+    pub trait UnwindSafe {}
+    impl<T: ?Sized> UnwindSafe for T {}
+    pub trait RefUnwindSafe {}
+    impl<T: ?Sized> RefUnwindSafe for T {}
+
+    pub struct AssertUnwindSafe<T>(pub T);
+    impl<T> crate::ops::Deref for AssertUnwindSafe<T> {
+        type Target = T;
+        fn deref(&self) -> &T { &self.0 }
+    }
+    impl<T> crate::ops::DerefMut for AssertUnwindSafe<T> {
+        fn deref_mut(&mut self) -> &mut T { &mut self.0 }
+    }
+    impl<T: fmt::Debug> fmt::Debug for AssertUnwindSafe<T> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.debug_tuple("AssertUnwindSafe").field(&self.0).finish() }
+    }
+
+    // What catch_unwind runs: a closure, or one wrapped in AssertUnwindSafe.
+    pub trait UnwindCall {
+        type Output;
+        fn call_unwind(self) -> Self::Output;
+    }
+    impl<R, F: FnOnce() -> R> UnwindCall for F {
+        type Output = R;
+        fn call_unwind(self) -> R { self() }
+    }
+    impl<R, F: FnOnce() -> R> UnwindCall for AssertUnwindSafe<F> {
+        type Output = R;
+        fn call_unwind(self) -> R { (self.0)() }
+    }
+
+    pub fn catch_unwind<F: UnwindCall>(f: F) -> Result<F::Output, Box<dyn Any + Send + 'static>> {
+        crate::green::panic_catch(move || f.call_unwind())
+    }
+    pub fn resume_unwind(payload: Box<dyn Any + Send>) -> ! { crate::green::panic_raise(payload, true) }
+    pub fn panic_any<M: 'static + Any + Send>(msg: M) -> ! { crate::green::panic_raise(Box::new(msg), false) }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub struct Location<'a> { file: &'a str, line: u32, col: u32 }
+    impl<'a> Location<'a> {
+        pub fn file(&self) -> &'a str { self.file }
+        pub fn line(&self) -> u32 { self.line }
+        pub fn column(&self) -> u32 { self.col }
+    }
+    impl<'a> fmt::Display for Location<'a> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "{}:{}:{}", self.file, self.line, self.col) }
+    }
+
+    pub struct PanicHookInfo<'a> { payload: &'a (dyn Any + Send), location: Location<'a> }
+    pub type PanicInfo<'a> = PanicHookInfo<'a>;
+    impl<'a> PanicHookInfo<'a> {
+        pub fn payload(&self) -> &(dyn Any + Send) { self.payload }
+        pub fn location(&self) -> Option<&Location<'_>> { Some(&self.location) }
+        pub fn payload_as_str(&self) -> Option<&str> {
+            if let Some(text) = self.payload.downcast_ref::<&str>() {
+                Some(*text)
+            } else if let Some(text) = self.payload.downcast_ref::<String>() {
+                Some(text.as_str())
+            } else {
+                None
+            }
+        }
+    }
+    impl<'a> fmt::Display for PanicHookInfo<'a> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "panicked at {}", self.location)?;
+            match self.payload_as_str() {
+                Some(message) => write!(f, ":\n{}", message),
+                None => Ok(()),
+            }
+        }
+    }
+    impl<'a> fmt::Debug for PanicHookInfo<'a> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.debug_struct("PanicHookInfo").field("payload", &self.payload).field("location", &self.location).finish()
+        }
+    }
+
+    pub fn set_hook(hook: Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>) {
+        crate::green::panic_swap_hook(Some(hook));
+    }
+    pub fn take_hook() -> Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static> {
+        match crate::green::panic_swap_hook(None) {
+            Some(hook) => hook,
+            None => Box::new(default_hook),
+        }
+    }
+    fn default_hook(info: &PanicHookInfo<'_>) {
+        let name = crate::thread::current().name().unwrap_or("<unnamed>").to_string();
+        eprintln!("\nthread '{}' {}", name, info);
+    }
+    // The interpreter calls this on a panic while a hook is set.
+    fn call_hook(hook: &Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>, payload: Box<dyn Any + Send>, file: &str, line: u32, col: u32) {
+        hook(&PanicHookInfo { payload: &*payload, location: Location { file: file, line: line, col: col } });
     }
 }
 
@@ -3865,40 +4545,445 @@ pub mod time {
 pub mod io {
     use crate::iter::Lazy;
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum ErrorKind { NotFound, InvalidInput, InvalidData, UnexpectedEof, Other }
-    #[derive(Debug)]
-    pub struct Error { kind: ErrorKind, message: String }
+    fn last_errno() -> i32;
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum ErrorKind {
+        NotFound, PermissionDenied, ConnectionRefused, ConnectionReset, HostUnreachable, NetworkUnreachable,
+        ConnectionAborted, NotConnected, AddrInUse, AddrNotAvailable, NetworkDown, BrokenPipe, AlreadyExists,
+        WouldBlock, NotADirectory, IsADirectory, DirectoryNotEmpty, ReadOnlyFilesystem, FilesystemLoop,
+        StaleNetworkFileHandle, InvalidInput, InvalidData, TimedOut, WriteZero, StorageFull, NotSeekable,
+        QuotaExceeded, FileTooLarge, ResourceBusy, ExecutableFileBusy, Deadlock, CrossesDevices, TooManyLinks,
+        InvalidFilename, ArgumentListTooLong, Interrupted, Unsupported, UnexpectedEof, OutOfMemory, InProgress,
+        InputOutputError, Other, Uncategorized,
+    }
+    impl ErrorKind {
+        fn as_str(&self) -> &'static str {
+            match *self {
+                ErrorKind::NotFound => "entity not found",
+                ErrorKind::PermissionDenied => "permission denied",
+                ErrorKind::ConnectionRefused => "connection refused",
+                ErrorKind::ConnectionReset => "connection reset",
+                ErrorKind::HostUnreachable => "host unreachable",
+                ErrorKind::NetworkUnreachable => "network unreachable",
+                ErrorKind::ConnectionAborted => "connection aborted",
+                ErrorKind::NotConnected => "not connected",
+                ErrorKind::AddrInUse => "address in use",
+                ErrorKind::AddrNotAvailable => "address not available",
+                ErrorKind::NetworkDown => "network down",
+                ErrorKind::BrokenPipe => "broken pipe",
+                ErrorKind::AlreadyExists => "entity already exists",
+                ErrorKind::WouldBlock => "operation would block",
+                ErrorKind::NotADirectory => "not a directory",
+                ErrorKind::IsADirectory => "is a directory",
+                ErrorKind::DirectoryNotEmpty => "directory not empty",
+                ErrorKind::ReadOnlyFilesystem => "read-only filesystem or storage medium",
+                ErrorKind::FilesystemLoop => "filesystem loop or indirection limit (e.g. symlink loop)",
+                ErrorKind::StaleNetworkFileHandle => "stale network file handle",
+                ErrorKind::InvalidInput => "invalid input parameter",
+                ErrorKind::InvalidData => "invalid data",
+                ErrorKind::TimedOut => "timed out",
+                ErrorKind::WriteZero => "write zero",
+                ErrorKind::StorageFull => "no storage space",
+                ErrorKind::NotSeekable => "seek on unseekable file",
+                ErrorKind::QuotaExceeded => "quota exceeded",
+                ErrorKind::FileTooLarge => "file too large",
+                ErrorKind::ResourceBusy => "resource busy",
+                ErrorKind::ExecutableFileBusy => "executable file busy",
+                ErrorKind::Deadlock => "deadlock",
+                ErrorKind::CrossesDevices => "cross-device link or rename",
+                ErrorKind::TooManyLinks => "too many links",
+                ErrorKind::InvalidFilename => "invalid filename",
+                ErrorKind::ArgumentListTooLong => "argument list too long",
+                ErrorKind::Interrupted => "operation interrupted",
+                ErrorKind::Unsupported => "unsupported",
+                ErrorKind::UnexpectedEof => "unexpected end of file",
+                ErrorKind::OutOfMemory => "out of memory",
+                ErrorKind::InProgress => "in progress",
+                ErrorKind::InputOutputError => "I/O error",
+                ErrorKind::Other => "other error",
+                ErrorKind::Uncategorized => "uncategorized error",
+            }
+        }
+    }
+    impl crate::fmt::Display for ErrorKind {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result { f.write_str(self.as_str()) }
+    }
+
+    enum Repr {
+        Os(i32),
+        Simple(ErrorKind),
+        SimpleMessage(ErrorKind, &'static str),
+        Custom(ErrorKind, Box<dyn crate::error::Error>),
+    }
+    pub struct Error { repr: Repr }
     impl Error {
-        pub fn new(kind: ErrorKind, message: &str) -> Error { Error { kind: kind, message: message.to_string() } }
-        pub fn other(message: &str) -> Error { Error { kind: ErrorKind::Other, message: message.to_string() } }
-        pub fn kind(&self) -> ErrorKind { self.kind }
+        pub fn new<E: Into<Box<dyn crate::error::Error>>>(kind: ErrorKind, error: E) -> Error {
+            Error { repr: Repr::Custom(kind, error.into()) }
+        }
+        pub fn other<E: Into<Box<dyn crate::error::Error>>>(error: E) -> Error {
+            Error { repr: Repr::Custom(ErrorKind::Other, error.into()) }
+        }
+        pub fn last_os_error() -> Error { Error::from_raw_os_error(last_errno()) }
+        pub fn from_raw_os_error(code: i32) -> Error { Error { repr: Repr::Os(code) } }
+        pub fn raw_os_error(&self) -> Option<i32> {
+            match self.repr { Repr::Os(code) => Some(code), _ => None }
+        }
+        pub fn kind(&self) -> ErrorKind {
+            match &self.repr {
+                Repr::Os(code) => match crate::intrinsics::errno_name(*code).as_str() {
+                    "E2BIG" => ErrorKind::ArgumentListTooLong,
+                    "EADDRINUSE" => ErrorKind::AddrInUse,
+                    "EADDRNOTAVAIL" => ErrorKind::AddrNotAvailable,
+                    "EBUSY" => ErrorKind::ResourceBusy,
+                    "ECONNABORTED" => ErrorKind::ConnectionAborted,
+                    "ECONNREFUSED" => ErrorKind::ConnectionRefused,
+                    "ECONNRESET" => ErrorKind::ConnectionReset,
+                    "EDEADLK" => ErrorKind::Deadlock,
+                    "EDQUOT" => ErrorKind::QuotaExceeded,
+                    "EEXIST" => ErrorKind::AlreadyExists,
+                    "EFBIG" => ErrorKind::FileTooLarge,
+                    "EHOSTUNREACH" => ErrorKind::HostUnreachable,
+                    "EINTR" => ErrorKind::Interrupted,
+                    "EINVAL" => ErrorKind::InvalidInput,
+                    "EISDIR" => ErrorKind::IsADirectory,
+                    "ELOOP" => ErrorKind::FilesystemLoop,
+                    "ENOENT" => ErrorKind::NotFound,
+                    "ENOMEM" => ErrorKind::OutOfMemory,
+                    "ENOSPC" => ErrorKind::StorageFull,
+                    "ENOSYS" => ErrorKind::Unsupported,
+                    "EMLINK" => ErrorKind::TooManyLinks,
+                    "ENAMETOOLONG" => ErrorKind::InvalidFilename,
+                    "ENETDOWN" => ErrorKind::NetworkDown,
+                    "ENETUNREACH" => ErrorKind::NetworkUnreachable,
+                    "ENOTCONN" => ErrorKind::NotConnected,
+                    "ENOTDIR" => ErrorKind::NotADirectory,
+                    "ENOTEMPTY" => ErrorKind::DirectoryNotEmpty,
+                    "EPIPE" => ErrorKind::BrokenPipe,
+                    "EROFS" => ErrorKind::ReadOnlyFilesystem,
+                    "ESPIPE" => ErrorKind::NotSeekable,
+                    "ESTALE" => ErrorKind::StaleNetworkFileHandle,
+                    "ETIMEDOUT" => ErrorKind::TimedOut,
+                    "ETXTBSY" => ErrorKind::ExecutableFileBusy,
+                    "EXDEV" => ErrorKind::CrossesDevices,
+                    "EINPROGRESS" => ErrorKind::InProgress,
+                    "EIO" => ErrorKind::InputOutputError,
+                    "EACCES" | "EPERM" => ErrorKind::PermissionDenied,
+                    "EAGAIN" | "EWOULDBLOCK" => ErrorKind::WouldBlock,
+                    _ => ErrorKind::Uncategorized,
+                },
+                Repr::Simple(kind) => *kind,
+                Repr::SimpleMessage(kind, _) => *kind,
+                Repr::Custom(kind, _) => *kind,
+            }
+        }
+        pub fn get_ref(&self) -> Option<&dyn crate::error::Error> {
+            match &self.repr { Repr::Custom(_, error) => Some(&**error), _ => None }
+        }
+        pub fn into_inner(self) -> Option<Box<dyn crate::error::Error>> {
+            match self.repr { Repr::Custom(_, error) => Some(error), _ => None }
+        }
+    }
+    impl From<ErrorKind> for Error {
+        fn from(kind: ErrorKind) -> Error { Error { repr: Repr::Simple(kind) } }
+    }
+    impl crate::fmt::Debug for Error {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            match &self.repr {
+                Repr::Os(code) => f.debug_struct("Os").field("code", code).field("kind", &self.kind())
+                    .field("message", &crate::intrinsics::os_error_message(*code)).finish(),
+                Repr::Simple(kind) => f.debug_tuple("Kind").field(kind).finish(),
+                Repr::SimpleMessage(kind, message) => f.debug_struct("Error").field("kind", kind).field("message", message).finish(),
+                Repr::Custom(kind, error) => f.debug_struct("Custom").field("kind", kind).field("error", error).finish(),
+            }
+        }
     }
     impl crate::fmt::Display for Error {
-        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result { f.write_str(&self.message) }
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            match &self.repr {
+                Repr::Os(code) => write!(f, "{} (os error {})", crate::intrinsics::os_error_message(*code), code),
+                Repr::Simple(kind) => f.write_str(kind.as_str()),
+                Repr::SimpleMessage(_, message) => f.write_str(message),
+                Repr::Custom(_, error) => crate::fmt::Display::fmt(&**error, f),
+            }
+        }
     }
-    impl crate::error::Error for Error {}
+    impl crate::error::Error for Error {
+        fn source(&self) -> Option<&dyn crate::error::Error> {
+            match &self.repr { Repr::Custom(_, error) => error.source(), _ => None }
+        }
+    }
     pub type Result<T> = core::result::Result<T, Error>;
 
-    pub trait Write {
-        fn write_str_out(&mut self, text: &str);
-        fn write_fmt<A>(&mut self, text: A) -> Result<()> { self.write_str_out(&crate::intrinsics::arguments_text(text)); Ok(()) }
-        fn write_all(&mut self, data: &[u8]) -> Result<()> {
-            self.write_str_out(&String::from_utf8_lossy(data));
+    pub(crate) fn os_result<T>(result: core::result::Result<T, i32>) -> Result<T> {
+        match result { Ok(value) => Ok(value), Err(code) => Err(Error::from_raw_os_error(code)) }
+    }
+    pub(crate) fn message_error(kind: ErrorKind, message: &'static str) -> Error {
+        Error { repr: Repr::SimpleMessage(kind, message) }
+    }
+
+    pub trait Read {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
+        fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize> {
+            let start = buf.len();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = self.read(&mut chunk)?;
+                if n == 0 { return Ok(buf.len() - start); }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+        fn read_to_string(&mut self, buf: &mut String) -> Result<usize> {
+            let mut bytes = Vec::new();
+            self.read_to_end(&mut bytes)?;
+            match String::from_utf8(bytes) {
+                Ok(text) => { buf.push_str(&text); Ok(text.len()) }
+                Err(_) => Err(message_error(ErrorKind::InvalidData, "stream did not contain valid UTF-8")),
+            }
+        }
+        fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+            let mut filled = 0;
+            while filled < buf.len() {
+                let n = self.read(&mut buf[filled..])?;
+                if n == 0 { return Err(message_error(ErrorKind::UnexpectedEof, "failed to fill whole buffer")); }
+                filled += n;
+            }
             Ok(())
         }
-        fn write(&mut self, data: &[u8]) -> Result<usize> {
-            self.write_str_out(&String::from_utf8_lossy(data));
-            Ok(data.len())
+        fn bytes(self) -> Bytes<Self> where Self: Sized { Bytes { inner: self } }
+        fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
+        fn take(self, limit: u64) -> Take<Self> where Self: Sized { Take { inner: self, limit: limit } }
+    }
+    pub struct Bytes<R> { inner: R }
+    impl<R: Read> Iterator for Bytes<R> {
+        type Item = Result<u8>;
+        fn next(&mut self) -> Option<Result<u8>> {
+            let mut byte = [0u8; 1];
+            match self.inner.read(&mut byte) { Ok(0) => None, Ok(_) => Some(Ok(byte[0])), Err(error) => Some(Err(error)) }
+        }
+    }
+    pub struct Take<R> { inner: R, limit: u64 }
+    impl<R> Take<R> {
+        pub fn limit(&self) -> u64 { self.limit }
+        pub fn into_inner(self) -> R { self.inner }
+    }
+    impl<R: Read> Read for Take<R> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            if self.limit == 0 { return Ok(0); }
+            let most = if (buf.len() as u64) < self.limit { buf.len() } else { self.limit as usize };
+            let n = self.inner.read(&mut buf[..most])?;
+            self.limit -= n as u64;
+            Ok(n)
+        }
+    }
+    impl<R: Read + ?Sized> Read for &mut R {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> { (**self).read(buf) }
+    }
+    impl Read for &[u8] {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let n = if buf.len() < self.len() { buf.len() } else { self.len() };
+            buf[..n].copy_from_slice(&self[..n]);
+            *self = &self[n..];
+            Ok(n)
+        }
+    }
+
+    pub trait Write {
+        fn write(&mut self, buf: &[u8]) -> Result<usize>;
+        fn flush(&mut self) -> Result<()>;
+        fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+            let mut rest = buf;
+            while !rest.is_empty() {
+                let n = self.write(rest)?;
+                if n == 0 { return Err(message_error(ErrorKind::WriteZero, "failed to write whole buffer")); }
+                rest = &rest[n..];
+            }
+            Ok(())
+        }
+        fn write_fmt<A>(&mut self, text: A) -> Result<()> { self.write_all(crate::intrinsics::arguments_text(text).as_bytes()) }
+        fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
+    }
+    impl<W: Write + ?Sized> Write for &mut W {
+        fn write(&mut self, buf: &[u8]) -> Result<usize> { (**self).write(buf) }
+        fn flush(&mut self) -> Result<()> { (**self).flush() }
+    }
+    impl Write for Vec<u8> {
+        fn write(&mut self, buf: &[u8]) -> Result<usize> { self.extend_from_slice(buf); Ok(buf.len()) }
+        fn flush(&mut self) -> Result<()> { Ok(()) }
+    }
+
+    pub enum SeekFrom { Start(u64), End(i64), Current(i64) }
+    pub trait Seek {
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64>;
+        fn rewind(&mut self) -> Result<()> { self.seek(SeekFrom::Start(0))?; Ok(()) }
+        fn stream_position(&mut self) -> Result<u64> { self.seek(SeekFrom::Current(0)) }
+    }
+
+    pub trait BufRead: Read {
+        fn fill_buf(&mut self) -> Result<&[u8]>;
+        fn consume(&mut self, amount: usize);
+        fn read_until(&mut self, byte: u8, buf: &mut Vec<u8>) -> Result<usize> {
+            let mut read = 0;
+            loop {
+                let (done, used) = {
+                    let available = self.fill_buf()?;
+                    match available.iter().position(|b| *b == byte) {
+                        Some(at) => { buf.extend_from_slice(&available[..at + 1]); (true, at + 1) }
+                        None => { buf.extend_from_slice(available); (available.is_empty(), available.len()) }
+                    }
+                };
+                self.consume(used);
+                read += used;
+                if done { return Ok(read); }
+            }
+        }
+        fn read_line(&mut self, buf: &mut String) -> Result<usize> {
+            let mut bytes = Vec::new();
+            let n = self.read_until(b'\n', &mut bytes)?;
+            match String::from_utf8(bytes) {
+                Ok(text) => { buf.push_str(&text); Ok(n) }
+                Err(_) => Err(message_error(ErrorKind::InvalidData, "stream did not contain valid UTF-8")),
+            }
+        }
+        fn lines(self) -> Lines<Self> where Self: Sized { Lines { buf: self } }
+        fn split(self, byte: u8) -> Split<Self> where Self: Sized { Split { buf: self, delim: byte } }
+    }
+    pub struct Lines<B> { buf: B }
+    impl<B: BufRead> Iterator for Lines<B> {
+        type Item = Result<String>;
+        fn next(&mut self) -> Option<Result<String>> {
+            let mut line = String::new();
+            match self.buf.read_line(&mut line) {
+                Ok(0) => None,
+                Ok(_) => {
+                    if line.ends_with('\n') {
+                        line.pop();
+                        if line.ends_with('\r') { line.pop(); }
+                    }
+                    Some(Ok(line))
+                }
+                Err(error) => Some(Err(error)),
+            }
+        }
+    }
+    pub struct Split<B> { buf: B, delim: u8 }
+    impl<B: BufRead> Iterator for Split<B> {
+        type Item = Result<Vec<u8>>;
+        fn next(&mut self) -> Option<Result<Vec<u8>>> {
+            let mut part = Vec::new();
+            match self.buf.read_until(self.delim, &mut part) {
+                Ok(0) => None,
+                Ok(_) => {
+                    if part[part.len() - 1] == self.delim { part.pop(); }
+                    Some(Ok(part))
+                }
+                Err(error) => Some(Err(error)),
+            }
+        }
+    }
+    impl<B: BufRead + ?Sized> BufRead for &mut B {
+        fn fill_buf(&mut self) -> Result<&[u8]> { (**self).fill_buf() }
+        fn consume(&mut self, amount: usize) { (**self).consume(amount) }
+    }
+    impl BufRead for &[u8] {
+        fn fill_buf(&mut self) -> Result<&[u8]> { Ok(*self) }
+        fn consume(&mut self, amount: usize) { *self = &self[amount..]; }
+    }
+
+    pub fn copy<R: Read + ?Sized, W: Write + ?Sized>(reader: &mut R, writer: &mut W) -> Result<u64> {
+        let mut chunk = [0u8; 8192];
+        let mut total = 0u64;
+        loop {
+            let n = reader.read(&mut chunk)?;
+            if n == 0 { return Ok(total); }
+            writer.write_all(&chunk[..n])?;
+            total += n as u64;
+        }
+    }
+    pub fn read_to_string<R: Read>(mut reader: R) -> Result<String> {
+        let mut text = String::new();
+        reader.read_to_string(&mut text)?;
+        Ok(text)
+    }
+
+    pub struct Cursor<T> { inner: T, pos: u64 }
+    impl<T> Cursor<T> {
+        pub fn new(inner: T) -> Cursor<T> { Cursor { inner: inner, pos: 0 } }
+        pub fn into_inner(self) -> T { self.inner }
+        pub fn get_ref(&self) -> &T { &self.inner }
+        pub fn get_mut(&mut self) -> &mut T { &mut self.inner }
+        pub fn position(&self) -> u64 { self.pos }
+        pub fn set_position(&mut self, pos: u64) { self.pos = pos; }
+    }
+    impl<T: AsRef<[u8]>> Read for Cursor<T> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let data = self.inner.as_ref();
+            let start = if (self.pos as usize) < data.len() { self.pos as usize } else { data.len() };
+            let n = if buf.len() < data.len() - start { buf.len() } else { data.len() - start };
+            buf[..n].copy_from_slice(&data[start..start + n]);
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+    impl<T: AsRef<[u8]>> BufRead for Cursor<T> {
+        fn fill_buf(&mut self) -> Result<&[u8]> {
+            let data = self.inner.as_ref();
+            let start = if (self.pos as usize) < data.len() { self.pos as usize } else { data.len() };
+            Ok(&data[start..])
+        }
+        fn consume(&mut self, amount: usize) { self.pos += amount as u64; }
+    }
+    impl<T: AsRef<[u8]>> Seek for Cursor<T> {
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+            let (base, offset) = match pos {
+                SeekFrom::Start(n) => { self.pos = n; return Ok(n); }
+                SeekFrom::End(n) => (self.inner.as_ref().len() as u64, n),
+                SeekFrom::Current(n) => (self.pos, n),
+            };
+            let target = base as i64 + offset;
+            if target < 0 {
+                return Err(message_error(ErrorKind::InvalidInput, "invalid seek to a negative or overflowing position"));
+            }
+            self.pos = target as u64;
+            Ok(self.pos)
+        }
+    }
+    impl Write for Cursor<Vec<u8>> {
+        fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            let start = self.pos as usize;
+            while self.inner.len() < start { self.inner.push(0); }
+            let overlap = if self.inner.len() - start < buf.len() { self.inner.len() - start } else { buf.len() };
+            self.inner[start..start + overlap].copy_from_slice(&buf[..overlap]);
+            self.inner.extend_from_slice(&buf[overlap..]);
+            self.pos += buf.len() as u64;
+            Ok(buf.len())
         }
         fn flush(&mut self) -> Result<()> { Ok(()) }
     }
-    pub trait BufRead {
-        fn read_line(&mut self, buf: &mut String) -> Result<usize>;
-        fn lines(self) -> Lazy<Result<String>> where Self: Sized { crate::intrinsics::stdin_lines() }
+    impl Write for Cursor<&mut Vec<u8>> {
+        fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            let start = self.pos as usize;
+            while self.inner.len() < start { self.inner.push(0); }
+            let overlap = if self.inner.len() - start < buf.len() { self.inner.len() - start } else { buf.len() };
+            self.inner[start..start + overlap].copy_from_slice(&buf[..overlap]);
+            self.inner.extend_from_slice(&buf[overlap..]);
+            self.pos += buf.len() as u64;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> Result<()> { Ok(()) }
     }
-    pub trait Read {
-        fn read_to_string(&mut self, buf: &mut String) -> Result<usize>;
+
+    pub struct Empty;
+    pub fn empty() -> Empty { Empty }
+    impl Read for Empty { fn read(&mut self, buf: &mut [u8]) -> Result<usize> { Ok(0) } }
+    impl BufRead for Empty {
+        fn fill_buf(&mut self) -> Result<&[u8]> { Ok(&[]) }
+        fn consume(&mut self, amount: usize) {}
+    }
+    pub struct Sink;
+    pub fn sink() -> Sink { Sink }
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> Result<usize> { Ok(buf.len()) }
+        fn flush(&mut self) -> Result<()> { Ok(()) }
     }
 
     pub struct Stdout { error: bool }
@@ -3907,10 +4992,13 @@ pub mod io {
     pub fn stderr() -> Stderr { Stderr { error: true } }
     impl Stdout { pub fn lock(&self) -> Stdout { Stdout { error: false } } }
     impl Stderr { pub fn lock(&self) -> Stderr { Stderr { error: true } } }
-    impl Write for Stdout { fn write_str_out(&mut self, text: &str) { crate::intrinsics::emit(text, false) } }
-    impl Write for Stderr { fn write_str_out(&mut self, text: &str) { crate::intrinsics::emit(text, true) } }
-    impl Write for Vec<u8> {
-        fn write_str_out(&mut self, text: &str) { self.extend_from_slice(text.as_bytes()) }
+    impl Write for Stdout {
+        fn write(&mut self, buf: &[u8]) -> Result<usize> { crate::intrinsics::emit(&String::from_utf8_lossy(buf), false); Ok(buf.len()) }
+        fn flush(&mut self) -> Result<()> { crate::intrinsics::flush_output(false); Ok(()) }
+    }
+    impl Write for Stderr {
+        fn write(&mut self, buf: &[u8]) -> Result<usize> { crate::intrinsics::emit(&String::from_utf8_lossy(buf), true); Ok(buf.len()) }
+        fn flush(&mut self) -> Result<()> { crate::intrinsics::flush_output(true); Ok(()) }
     }
 
     pub struct Stdin { marker: () }
@@ -3921,41 +5009,1742 @@ pub mod io {
         pub fn lines(self) -> Lazy<Result<String>> { crate::intrinsics::stdin_lines() }
     }
     impl BufRead for Stdin {
+        fn fill_buf(&mut self) -> Result<&[u8]> { Ok(crate::intrinsics::stdin_fill_buf(self)) }
+        fn consume(&mut self, amount: usize) { crate::intrinsics::stdin_consume(amount) }
         fn read_line(&mut self, buf: &mut String) -> Result<usize> { Ok(crate::intrinsics::stdin_read_line(buf)) }
     }
     impl Read for Stdin {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> { Ok(crate::intrinsics::stdin_read(buf)) }
         fn read_to_string(&mut self, buf: &mut String) -> Result<usize> { Ok(crate::intrinsics::stdin_read_all(buf)) }
     }
-    pub struct BufReader<R> { inner: R }
+
+    pub struct BufReader<R> { inner: R, buf: Vec<u8>, pos: usize }
     impl<R> BufReader<R> {
-        pub fn new(inner: R) -> BufReader<R> { BufReader { inner: inner } }
+        pub fn new(inner: R) -> BufReader<R> { BufReader { inner: inner, buf: Vec::new(), pos: 0 } }
+        pub fn with_capacity(capacity: usize, inner: R) -> BufReader<R> { BufReader::new(inner) }
+        pub fn get_ref(&self) -> &R { &self.inner }
+        pub fn get_mut(&mut self) -> &mut R { &mut self.inner }
+        pub fn into_inner(self) -> R { self.inner }
+        pub fn buffer(&self) -> &[u8] { &self.buf[self.pos..] }
     }
-    impl<R> BufRead for BufReader<R> {
-        fn read_line(&mut self, buf: &mut String) -> Result<usize> { Ok(crate::intrinsics::stdin_read_line(buf)) }
+    impl<R: Read> Read for BufReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            if self.pos == self.buf.len() && buf.len() >= 8192 { return self.inner.read(buf); }
+            let n = {
+                let available = self.fill_buf()?;
+                let n = if buf.len() < available.len() { buf.len() } else { available.len() };
+                buf[..n].copy_from_slice(&available[..n]);
+                n
+            };
+            self.consume(n);
+            Ok(n)
+        }
     }
-    pub struct BufWriter<W> { inner: W }
+    impl<R: Read> BufRead for BufReader<R> {
+        fn fill_buf(&mut self) -> Result<&[u8]> {
+            if self.pos >= self.buf.len() {
+                self.buf = vec![0u8; 8192];
+                self.pos = 0;
+                let n = match self.inner.read(&mut self.buf) {
+                    Ok(n) => n,
+                    Err(error) => { self.buf.clear(); return Err(error); }
+                };
+                self.buf.truncate(n);
+            }
+            Ok(&self.buf[self.pos..])
+        }
+        fn consume(&mut self, amount: usize) { self.pos += amount; }
+    }
+    impl<R: Seek> Seek for BufReader<R> {
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+            let result = match pos {
+                SeekFrom::Current(n) => self.inner.seek(SeekFrom::Current(n - (self.buf.len() - self.pos) as i64)),
+                other => self.inner.seek(other),
+            };
+            self.buf.clear();
+            self.pos = 0;
+            result
+        }
+    }
+
+    pub struct BufWriter<W: Write> { inner: Option<W>, buf: Vec<u8> }
     impl<W: Write> BufWriter<W> {
-        pub fn new(inner: W) -> BufWriter<W> { BufWriter { inner: inner } }
+        pub fn new(inner: W) -> BufWriter<W> {
+            crate::intrinsics::track_drops();
+            BufWriter { inner: Some(inner), buf: Vec::new() }
+        }
+        pub fn with_capacity(capacity: usize, inner: W) -> BufWriter<W> { BufWriter::new(inner) }
+        pub fn get_ref(&self) -> &W { self.inner.as_ref().unwrap() }
+        pub fn get_mut(&mut self) -> &mut W { self.inner.as_mut().unwrap() }
+        pub fn buffer(&self) -> &[u8] { &self.buf }
+        fn flush_buf(&mut self) -> Result<()> {
+            let result = match self.inner.as_mut() { Some(inner) => inner.write_all(&self.buf), None => Ok(()) };
+            self.buf.clear();
+            result
+        }
+        pub fn into_inner(mut self) -> core::result::Result<W, IntoInnerError<BufWriter<W>>> {
+            match self.flush_buf() {
+                Ok(()) => Ok(self.inner.take().unwrap()),
+                Err(error) => Err(IntoInnerError { writer: self, error: error }),
+            }
+        }
     }
     impl<W: Write> Write for BufWriter<W> {
-        fn write_str_out(&mut self, text: &str) { self.inner.write_str_out(text) }
+        fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            if self.buf.len() + buf.len() > 8192 { self.flush_buf()?; }
+            if buf.len() >= 8192 { return self.inner.as_mut().unwrap().write(buf); }
+            self.buf.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> Result<()> {
+            self.flush_buf()?;
+            self.inner.as_mut().unwrap().flush()
+        }
+    }
+    impl<W: Write> Drop for BufWriter<W> {
+        fn drop(&mut self) { let _ = self.flush_buf(); }
+    }
+    #[derive(Debug)]
+    pub struct IntoInnerError<W> { writer: W, error: Error }
+    impl<W> IntoInnerError<W> {
+        pub fn error(&self) -> &Error { &self.error }
+        pub fn into_inner(self) -> W { self.writer }
+    }
+    pub struct LineWriter<W: Write> { inner: BufWriter<W> }
+    impl<W: Write> LineWriter<W> {
+        pub fn new(inner: W) -> LineWriter<W> { LineWriter { inner: BufWriter::new(inner) } }
+        pub fn get_ref(&self) -> &W { self.inner.get_ref() }
+    }
+    impl<W: Write> Write for LineWriter<W> {
+        fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            let n = self.inner.write(buf)?;
+            if buf.contains(&b'\n') { self.inner.flush()?; }
+            Ok(n)
+        }
+        fn flush(&mut self) -> Result<()> { self.inner.flush() }
+    }
+}
+
+pub mod ffi {
+    use crate::borrow::Cow;
+    use crate::fmt;
+
+    pub type c_char = i8;
+    pub type c_schar = i8;
+    pub type c_uchar = u8;
+    pub type c_short = i16;
+    pub type c_ushort = u16;
+    pub type c_int = i32;
+    pub type c_uint = u32;
+    pub type c_long = i64;
+    pub type c_ulong = u64;
+    pub type c_longlong = i64;
+    pub type c_ulonglong = u64;
+    pub type c_float = f32;
+    pub type c_double = f64;
+    pub type c_size_t = usize;
+    pub type c_ssize_t = isize;
+    pub enum c_void {}
+
+    // The bytes of a C string up to and including its nul terminator, read through a pointer.
+    pub unsafe fn c_string_bytes(ptr: *const c_char) -> Vec<u8>;
+
+    fn escape_c_bytes(bytes: &[u8], f: &mut fmt::Formatter) -> fmt::Result {
+        let mut text = String::from("\"");
+        for byte in bytes {
+            match *byte {
+                b'"' => text.push_str("\\\""),
+                b'\\' => text.push_str("\\\\"),
+                b'\n' => text.push_str("\\n"),
+                b'\r' => text.push_str("\\r"),
+                b'\t' => text.push_str("\\t"),
+                b'\'' => text.push_str("\\'"),
+                0x20..=0x7e => text.push(*byte as char),
+                other => text.push_str(&format!("\\x{:02x}", other)),
+            }
+        }
+        text.push('"');
+        f.write_str(&text)
+    }
+
+    #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct CStr { bytes: Vec<u8> }
+
+    impl CStr {
+        pub fn from_literal(bytes: &[u8]) -> &'static CStr { Box::leak(Box::new(CStr { bytes: bytes.to_vec() })) }
+        pub unsafe fn from_ptr<'a>(ptr: *const c_char) -> &'a CStr {
+            Box::leak(Box::new(CStr { bytes: unsafe { c_string_bytes(ptr) } }))
+        }
+        pub fn from_bytes_with_nul(bytes: &[u8]) -> Result<&CStr, FromBytesWithNulError> {
+            match bytes.iter().position(|byte| *byte == 0) {
+                Some(position) if position + 1 == bytes.len() => Ok(CStr::from_literal(bytes)),
+                Some(position) => Err(FromBytesWithNulError::InteriorNul { position: position }),
+                None => Err(FromBytesWithNulError::NotNulTerminated),
+            }
+        }
+        pub fn from_bytes_until_nul(bytes: &[u8]) -> Result<&CStr, FromBytesUntilNulError> {
+            match bytes.iter().position(|byte| *byte == 0) {
+                Some(position) => Ok(CStr::from_literal(&bytes[..position + 1])),
+                None => Err(FromBytesUntilNulError(())),
+            }
+        }
+        pub fn as_ptr(&self) -> *const c_char { self.bytes.as_ptr() as *const c_char }
+        pub fn to_bytes(&self) -> &[u8] { &self.bytes[..self.bytes.len() - 1] }
+        pub fn to_bytes_with_nul(&self) -> &[u8] { &self.bytes }
+        pub fn count_bytes(&self) -> usize { self.bytes.len() - 1 }
+        pub fn is_empty(&self) -> bool { self.bytes.len() == 1 }
+        pub fn to_str(&self) -> Result<&str, crate::str::Utf8Error> { crate::str::from_utf8(self.to_bytes()) }
+        pub fn to_string_lossy(&self) -> Cow<'_, str> { Cow::Owned(String::from_utf8_lossy(self.to_bytes())) }
+        pub fn to_owned(&self) -> CString { CString { inner: CStr { bytes: self.bytes.clone() } } }
+    }
+    impl fmt::Debug for CStr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { escape_c_bytes(self.to_bytes(), f) }
+    }
+    impl AsRef<CStr> for CStr {
+        fn as_ref(&self) -> &CStr { self }
+    }
+
+    #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct CString { inner: CStr }
+
+    impl CString {
+        pub fn new<T: Into<Vec<u8>>>(t: T) -> Result<CString, NulError> {
+            let mut bytes: Vec<u8> = t.into();
+            if let Some(position) = bytes.iter().position(|byte| *byte == 0) {
+                return Err(NulError(position, bytes));
+            }
+            bytes.push(0);
+            Ok(CString { inner: CStr { bytes: bytes } })
+        }
+        pub unsafe fn from_vec_unchecked(mut bytes: Vec<u8>) -> CString {
+            bytes.push(0);
+            CString { inner: CStr { bytes: bytes } }
+        }
+        pub fn as_c_str(&self) -> &CStr { &self.inner }
+        pub fn as_bytes(&self) -> &[u8] { self.inner.to_bytes() }
+        pub fn as_bytes_with_nul(&self) -> &[u8] { &self.inner.bytes }
+        pub fn into_bytes(self) -> Vec<u8> {
+            let mut bytes = self.inner.bytes;
+            bytes.pop();
+            bytes
+        }
+        pub fn into_bytes_with_nul(self) -> Vec<u8> { self.inner.bytes }
+        pub fn into_string(self) -> Result<String, IntoStringError> {
+            let bytes = self.into_bytes();
+            match String::from_utf8(bytes.clone()) {
+                Ok(text) => Ok(text),
+                Err(error) => Err(IntoStringError { inner: CString::new(bytes).unwrap(), error: error.utf8_error() }),
+            }
+        }
+        pub fn into_raw(self) -> *mut c_char {
+            let leaked = Box::leak(Box::new(self.inner.bytes));
+            leaked.as_mut_ptr() as *mut c_char
+        }
+        pub unsafe fn from_raw(ptr: *mut c_char) -> CString {
+            CString { inner: CStr { bytes: unsafe { c_string_bytes(ptr as *const c_char) } } }
+        }
+        pub fn into_boxed_c_str(self) -> Box<CStr> { Box::new(self.inner) }
+    }
+    impl Clone for CString {
+        fn clone(&self) -> CString { self.inner.to_owned() }
+    }
+    impl crate::ops::Deref for CString {
+        type Target = CStr;
+        fn deref(&self) -> &CStr { &self.inner }
+    }
+    impl AsRef<CStr> for CString {
+        fn as_ref(&self) -> &CStr { &self.inner }
+    }
+    impl fmt::Debug for CString {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { escape_c_bytes(self.as_bytes(), f) }
+    }
+    impl Default for CString {
+        fn default() -> CString { CString { inner: CStr { bytes: vec![0] } } }
+    }
+    impl From<&CStr> for CString {
+        fn from(value: &CStr) -> CString { value.to_owned() }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct NulError(usize, Vec<u8>);
+    impl NulError {
+        pub fn nul_position(&self) -> usize { self.0 }
+        pub fn into_vec(self) -> Vec<u8> { self.1 }
+    }
+    impl fmt::Display for NulError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "nul byte found in provided data at position: {}", self.0)
+        }
+    }
+    impl crate::error::Error for NulError {}
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum FromBytesWithNulError { InteriorNul { position: usize }, NotNulTerminated }
+    impl fmt::Display for FromBytesWithNulError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            match self {
+                FromBytesWithNulError::InteriorNul { position } => {
+                    write!(f, "data provided contains an interior nul byte at byte pos {}", position)
+                }
+                FromBytesWithNulError::NotNulTerminated => write!(f, "data provided is not nul terminated"),
+            }
+        }
+    }
+    impl crate::error::Error for FromBytesWithNulError {}
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct FromBytesUntilNulError(());
+    impl fmt::Display for FromBytesUntilNulError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "data provided does not contain a nul") }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct IntoStringError { inner: CString, error: crate::str::Utf8Error }
+    impl IntoStringError {
+        pub fn into_cstring(self) -> CString { self.inner }
+        pub fn utf8_error(&self) -> crate::str::Utf8Error { self.error }
+    }
+    impl fmt::Display for IntoStringError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "C string contained non-utf8 bytes") }
+    }
+
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+    pub struct OsString { inner: String }
+    #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct OsStr { inner: String }
+    impl OsStr {
+        pub fn new<S: AsRef<OsStr> + ?Sized>(s: &S) -> &OsStr { s.as_ref() }
+        pub fn to_str(&self) -> Option<&str> { Some(self.inner.as_str()) }
+        pub fn to_string_lossy(&self) -> Cow<'_, str> { Cow::Borrowed(self.inner.as_str()) }
+        pub fn to_os_string(&self) -> OsString { OsString { inner: self.inner.clone() } }
+        pub fn len(&self) -> usize { self.inner.len() }
+        pub fn is_empty(&self) -> bool { self.inner.is_empty() }
+        pub fn as_encoded_bytes(&self) -> &[u8] { self.inner.as_bytes() }
+        pub fn to_ascii_lowercase(&self) -> OsString { OsString { inner: self.inner.to_ascii_lowercase() } }
+        pub fn to_ascii_uppercase(&self) -> OsString { OsString { inner: self.inner.to_ascii_uppercase() } }
+        pub fn eq_ignore_ascii_case<S: AsRef<OsStr>>(&self, other: S) -> bool { self.inner.eq_ignore_ascii_case(&other.as_ref().inner) }
+        pub fn display(&self) -> crate::path::Display<'_> { crate::path::Path::new(self).display() }
+    }
+    impl OsString {
+        pub fn new() -> OsString { OsString { inner: String::new() } }
+        pub fn with_capacity(capacity: usize) -> OsString { OsString::new() }
+        pub fn as_os_str(&self) -> &OsStr { crate::intrinsics::detached_ref(OsStr { inner: self.inner.clone() }) }
+        pub fn into_string(self) -> Result<String, OsString> { Ok(self.inner) }
+        pub fn push<S: AsRef<OsStr>>(&mut self, s: S) { self.inner.push_str(&s.as_ref().inner) }
+        pub fn clear(&mut self) { self.inner.clear() }
+        pub fn len(&self) -> usize { self.inner.len() }
+        pub fn is_empty(&self) -> bool { self.inner.is_empty() }
+        pub fn to_str(&self) -> Option<&str> { Some(self.inner.as_str()) }
+        pub fn to_string_lossy(&self) -> Cow<'_, str> { Cow::Borrowed(self.inner.as_str()) }
+    }
+    impl crate::ops::Deref for OsString {
+        type Target = OsStr;
+        fn deref(&self) -> &OsStr { self.as_os_str() }
+    }
+    impl crate::fmt::Debug for OsStr {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result { crate::fmt::Debug::fmt(&self.inner, f) }
+    }
+    impl crate::fmt::Debug for OsString {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result { crate::fmt::Debug::fmt(&self.inner, f) }
+    }
+    impl AsRef<OsStr> for OsStr { fn as_ref(&self) -> &OsStr { self } }
+    impl AsRef<OsStr> for OsString { fn as_ref(&self) -> &OsStr { self.as_os_str() } }
+    impl AsRef<OsStr> for str { fn as_ref(&self) -> &OsStr { crate::intrinsics::detached_ref(OsStr { inner: self.to_string() }) } }
+    impl AsRef<OsStr> for String { fn as_ref(&self) -> &OsStr { crate::intrinsics::detached_ref(OsStr { inner: self.clone() }) } }
+    impl From<String> for OsString { fn from(s: String) -> OsString { OsString { inner: s } } }
+    impl From<&str> for OsString { fn from(s: &str) -> OsString { OsString { inner: s.to_string() } } }
+    impl From<&OsStr> for OsString { fn from(s: &OsStr) -> OsString { s.to_os_string() } }
+    impl PartialEq<str> for OsStr { fn eq(&self, other: &str) -> bool { self.inner == other } }
+    impl PartialEq<OsStr> for str { fn eq(&self, other: &OsStr) -> bool { self == other.inner.as_str() } }
+    impl PartialEq<str> for OsString { fn eq(&self, other: &str) -> bool { self.inner == other } }
+    impl PartialEq<&str> for OsString { fn eq(&self, other: &&str) -> bool { self.inner == *other } }
+    impl PartialEq<OsString> for str { fn eq(&self, other: &OsString) -> bool { self == other.inner.as_str() } }
+    impl PartialEq<OsStr> for OsString { fn eq(&self, other: &OsStr) -> bool { self.inner == other.inner } }
+    impl PartialEq<OsString> for OsStr { fn eq(&self, other: &OsString) -> bool { self.inner == other.inner } }
+    impl crate::borrow::ToOwned for OsStr {
+        type Owned = OsString;
+        fn to_owned(&self) -> OsString { self.to_os_string() }
+        fn borrow_owned(owned: &OsString) -> &OsStr { owned.as_os_str() }
+    }
+    impl crate::borrow::Borrow<OsStr> for OsString { fn borrow(&self) -> &OsStr { self.as_os_str() } }
+}
+
+pub mod path {
+    use crate::borrow::Cow;
+    use crate::ffi::{OsStr, OsString};
+    use crate::fmt;
+
+    pub const MAIN_SEPARATOR: char = '/';
+    pub const MAIN_SEPARATOR_STR: &str = "/";
+
+    pub fn is_separator(c: char) -> bool { c == '/' }
+
+    pub struct Path { inner: String }
+    #[derive(Clone, Default)]
+    pub struct PathBuf { inner: String }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct PrefixComponent<'a> { raw: &'a OsStr }
+    impl<'a> PrefixComponent<'a> {
+        pub fn as_os_str(&self) -> &'a OsStr { self.raw }
+    }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum Component<'a> { Prefix(PrefixComponent<'a>), RootDir, CurDir, ParentDir, Normal(&'a OsStr) }
+    impl<'a> Component<'a> {
+        pub fn as_os_str(self) -> &'a OsStr {
+            match self {
+                Component::Prefix(prefix) => prefix.as_os_str(),
+                Component::RootDir => OsStr::new("/"),
+                Component::CurDir => OsStr::new("."),
+                Component::ParentDir => OsStr::new(".."),
+                Component::Normal(name) => name,
+            }
+        }
+    }
+    impl<'a> AsRef<OsStr> for Component<'a> { fn as_ref(&self) -> &OsStr { self.as_os_str() } }
+    impl<'a> AsRef<Path> for Component<'a> { fn as_ref(&self) -> &Path { Path::new(self.as_os_str()) } }
+
+    #[derive(Clone)]
+    pub struct Components<'a> { path: &'a Path, parts: Vec<(u8, usize, usize)>, front: usize, back: usize }
+    impl<'a> Components<'a> {
+        fn component(&self, index: usize) -> Component<'a> {
+            let (kind, start, end) = self.parts[index];
+            match kind {
+                0 => Component::RootDir,
+                1 => Component::CurDir,
+                2 => Component::ParentDir,
+                _ => Component::Normal(OsStr::new(&self.path.inner[start..end])),
+            }
+        }
+        pub fn as_path(&self) -> &'a Path {
+            if self.front >= self.back { return Path::new(""); }
+            Path::new(&self.path.inner[self.parts[self.front].1..self.parts[self.back - 1].2])
+        }
+    }
+    impl<'a> Iterator for Components<'a> {
+        type Item = Component<'a>;
+        fn next(&mut self) -> Option<Component<'a>> {
+            if self.front >= self.back { return None; }
+            self.front += 1;
+            Some(self.component(self.front - 1))
+        }
+    }
+    impl<'a> DoubleEndedIterator for Components<'a> {
+        fn next_back(&mut self) -> Option<Component<'a>> {
+            if self.front >= self.back { return None; }
+            self.back -= 1;
+            Some(self.component(self.back))
+        }
+    }
+    impl<'a> fmt::Debug for Components<'a> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            let items: Vec<Component<'a>> = self.clone().collect();
+            write!(f, "Components({:?})", items)
+        }
+    }
+    pub struct Iter<'a> { inner: Components<'a> }
+    impl<'a> Iterator for Iter<'a> {
+        type Item = &'a OsStr;
+        fn next(&mut self) -> Option<&'a OsStr> { self.inner.next().map(|c| c.as_os_str()) }
+    }
+    impl<'a> DoubleEndedIterator for Iter<'a> {
+        fn next_back(&mut self) -> Option<&'a OsStr> { self.inner.next_back().map(|c| c.as_os_str()) }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct StripPrefixError(());
+    impl fmt::Display for StripPrefixError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("prefix not found") }
+    }
+    impl crate::error::Error for StripPrefixError {}
+
+    pub struct Display<'a> { path: &'a Path }
+    impl<'a> fmt::Display for Display<'a> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(&self.path.inner, f) }
+    }
+    impl<'a> fmt::Debug for Display<'a> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Debug::fmt(&self.path.inner, f) }
+    }
+
+    impl Path {
+        pub fn new<S: AsRef<OsStr> + ?Sized>(s: &S) -> &Path {
+            crate::intrinsics::detached_ref(Path { inner: s.as_ref().inner_text().to_string() })
+        }
+        fn parts(&self) -> Vec<(u8, usize, usize)> {
+            let bytes = self.inner.as_bytes();
+            let mut parts = Vec::new();
+            if !bytes.is_empty() && bytes[0] == b'/' { parts.push((0, 0, 1)); }
+            let mut start = 0;
+            for index in 0..=bytes.len() {
+                if index < bytes.len() && bytes[index] != b'/' { continue; }
+                if index > start {
+                    let piece = &self.inner[start..index];
+                    if piece == ".." {
+                        parts.push((2, start, index));
+                    } else if piece != "." {
+                        parts.push((3, start, index));
+                    } else if start == 0 {
+                        parts.push((1, start, index));
+                    }
+                }
+                start = index + 1;
+            }
+            parts
+        }
+        pub fn components(&self) -> Components<'_> {
+            let parts = self.parts();
+            let count = parts.len();
+            Components { path: self, parts: parts, front: 0, back: count }
+        }
+        pub fn iter(&self) -> Iter<'_> { Iter { inner: self.components() } }
+        pub fn as_os_str(&self) -> &OsStr { OsStr::new(self.inner.as_str()) }
+        pub fn as_mut_os_str(&mut self) -> &OsStr { OsStr::new(self.inner.as_str()) }
+        pub fn to_str(&self) -> Option<&str> { Some(self.inner.as_str()) }
+        pub fn to_string_lossy(&self) -> Cow<'_, str> { Cow::Borrowed(self.inner.as_str()) }
+        pub fn to_path_buf(&self) -> PathBuf { PathBuf { inner: self.inner.clone() } }
+        pub fn display(&self) -> Display<'_> { Display { path: self } }
+        pub fn is_absolute(&self) -> bool { self.inner.starts_with('/') }
+        pub fn is_relative(&self) -> bool { !self.is_absolute() }
+        pub fn has_root(&self) -> bool { self.inner.starts_with('/') }
+        pub fn parent(&self) -> Option<&Path> {
+            let parts = self.parts();
+            match parts.last() {
+                Some(&(kind, _, _)) if kind != 0 => {
+                    let end = if parts.len() >= 2 { parts[parts.len() - 2].2 } else { 0 };
+                    Some(Path::new(&self.inner[..end]))
+                }
+                _ => None,
+            }
+        }
+        pub fn ancestors(&self) -> Ancestors<'_> { Ancestors { next: Some(self) } }
+        pub fn file_name(&self) -> Option<&OsStr> {
+            match self.parts().last() {
+                Some(&(3, start, end)) => Some(OsStr::new(&self.inner[start..end])),
+                _ => None,
+            }
+        }
+        fn split_file_at_dot(&self) -> (Option<&str>, Option<&str>) {
+            let name = match self.parts().last() {
+                Some(&(3, start, end)) => &self.inner[start..end],
+                _ => return (None, None),
+            };
+            match name.rfind('.') {
+                None | Some(0) => (Some(name), None),
+                Some(dot) => (Some(&name[..dot]), Some(&name[dot + 1..])),
+            }
+        }
+        pub fn file_stem(&self) -> Option<&OsStr> { self.split_file_at_dot().0.map(OsStr::new) }
+        pub fn extension(&self) -> Option<&OsStr> { self.split_file_at_dot().1.map(OsStr::new) }
+        pub fn file_prefix(&self) -> Option<&OsStr> {
+            self.file_name().map(|name| match name.inner_text()[1..].find('.') {
+                Some(dot) => OsStr::new(&name.inner_text()[..dot + 1]),
+                None => name,
+            })
+        }
+        pub fn join<P: AsRef<Path>>(&self, path: P) -> PathBuf {
+            let mut joined = self.to_path_buf();
+            joined.push(path);
+            joined
+        }
+        pub fn with_file_name<S: AsRef<OsStr>>(&self, file_name: S) -> PathBuf {
+            let mut path = self.to_path_buf();
+            path.set_file_name(file_name);
+            path
+        }
+        pub fn with_extension<S: AsRef<OsStr>>(&self, extension: S) -> PathBuf {
+            let mut path = self.to_path_buf();
+            path.set_extension(extension);
+            path
+        }
+        pub fn starts_with<P: AsRef<Path>>(&self, base: P) -> bool {
+            let mut mine = self.components();
+            for theirs in base.as_ref().components() {
+                if mine.next() != Some(theirs) { return false; }
+            }
+            true
+        }
+        pub fn ends_with<P: AsRef<Path>>(&self, child: P) -> bool {
+            let mut mine = self.components();
+            for theirs in child.as_ref().components().rev() {
+                if mine.next_back() != Some(theirs) { return false; }
+            }
+            true
+        }
+        pub fn strip_prefix<P: AsRef<Path>>(&self, base: P) -> Result<&Path, StripPrefixError> {
+            let mut mine = self.components();
+            for theirs in base.as_ref().components() {
+                if mine.next() != Some(theirs) { return Err(StripPrefixError(())); }
+            }
+            Ok(mine.as_path())
+        }
+        pub fn exists(&self) -> bool { crate::fs::metadata(self).is_ok() }
+        pub fn try_exists(&self) -> crate::io::Result<bool> { crate::fs::exists(self) }
+        pub fn is_file(&self) -> bool { crate::fs::metadata(self).map(|m| m.is_file()).unwrap_or(false) }
+        pub fn is_dir(&self) -> bool { crate::fs::metadata(self).map(|m| m.is_dir()).unwrap_or(false) }
+        pub fn is_symlink(&self) -> bool { crate::fs::symlink_metadata(self).map(|m| m.is_symlink()).unwrap_or(false) }
+        pub fn metadata(&self) -> crate::io::Result<crate::fs::Metadata> { crate::fs::metadata(self) }
+        pub fn symlink_metadata(&self) -> crate::io::Result<crate::fs::Metadata> { crate::fs::symlink_metadata(self) }
+        pub fn read_dir(&self) -> crate::io::Result<crate::fs::ReadDir> { crate::fs::read_dir(self) }
+        pub fn canonicalize(&self) -> crate::io::Result<PathBuf> { crate::fs::canonicalize(self) }
+        pub fn read_link(&self) -> crate::io::Result<PathBuf> { crate::fs::read_link(self) }
+    }
+    impl OsStr {
+        fn inner_text(&self) -> &str { self.to_str().unwrap() }
+    }
+
+    pub struct Ancestors<'a> { next: Option<&'a Path> }
+    impl<'a> Iterator for Ancestors<'a> {
+        type Item = &'a Path;
+        fn next(&mut self) -> Option<&'a Path> {
+            let next = self.next;
+            self.next = next.and_then(|path| path.parent());
+            next
+        }
+    }
+
+    impl PathBuf {
+        pub fn new() -> PathBuf { PathBuf { inner: String::new() } }
+        pub fn with_capacity(capacity: usize) -> PathBuf { PathBuf::new() }
+        pub fn as_path(&self) -> &Path { crate::intrinsics::detached_ref(Path { inner: self.inner.clone() }) }
+        pub fn push<P: AsRef<Path>>(&mut self, path: P) {
+            let path = path.as_ref();
+            if path.is_absolute() {
+                self.inner = path.inner.clone();
+                return;
+            }
+            if !self.inner.is_empty() && !self.inner.ends_with('/') { self.inner.push('/'); }
+            self.inner.push_str(&path.inner);
+        }
+        pub fn pop(&mut self) -> bool {
+            match self.as_path().parent().map(|parent| parent.inner.len()) {
+                Some(len) => { self.inner.truncate(len); true }
+                None => false,
+            }
+        }
+        pub fn set_file_name<S: AsRef<OsStr>>(&mut self, file_name: S) {
+            if self.as_path().file_name().is_some() { self.pop(); }
+            self.push(Path::new(file_name.as_ref()));
+        }
+        pub fn set_extension<S: AsRef<OsStr>>(&mut self, extension: S) -> bool {
+            let path = self.as_path();
+            let end = match (path.parts().last(), path.file_stem()) {
+                (Some(&(3, start, _)), Some(stem)) => start + stem.len(),
+                _ => return false,
+            };
+            self.inner.truncate(end);
+            let extension = extension.as_ref();
+            if !extension.is_empty() {
+                self.inner.push('.');
+                self.inner.push_str(extension.inner_text());
+            }
+            true
+        }
+        pub fn into_os_string(self) -> OsString { OsString::from(self.inner) }
+        pub fn as_mut_os_string(&mut self) -> &mut String { &mut self.inner }
+        pub fn clear(&mut self) { self.inner.clear() }
+    }
+    impl crate::ops::Deref for PathBuf {
+        type Target = Path;
+        fn deref(&self) -> &Path { self.as_path() }
+    }
+    impl fmt::Debug for Path {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Debug::fmt(&self.inner, f) }
+    }
+    impl fmt::Debug for PathBuf {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Debug::fmt(&self.inner, f) }
+    }
+    impl PartialEq for Path {
+        fn eq(&self, other: &Path) -> bool { self.components().eq(other.components()) }
+    }
+    impl Eq for Path {}
+    impl PartialOrd for Path {
+        fn partial_cmp(&self, other: &Path) -> Option<crate::cmp::Ordering> { Some(self.cmp(other)) }
+    }
+    impl Ord for Path {
+        fn cmp(&self, other: &Path) -> crate::cmp::Ordering { self.components().cmp(other.components()) }
+    }
+    impl crate::hash::Hash for Path {
+        fn hash<H: crate::hash::Hasher>(&self, state: &mut H) {
+            for component in self.components() { crate::hash::Hash::hash(&component, state); }
+        }
+    }
+    impl PartialEq for PathBuf {
+        fn eq(&self, other: &PathBuf) -> bool { self.as_path() == other.as_path() }
+    }
+    impl Eq for PathBuf {}
+    impl PartialOrd for PathBuf {
+        fn partial_cmp(&self, other: &PathBuf) -> Option<crate::cmp::Ordering> { Some(self.as_path().cmp(other.as_path())) }
+    }
+    impl Ord for PathBuf {
+        fn cmp(&self, other: &PathBuf) -> crate::cmp::Ordering { self.as_path().cmp(other.as_path()) }
+    }
+    impl crate::hash::Hash for PathBuf {
+        fn hash<H: crate::hash::Hasher>(&self, state: &mut H) { crate::hash::Hash::hash(self.as_path(), state) }
+    }
+    impl PartialEq<Path> for PathBuf { fn eq(&self, other: &Path) -> bool { self.as_path() == other } }
+    impl PartialEq<PathBuf> for Path { fn eq(&self, other: &PathBuf) -> bool { self == other.as_path() } }
+    impl<'a> PartialEq<&'a Path> for PathBuf { fn eq(&self, other: &&'a Path) -> bool { self.as_path() == *other } }
+    impl<'a> PartialEq<PathBuf> for &'a Path { fn eq(&self, other: &PathBuf) -> bool { *self == other.as_path() } }
+    impl AsRef<Path> for Path { fn as_ref(&self) -> &Path { self } }
+    impl AsRef<Path> for PathBuf { fn as_ref(&self) -> &Path { self.as_path() } }
+    impl AsRef<Path> for str { fn as_ref(&self) -> &Path { Path::new(self) } }
+    impl AsRef<Path> for String { fn as_ref(&self) -> &Path { Path::new(self) } }
+    impl AsRef<Path> for OsStr { fn as_ref(&self) -> &Path { Path::new(self) } }
+    impl AsRef<Path> for OsString { fn as_ref(&self) -> &Path { Path::new(self) } }
+    impl<'a> AsRef<Path> for Cow<'a, OsStr> { fn as_ref(&self) -> &Path { Path::new(&**self) } }
+    impl AsRef<OsStr> for Path { fn as_ref(&self) -> &OsStr { self.as_os_str() } }
+    impl AsRef<OsStr> for PathBuf { fn as_ref(&self) -> &OsStr { self.as_os_str() } }
+    impl From<&str> for PathBuf { fn from(s: &str) -> PathBuf { PathBuf { inner: s.to_string() } } }
+    impl From<String> for PathBuf { fn from(s: String) -> PathBuf { PathBuf { inner: s } } }
+    impl From<&String> for PathBuf { fn from(s: &String) -> PathBuf { PathBuf { inner: s.clone() } } }
+    impl From<&Path> for PathBuf { fn from(path: &Path) -> PathBuf { path.to_path_buf() } }
+    impl From<OsString> for PathBuf { fn from(s: OsString) -> PathBuf { PathBuf { inner: s.into_string().unwrap() } } }
+    impl From<&OsStr> for PathBuf { fn from(s: &OsStr) -> PathBuf { PathBuf { inner: s.inner_text().to_string() } } }
+    impl From<PathBuf> for OsString { fn from(path: PathBuf) -> OsString { path.into_os_string() } }
+    impl<P: AsRef<Path>> FromIterator<P> for PathBuf {
+        fn from_iter<I: IntoIterator<Item = P>>(iter: I) -> PathBuf {
+            let mut path = PathBuf::new();
+            for part in iter { path.push(part); }
+            path
+        }
+    }
+    impl<P: AsRef<Path>> Extend<P> for PathBuf {
+        fn extend<I: IntoIterator<Item = P>>(&mut self, iter: I) {
+            for part in iter { self.push(part); }
+        }
+    }
+    impl crate::borrow::ToOwned for Path {
+        type Owned = PathBuf;
+        fn to_owned(&self) -> PathBuf { self.to_path_buf() }
+        fn borrow_owned(owned: &PathBuf) -> &Path { owned.as_path() }
+    }
+    impl crate::borrow::Borrow<Path> for PathBuf { fn borrow(&self) -> &Path { self.as_path() } }
+    impl<'a> IntoIterator for &'a Path {
+        type Item = &'a OsStr;
+        type IntoIter = Iter<'a>;
+        fn into_iter(self) -> Iter<'a> { self.iter() }
+    }
+}
+
+pub mod fs {
+    use crate::io::{self, os_result, Read, Seek, SeekFrom, Write};
+    use crate::ffi::OsString;
+    use crate::path::{Path, PathBuf};
+
+    fn text<P: AsRef<Path>>(path: &P) -> String { path.as_ref().to_str().unwrap().to_string() }
+
+    pub struct File { fd: i32 }
+    impl File {
+        pub fn open<P: AsRef<Path>>(path: P) -> io::Result<File> { OpenOptions::new().read(true).open(path) }
+        pub fn create<P: AsRef<Path>>(path: P) -> io::Result<File> {
+            OpenOptions::new().write(true).create(true).truncate(true).open(path)
+        }
+        pub fn create_new<P: AsRef<Path>>(path: P) -> io::Result<File> {
+            OpenOptions::new().read(true).write(true).create_new(true).open(path)
+        }
+        pub fn options() -> OpenOptions { OpenOptions::new() }
+        pub fn metadata(&self) -> io::Result<Metadata> { os_result(crate::intrinsics::fs_stat("", false, self.fd)).map(Metadata::from_stat) }
+        pub fn set_len(&self, size: u64) -> io::Result<()> { os_result(crate::intrinsics::fs_set_len(self.fd, size)) }
+        pub fn sync_all(&self) -> io::Result<()> { os_result(crate::intrinsics::fs_sync(self.fd)) }
+        pub fn sync_data(&self) -> io::Result<()> { os_result(crate::intrinsics::fs_sync(self.fd)) }
+        pub fn try_clone(&self) -> io::Result<File> { os_result(crate::intrinsics::fs_dup(self.fd)).map(File::from_fd) }
+        pub fn set_permissions(&self, permissions: Permissions) -> io::Result<()> {
+            os_result(crate::intrinsics::fs_chmod("", self.fd, permissions.mode))
+        }
+        pub(crate) fn duplicate_fd(&self) -> i32 { os_result(crate::intrinsics::fs_dup(self.fd)).unwrap() }
+        fn from_fd(fd: i32) -> File {
+            crate::intrinsics::track_drops();
+            File { fd: fd }
+        }
+    }
+    impl Read for File {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { os_result(crate::intrinsics::fs_read(self.fd, buf)) }
+        fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> { os_result(crate::intrinsics::fs_read_all(self.fd, buf)) }
+    }
+    impl Read for &File {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { os_result(crate::intrinsics::fs_read(self.fd, buf)) }
+        fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> { os_result(crate::intrinsics::fs_read_all(self.fd, buf)) }
+    }
+    impl Write for File {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> { os_result(crate::intrinsics::fs_write(self.fd, buf)) }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    impl Write for &File {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> { os_result(crate::intrinsics::fs_write(self.fd, buf)) }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    impl Seek for File {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            let (offset, whence) = match pos {
+                SeekFrom::Start(n) => (n as i64, 0),
+                SeekFrom::Current(n) => (n, 1),
+                SeekFrom::End(n) => (n, 2),
+            };
+            os_result(crate::intrinsics::fs_seek(self.fd, offset, whence))
+        }
+    }
+    impl Drop for File {
+        fn drop(&mut self) { crate::intrinsics::fs_close(self.fd) }
+    }
+    impl crate::fmt::Debug for File {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            let (path, read, write) = crate::intrinsics::fs_describe(self.fd);
+            f.debug_struct("File").field("fd", &self.fd).field("path", &PathBuf::from(path))
+                .field("read", &read).field("write", &write).finish()
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct OpenOptions { read: bool, write: bool, append: bool, truncate: bool, create: bool, create_new: bool }
+    impl OpenOptions {
+        pub fn new() -> OpenOptions {
+            OpenOptions { read: false, write: false, append: false, truncate: false, create: false, create_new: false }
+        }
+        pub fn read(&mut self, read: bool) -> &mut OpenOptions { self.read = read; self }
+        pub fn write(&mut self, write: bool) -> &mut OpenOptions { self.write = write; self }
+        pub fn append(&mut self, append: bool) -> &mut OpenOptions { self.append = append; self }
+        pub fn truncate(&mut self, truncate: bool) -> &mut OpenOptions { self.truncate = truncate; self }
+        pub fn create(&mut self, create: bool) -> &mut OpenOptions { self.create = create; self }
+        pub fn create_new(&mut self, create_new: bool) -> &mut OpenOptions { self.create_new = create_new; self }
+        pub fn open<P: AsRef<Path>>(&self, path: P) -> io::Result<File> {
+            let writable = self.write || self.append;
+            let creates = self.truncate || self.create || self.create_new;
+            if (!writable && creates) || (self.append && self.truncate && !self.create_new) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "creating or truncating a file requires write or append access"));
+            }
+            if !self.read && !writable {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "must specify at least one of read, write, or append access"));
+            }
+            os_result(crate::intrinsics::fs_open(&text(&path), self.read, self.write, self.append, self.truncate,
+                                                 self.create, self.create_new)).map(File::from_fd)
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct FileType { kind: u8 }
+    impl FileType {
+        pub fn is_dir(&self) -> bool { self.kind == 1 }
+        pub fn is_file(&self) -> bool { self.kind == 0 }
+        pub fn is_symlink(&self) -> bool { self.kind == 2 }
+    }
+    impl crate::fmt::Debug for FileType {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            f.debug_struct("FileType").field("is_file", &self.is_file()).field("is_dir", &self.is_dir())
+                .field("is_symlink", &self.is_symlink()).finish_non_exhaustive()
+        }
+    }
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct Permissions { mode: u32 }
+    impl Permissions {
+        pub fn readonly(&self) -> bool { self.mode & 0o222 == 0 }
+        pub fn set_readonly(&mut self, readonly: bool) {
+            if readonly { self.mode &= !0o222; } else { self.mode |= 0o222; }
+        }
+        pub fn mode(&self) -> u32 { self.mode }
+        pub fn set_mode(&mut self, mode: u32) { self.mode = mode; }
+        pub fn from_mode(mode: u32) -> Permissions { Permissions { mode: mode } }
+    }
+    #[derive(Clone)]
+    pub struct Metadata { len: u64, kind: u8, mode: u32 }
+    impl Metadata {
+        fn from_stat(stat: (u64, u8, u32)) -> Metadata { Metadata { len: stat.0, kind: stat.1, mode: stat.2 } }
+        pub fn len(&self) -> u64 { self.len }
+        pub fn is_file(&self) -> bool { self.kind == 0 }
+        pub fn is_dir(&self) -> bool { self.kind == 1 }
+        pub fn is_symlink(&self) -> bool { self.kind == 2 }
+        pub fn file_type(&self) -> FileType { FileType { kind: self.kind } }
+        pub fn permissions(&self) -> Permissions { Permissions { mode: self.mode } }
+    }
+
+    pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
+        os_result(crate::intrinsics::fs_stat(&text(&path), true, -1)).map(Metadata::from_stat)
+    }
+    pub fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
+        os_result(crate::intrinsics::fs_stat(&text(&path), false, -1)).map(Metadata::from_stat)
+    }
+    pub fn exists<P: AsRef<Path>>(path: P) -> io::Result<bool> {
+        match metadata(path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+    pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
+        let mut file = File::open(path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+    pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {
+        let mut file = File::open(path)?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        Ok(text)
+    }
+    pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result<()> {
+        File::create(path)?.write_all(contents.as_ref())
+    }
+    pub fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
+        os_result(crate::intrinsics::fs_path_op("remove_file", &text(&path), "")).map(|_| ())
+    }
+    pub fn create_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
+        os_result(crate::intrinsics::fs_path_op("create_dir", &text(&path), "")).map(|_| ())
+    }
+    pub fn create_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
+        os_result(crate::intrinsics::fs_path_op("create_dir_all", &text(&path), "")).map(|_| ())
+    }
+    pub fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
+        os_result(crate::intrinsics::fs_path_op("remove_dir", &text(&path), "")).map(|_| ())
+    }
+    pub fn remove_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
+        os_result(crate::intrinsics::fs_path_op("remove_dir_all", &text(&path), "")).map(|_| ())
+    }
+    pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> {
+        os_result(crate::intrinsics::fs_path_op("rename", &text(&from), &text(&to))).map(|_| ())
+    }
+    pub fn copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<u64> {
+        if !from.as_ref().is_file() && from.as_ref().exists() {
+            return Err(io::message_error(io::ErrorKind::InvalidInput,
+                                         "the source path is neither a regular file nor a symlink to a regular file"));
+        }
+        os_result(crate::intrinsics::fs_path_op("copy", &text(&from), &text(&to)))
+    }
+    pub fn hard_link<P: AsRef<Path>, Q: AsRef<Path>>(original: P, link: Q) -> io::Result<()> {
+        os_result(crate::intrinsics::fs_path_op("hard_link", &text(&original), &text(&link))).map(|_| ())
+    }
+    pub fn canonicalize<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
+        os_result(crate::intrinsics::fs_path_text("canonicalize", &text(&path))).map(PathBuf::from)
+    }
+    pub fn read_link<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
+        os_result(crate::intrinsics::fs_path_text("read_link", &text(&path))).map(PathBuf::from)
+    }
+    pub fn set_permissions<P: AsRef<Path>>(path: P, permissions: Permissions) -> io::Result<()> {
+        os_result(crate::intrinsics::fs_chmod(&text(&path), -1, permissions.mode))
+    }
+    pub fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir> {
+        let names = os_result(crate::intrinsics::fs_read_dir(&text(&path)))?;
+        Ok(ReadDir { dir: path.as_ref().to_path_buf(), names: names, next: 0 })
+    }
+
+    pub struct ReadDir { dir: PathBuf, names: Vec<String>, next: usize }
+    impl Iterator for ReadDir {
+        type Item = io::Result<DirEntry>;
+        fn next(&mut self) -> Option<io::Result<DirEntry>> {
+            if self.next >= self.names.len() { return None; }
+            self.next += 1;
+            Some(Ok(DirEntry { dir: self.dir.clone(), name: self.names[self.next - 1].clone() }))
+        }
+    }
+    impl crate::fmt::Debug for ReadDir {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            f.debug_tuple("ReadDir").field(&self.dir).finish()
+        }
+    }
+    pub struct DirEntry { dir: PathBuf, name: String }
+    impl DirEntry {
+        pub fn path(&self) -> PathBuf { self.dir.join(&self.name) }
+        pub fn file_name(&self) -> OsString { OsString::from(self.name.clone()) }
+        pub fn metadata(&self) -> io::Result<Metadata> { symlink_metadata(self.path()) }
+        pub fn file_type(&self) -> io::Result<FileType> { self.metadata().map(|m| m.file_type()) }
+    }
+    impl crate::fmt::Debug for DirEntry {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            f.debug_tuple("DirEntry").field(&self.path()).finish()
+        }
+    }
+}
+
+pub mod net {
+    use crate::fmt;
+    use crate::io::{self, Read, Write};
+    use crate::str::FromStr;
+
+    // Sockets are Python sockets the interpreter keeps by handle; a negative result sets the last OS error.
+    fn net_listen(host: &str, port: u16) -> isize;
+    fn net_connect(host: &str, port: u16) -> isize;
+    fn net_udp_bind(host: &str, port: u16) -> isize;
+    fn net_accept(handle: usize) -> isize;
+    fn net_read(handle: usize, buf: &mut [u8]) -> isize;
+    fn net_write(handle: usize, data: &[u8]) -> isize;
+    fn net_send_to(handle: usize, data: &[u8], host: &str, port: u16) -> isize;
+    fn net_recv_from(handle: usize, buf: &mut [u8], from: &mut String) -> isize;
+    fn net_address(handle: usize, peer: bool, out: &mut String) -> isize;
+    fn net_shutdown(handle: usize, how: u8) -> isize;
+    fn net_clone(handle: usize) -> isize;
+    fn net_close(handle: usize);
+    fn net_resolve(host: &str) -> Vec<String>;
+    fn net_parse_ipv4(text: &str) -> Option<[u8; 4]>;
+    fn net_parse_ipv6(text: &str) -> Option<[u16; 8]>;
+
+    fn checked(result: isize) -> io::Result<usize> {
+        if result < 0 { Err(io::Error::last_os_error()) } else { Ok(result as usize) }
+    }
+    fn address_of(handle: usize, peer: bool) -> io::Result<SocketAddr> {
+        let mut text = String::new();
+        checked(net_address(handle, peer, &mut text))?;
+        Ok(text.parse().unwrap())
+    }
+    fn first_address<A: ToSocketAddrs>(addr: A) -> io::Result<SocketAddr> {
+        match addr.to_socket_addrs()?.next() {
+            Some(address) => Ok(address),
+            None => Err(io::Error::new(io::ErrorKind::InvalidInput, "could not resolve to any addresses")),
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum AddrKind { Ip, Ipv4, Ipv6, Socket, SocketV4, SocketV6 }
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AddrParseError(AddrKind);
+    impl fmt::Display for AddrParseError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str(match self.0 {
+                AddrKind::Ip => "invalid IP address syntax",
+                AddrKind::Ipv4 => "invalid IPv4 address syntax",
+                AddrKind::Ipv6 => "invalid IPv6 address syntax",
+                AddrKind::Socket => "invalid socket address syntax",
+                AddrKind::SocketV4 => "invalid IPv4 socket address syntax",
+                AddrKind::SocketV6 => "invalid IPv6 socket address syntax",
+            })
+        }
+    }
+    impl crate::error::Error for AddrParseError {}
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub struct Ipv4Addr { octets: [u8; 4] }
+    impl Ipv4Addr {
+        pub const LOCALHOST: Ipv4Addr = Ipv4Addr { octets: [127, 0, 0, 1] };
+        pub const UNSPECIFIED: Ipv4Addr = Ipv4Addr { octets: [0, 0, 0, 0] };
+        pub const BROADCAST: Ipv4Addr = Ipv4Addr { octets: [255, 255, 255, 255] };
+        pub const fn new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr { Ipv4Addr { octets: [a, b, c, d] } }
+        pub fn octets(&self) -> [u8; 4] { self.octets }
+        pub fn to_bits(self) -> u32 { u32::from_be_bytes(self.octets) }
+        pub fn from_bits(bits: u32) -> Ipv4Addr { Ipv4Addr { octets: bits.to_be_bytes() } }
+        pub fn is_unspecified(&self) -> bool { self.octets == [0, 0, 0, 0] }
+        pub fn is_loopback(&self) -> bool { self.octets[0] == 127 }
+        pub fn is_private(&self) -> bool {
+            match self.octets {
+                [10, ..] => true,
+                [172, b, ..] => b >= 16 && b <= 31,
+                [192, 168, ..] => true,
+                _ => false,
+            }
+        }
+        pub fn is_link_local(&self) -> bool { self.octets[0] == 169 && self.octets[1] == 254 }
+        pub fn is_multicast(&self) -> bool { self.octets[0] >= 224 && self.octets[0] <= 239 }
+        pub fn is_broadcast(&self) -> bool { self.octets == [255, 255, 255, 255] }
+        pub fn is_documentation(&self) -> bool {
+            match self.octets {
+                [192, 0, 2, _] | [198, 51, 100, _] | [203, 0, 113, _] => true,
+                _ => false,
+            }
+        }
+        pub fn to_ipv6_mapped(&self) -> Ipv6Addr {
+            let [a, b, c, d] = self.octets;
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, ((a as u16) << 8) | b as u16, ((c as u16) << 8) | d as u16)
+        }
+    }
+    impl fmt::Display for Ipv4Addr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            let text = format!("{}.{}.{}.{}", self.octets[0], self.octets[1], self.octets[2], self.octets[3]);
+            f.pad(&text)
+        }
+    }
+    impl fmt::Debug for Ipv4Addr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(self, f) }
+    }
+    impl FromStr for Ipv4Addr {
+        type Err = AddrParseError;
+        fn from_str(s: &str) -> Result<Ipv4Addr, AddrParseError> {
+            match net_parse_ipv4(s) { Some(octets) => Ok(Ipv4Addr { octets: octets }), None => Err(AddrParseError(AddrKind::Ipv4)) }
+        }
+    }
+    impl From<[u8; 4]> for Ipv4Addr {
+        fn from(octets: [u8; 4]) -> Ipv4Addr { Ipv4Addr { octets: octets } }
+    }
+    impl From<u32> for Ipv4Addr {
+        fn from(bits: u32) -> Ipv4Addr { Ipv4Addr::from_bits(bits) }
+    }
+    impl From<Ipv4Addr> for u32 {
+        fn from(ip: Ipv4Addr) -> u32 { ip.to_bits() }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub struct Ipv6Addr { segments: [u16; 8] }
+    impl Ipv6Addr {
+        pub const LOCALHOST: Ipv6Addr = Ipv6Addr { segments: [0, 0, 0, 0, 0, 0, 0, 1] };
+        pub const UNSPECIFIED: Ipv6Addr = Ipv6Addr { segments: [0, 0, 0, 0, 0, 0, 0, 0] };
+        pub const fn new(a: u16, b: u16, c: u16, d: u16, e: u16, f: u16, g: u16, h: u16) -> Ipv6Addr {
+            Ipv6Addr { segments: [a, b, c, d, e, f, g, h] }
+        }
+        pub fn segments(&self) -> [u16; 8] { self.segments }
+        pub fn octets(&self) -> [u8; 16] {
+            let mut octets = [0u8; 16];
+            for index in 0..8 {
+                octets[index * 2] = (self.segments[index] >> 8) as u8;
+                octets[index * 2 + 1] = self.segments[index] as u8;
+            }
+            octets
+        }
+        pub fn is_unspecified(&self) -> bool { self.segments == [0; 8] }
+        pub fn is_loopback(&self) -> bool { self.segments == [0, 0, 0, 0, 0, 0, 0, 1] }
+        pub fn is_multicast(&self) -> bool { (self.segments[0] & 0xff00) == 0xff00 }
+        pub fn to_ipv4_mapped(&self) -> Option<Ipv4Addr> {
+            let s = self.segments;
+            if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff {
+                Some(Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8))
+            } else {
+                None
+            }
+        }
+    }
+    impl fmt::Display for Ipv6Addr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            if let Some(v4) = self.to_ipv4_mapped() {
+                return f.pad(&format!("::ffff:{}", v4));
+            }
+            let s = self.segments;
+            let mut best_start = 8;
+            let mut best_len = 0;
+            let mut index = 0;
+            while index < 8 {
+                if s[index] == 0 {
+                    let start = index;
+                    while index < 8 && s[index] == 0 {
+                        index += 1;
+                    }
+                    if index - start > best_len {
+                        best_start = start;
+                        best_len = index - start;
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+            let join = |parts: &[u16]| parts.iter().map(|part| format!("{:x}", part)).collect::<Vec<String>>().join(":");
+            let text = if best_len < 2 {
+                join(&s)
+            } else {
+                format!("{}::{}", join(&s[..best_start]), join(&s[best_start + best_len..]))
+            };
+            f.pad(&text)
+        }
+    }
+    impl fmt::Debug for Ipv6Addr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(self, f) }
+    }
+    impl FromStr for Ipv6Addr {
+        type Err = AddrParseError;
+        fn from_str(s: &str) -> Result<Ipv6Addr, AddrParseError> {
+            match net_parse_ipv6(s) { Some(segments) => Ok(Ipv6Addr { segments: segments }), None => Err(AddrParseError(AddrKind::Ipv6)) }
+        }
+    }
+    impl From<[u16; 8]> for Ipv6Addr {
+        fn from(segments: [u16; 8]) -> Ipv6Addr { Ipv6Addr { segments: segments } }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub enum IpAddr { V4(Ipv4Addr), V6(Ipv6Addr) }
+    impl IpAddr {
+        pub fn is_ipv4(&self) -> bool { match self { IpAddr::V4(_) => true, IpAddr::V6(_) => false } }
+        pub fn is_ipv6(&self) -> bool { !self.is_ipv4() }
+        pub fn is_loopback(&self) -> bool { match self { IpAddr::V4(ip) => ip.is_loopback(), IpAddr::V6(ip) => ip.is_loopback() } }
+        pub fn is_unspecified(&self) -> bool {
+            match self { IpAddr::V4(ip) => ip.is_unspecified(), IpAddr::V6(ip) => ip.is_unspecified() }
+        }
+        pub fn is_multicast(&self) -> bool { match self { IpAddr::V4(ip) => ip.is_multicast(), IpAddr::V6(ip) => ip.is_multicast() } }
+    }
+    impl fmt::Display for IpAddr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            match self { IpAddr::V4(ip) => fmt::Display::fmt(ip, f), IpAddr::V6(ip) => fmt::Display::fmt(ip, f) }
+        }
+    }
+    impl fmt::Debug for IpAddr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(self, f) }
+    }
+    impl FromStr for IpAddr {
+        type Err = AddrParseError;
+        fn from_str(s: &str) -> Result<IpAddr, AddrParseError> {
+            if let Some(octets) = net_parse_ipv4(s) {
+                return Ok(IpAddr::V4(Ipv4Addr { octets: octets }));
+            }
+            match net_parse_ipv6(s) { Some(segments) => Ok(IpAddr::V6(Ipv6Addr { segments: segments })), None => Err(AddrParseError(AddrKind::Ip)) }
+        }
+    }
+    impl From<Ipv4Addr> for IpAddr {
+        fn from(ip: Ipv4Addr) -> IpAddr { IpAddr::V4(ip) }
+    }
+    impl From<Ipv6Addr> for IpAddr {
+        fn from(ip: Ipv6Addr) -> IpAddr { IpAddr::V6(ip) }
+    }
+    impl From<[u8; 4]> for IpAddr {
+        fn from(octets: [u8; 4]) -> IpAddr { IpAddr::V4(Ipv4Addr { octets: octets }) }
+    }
+    impl From<[u16; 8]> for IpAddr {
+        fn from(segments: [u16; 8]) -> IpAddr { IpAddr::V6(Ipv6Addr { segments: segments }) }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub struct SocketAddrV4 { ip: Ipv4Addr, port: u16 }
+    impl SocketAddrV4 {
+        pub const fn new(ip: Ipv4Addr, port: u16) -> SocketAddrV4 { SocketAddrV4 { ip: ip, port: port } }
+        pub fn ip(&self) -> &Ipv4Addr { &self.ip }
+        pub fn port(&self) -> u16 { self.port }
+        pub fn set_ip(&mut self, ip: Ipv4Addr) { self.ip = ip }
+        pub fn set_port(&mut self, port: u16) { self.port = port }
+    }
+    impl fmt::Display for SocketAddrV4 {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.pad(&format!("{}:{}", self.ip, self.port)) }
+    }
+    impl fmt::Debug for SocketAddrV4 {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(self, f) }
+    }
+    impl FromStr for SocketAddrV4 {
+        type Err = AddrParseError;
+        fn from_str(s: &str) -> Result<SocketAddrV4, AddrParseError> {
+            match s.parse::<SocketAddr>() {
+                Ok(SocketAddr::V4(address)) => Ok(address),
+                _ => Err(AddrParseError(AddrKind::SocketV4)),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub struct SocketAddrV6 { ip: Ipv6Addr, port: u16, flowinfo: u32, scope_id: u32 }
+    impl SocketAddrV6 {
+        pub const fn new(ip: Ipv6Addr, port: u16, flowinfo: u32, scope_id: u32) -> SocketAddrV6 {
+            SocketAddrV6 { ip: ip, port: port, flowinfo: flowinfo, scope_id: scope_id }
+        }
+        pub fn ip(&self) -> &Ipv6Addr { &self.ip }
+        pub fn port(&self) -> u16 { self.port }
+        pub fn flowinfo(&self) -> u32 { self.flowinfo }
+        pub fn scope_id(&self) -> u32 { self.scope_id }
+        pub fn set_ip(&mut self, ip: Ipv6Addr) { self.ip = ip }
+        pub fn set_port(&mut self, port: u16) { self.port = port }
+    }
+    impl fmt::Display for SocketAddrV6 {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            if self.scope_id == 0 {
+                f.pad(&format!("[{}]:{}", self.ip, self.port))
+            } else {
+                f.pad(&format!("[{}%{}]:{}", self.ip, self.scope_id, self.port))
+            }
+        }
+    }
+    impl fmt::Debug for SocketAddrV6 {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(self, f) }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub enum SocketAddr { V4(SocketAddrV4), V6(SocketAddrV6) }
+    impl SocketAddr {
+        pub fn new(ip: IpAddr, port: u16) -> SocketAddr {
+            match ip {
+                IpAddr::V4(ip) => SocketAddr::V4(SocketAddrV4::new(ip, port)),
+                IpAddr::V6(ip) => SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0)),
+            }
+        }
+        pub fn ip(&self) -> IpAddr {
+            match self { SocketAddr::V4(address) => IpAddr::V4(address.ip), SocketAddr::V6(address) => IpAddr::V6(address.ip) }
+        }
+        pub fn port(&self) -> u16 { match self { SocketAddr::V4(address) => address.port, SocketAddr::V6(address) => address.port } }
+        pub fn set_port(&mut self, port: u16) {
+            match self { SocketAddr::V4(address) => address.port = port, SocketAddr::V6(address) => address.port = port }
+        }
+        pub fn set_ip(&mut self, ip: IpAddr) { *self = SocketAddr::new(ip, self.port()) }
+        pub fn is_ipv4(&self) -> bool { match self { SocketAddr::V4(_) => true, SocketAddr::V6(_) => false } }
+        pub fn is_ipv6(&self) -> bool { !self.is_ipv4() }
+    }
+    impl fmt::Display for SocketAddr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            match self { SocketAddr::V4(address) => fmt::Display::fmt(address, f), SocketAddr::V6(address) => fmt::Display::fmt(address, f) }
+        }
+    }
+    impl fmt::Debug for SocketAddr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(self, f) }
+    }
+    impl FromStr for SocketAddr {
+        type Err = AddrParseError;
+        fn from_str(s: &str) -> Result<SocketAddr, AddrParseError> {
+            let error = AddrParseError(AddrKind::Socket);
+            if let Some(rest) = s.strip_prefix('[') {
+                let (ip, port) = match rest.split_once("]:") { Some(parts) => parts, None => return Err(error) };
+                let segments = match net_parse_ipv6(ip) { Some(segments) => segments, None => return Err(error) };
+                let port = match port.parse::<u16>() { Ok(port) => port, Err(_) => return Err(error) };
+                return Ok(SocketAddr::V6(SocketAddrV6::new(Ipv6Addr { segments: segments }, port, 0, 0)));
+            }
+            let (ip, port) = match s.rsplit_once(':') { Some(parts) => parts, None => return Err(error) };
+            let octets = match net_parse_ipv4(ip) { Some(octets) => octets, None => return Err(error) };
+            match port.parse::<u16>() {
+                Ok(port) => Ok(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr { octets: octets }, port))),
+                Err(_) => Err(error),
+            }
+        }
+    }
+    impl From<SocketAddrV4> for SocketAddr {
+        fn from(address: SocketAddrV4) -> SocketAddr { SocketAddr::V4(address) }
+    }
+    impl From<SocketAddrV6> for SocketAddr {
+        fn from(address: SocketAddrV6) -> SocketAddr { SocketAddr::V6(address) }
+    }
+    impl<I: Into<IpAddr>> From<(I, u16)> for SocketAddr {
+        fn from(pair: (I, u16)) -> SocketAddr { SocketAddr::new(pair.0.into(), pair.1) }
+    }
+
+    // Every implementation yields a vector iterator, so the trait names it instead of an Iter type.
+    pub trait ToSocketAddrs {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>>;
+    }
+    fn resolve(host: &str, port: u16) -> io::Result<crate::vec::IntoIter<SocketAddr>> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, port)].into_iter());
+        }
+        let found: Vec<SocketAddr> = net_resolve(host).iter().map(|ip| SocketAddr::new(ip.parse().unwrap(), port)).collect();
+        if found.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::Other, "failed to lookup address information: Name or service not known"));
+        }
+        Ok(found.into_iter())
+    }
+    impl ToSocketAddrs for SocketAddr {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { Ok(vec![*self].into_iter()) }
+    }
+    impl ToSocketAddrs for SocketAddrV4 {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { Ok(vec![SocketAddr::V4(*self)].into_iter()) }
+    }
+    impl ToSocketAddrs for str {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> {
+            if let Ok(address) = self.parse::<SocketAddr>() {
+                return Ok(vec![address].into_iter());
+            }
+            match self.rsplit_once(':') {
+                Some((host, port)) => match port.parse::<u16>() {
+                    Ok(port) => resolve(host, port),
+                    Err(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid port value")),
+                },
+                None => Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid socket address")),
+            }
+        }
+    }
+    impl ToSocketAddrs for &str {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { (**self).to_socket_addrs() }
+    }
+    impl ToSocketAddrs for String {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { self.as_str().to_socket_addrs() }
+    }
+    impl ToSocketAddrs for (&str, u16) {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { resolve(self.0, self.1) }
+    }
+    impl ToSocketAddrs for (String, u16) {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { resolve(&self.0, self.1) }
+    }
+    impl ToSocketAddrs for (IpAddr, u16) {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { Ok(vec![SocketAddr::new(self.0, self.1)].into_iter()) }
+    }
+    impl ToSocketAddrs for (Ipv4Addr, u16) {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> {
+            Ok(vec![SocketAddr::new(IpAddr::V4(self.0), self.1)].into_iter())
+        }
+    }
+    impl<T: ToSocketAddrs + ?Sized> ToSocketAddrs for &T {
+        fn to_socket_addrs(&self) -> io::Result<crate::vec::IntoIter<SocketAddr>> { (**self).to_socket_addrs() }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Shutdown { Read, Write, Both }
+
+    #[derive(Debug)]
+    pub struct TcpListener { handle: usize }
+    impl TcpListener {
+        pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListener> {
+            let address = first_address(addr)?;
+            crate::intrinsics::track_drops();
+            Ok(TcpListener { handle: checked(net_listen(&address.ip().to_string(), address.port()))? })
+        }
+        pub fn local_addr(&self) -> io::Result<SocketAddr> { address_of(self.handle, false) }
+        pub fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
+            let stream = TcpStream { handle: checked(net_accept(self.handle))? };
+            let peer = stream.peer_addr()?;
+            Ok((stream, peer))
+        }
+        pub fn incoming(&self) -> Incoming<'_> { Incoming { listener: self } }
+        pub fn try_clone(&self) -> io::Result<TcpListener> { Ok(TcpListener { handle: checked(net_clone(self.handle))? }) }
+        pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> { Ok(()) }
+    }
+    impl Drop for TcpListener {
+        fn drop(&mut self) { net_close(self.handle) }
+    }
+    pub struct Incoming<'a> { listener: &'a TcpListener }
+    impl<'a> Iterator for Incoming<'a> {
+        type Item = io::Result<TcpStream>;
+        fn next(&mut self) -> Option<io::Result<TcpStream>> { Some(self.listener.accept().map(|pair| pair.0)) }
+    }
+
+    #[derive(Debug)]
+    pub struct TcpStream { handle: usize }
+    impl TcpStream {
+        pub fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<TcpStream> {
+            let address = first_address(addr)?;
+            crate::intrinsics::track_drops();
+            Ok(TcpStream { handle: checked(net_connect(&address.ip().to_string(), address.port()))? })
+        }
+        pub fn peer_addr(&self) -> io::Result<SocketAddr> { address_of(self.handle, true) }
+        pub fn local_addr(&self) -> io::Result<SocketAddr> { address_of(self.handle, false) }
+        pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+            let code = match how { Shutdown::Read => 0, Shutdown::Write => 1, Shutdown::Both => 2 };
+            checked(net_shutdown(self.handle, code))?;
+            Ok(())
+        }
+        pub fn try_clone(&self) -> io::Result<TcpStream> { Ok(TcpStream { handle: checked(net_clone(self.handle))? }) }
+        pub fn set_nodelay(&self, nodelay: bool) -> io::Result<()> { Ok(()) }
+        pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> { Ok(()) }
+    }
+    impl Drop for TcpStream {
+        fn drop(&mut self) { net_close(self.handle) }
+    }
+    impl Read for TcpStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { checked(net_read(self.handle, buf)) }
+        fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
+            let mut bytes = Vec::new();
+            let count = self.read_to_end(&mut bytes)?;
+            match String::from_utf8(bytes) {
+                Ok(text) => {
+                    buf.push_str(&text);
+                    Ok(count)
+                }
+                Err(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "stream did not contain valid UTF-8")),
+            }
+        }
+    }
+    impl Write for TcpStream {
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> { checked(net_write(self.handle, data)) }
+        fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+            let mut sent = 0;
+            while sent < data.len() {
+                sent += checked(net_write(self.handle, &data[sent..]))?;
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct UdpSocket { handle: usize }
+    impl UdpSocket {
+        pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<UdpSocket> {
+            let address = first_address(addr)?;
+            crate::intrinsics::track_drops();
+            Ok(UdpSocket { handle: checked(net_udp_bind(&address.ip().to_string(), address.port()))? })
+        }
+        pub fn local_addr(&self) -> io::Result<SocketAddr> { address_of(self.handle, false) }
+        pub fn peer_addr(&self) -> io::Result<SocketAddr> { address_of(self.handle, true) }
+        pub fn send_to<A: ToSocketAddrs>(&self, buf: &[u8], addr: A) -> io::Result<usize> {
+            let address = first_address(addr)?;
+            checked(net_send_to(self.handle, buf, &address.ip().to_string(), address.port()))
+        }
+        pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            let mut from = String::new();
+            let count = checked(net_recv_from(self.handle, buf, &mut from))?;
+            Ok((count, from.parse().unwrap()))
+        }
+        pub fn try_clone(&self) -> io::Result<UdpSocket> { Ok(UdpSocket { handle: checked(net_clone(self.handle))? }) }
+    }
+    impl Drop for UdpSocket {
+        fn drop(&mut self) { net_close(self.handle) }
     }
 }
 
 pub mod env {
-    pub fn args() -> crate::iter::Lazy<String> { crate::intrinsics::env_args() }
+    use crate::ffi::{OsStr, OsString};
+    use crate::iter::Lazy;
+    use crate::path::{Path, PathBuf};
+
+    pub type Args = Lazy<String>;
+    pub type ArgsOs = Lazy<OsString>;
+    pub type Vars = Lazy<(String, String)>;
+    pub type VarsOs = Lazy<(OsString, OsString)>;
+
+    pub fn args() -> Args { crate::intrinsics::env_args() }
+    pub fn args_os() -> ArgsOs {
+        let items: Vec<OsString> = args().map(OsString::from).collect();
+        items.into_iter()
+    }
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum VarError { NotPresent, NotUnicode(String) }
+    pub enum VarError { NotPresent, NotUnicode(OsString) }
     impl crate::fmt::Display for VarError {
-        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result { write!(f, "environment variable not found") }
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            match self {
+                VarError::NotPresent => write!(f, "environment variable not found"),
+                VarError::NotUnicode(value) => write!(f, "environment variable was not valid unicode: {:?}", value),
+            }
+        }
     }
-    pub fn var(key: &str) -> Result<String, VarError> {
-        match crate::intrinsics::env_var(key) { Some(value) => Ok(value), None => Err(VarError::NotPresent) }
+    impl crate::error::Error for VarError {}
+    pub fn var<K: AsRef<OsStr>>(key: K) -> Result<String, VarError> {
+        match crate::intrinsics::env_var(key.as_ref().to_str().unwrap()) { Some(value) => Ok(value), None => Err(VarError::NotPresent) }
     }
+    pub fn var_os<K: AsRef<OsStr>>(key: K) -> Option<OsString> {
+        crate::intrinsics::env_var(key.as_ref().to_str().unwrap()).map(OsString::from)
+    }
+    pub fn vars() -> Vars { crate::intrinsics::env_vars().into_iter() }
+    pub fn vars_os() -> VarsOs {
+        let items: Vec<(OsString, OsString)> = vars().map(|(key, value)| (OsString::from(key), OsString::from(value))).collect();
+        items.into_iter()
+    }
+    pub fn set_var<K: AsRef<OsStr>, V: AsRef<OsStr>>(key: K, value: V) {
+        crate::intrinsics::env_set_var(key.as_ref().to_str().unwrap(), Some(value.as_ref().to_str().unwrap()))
+    }
+    pub fn remove_var<K: AsRef<OsStr>>(key: K) { crate::intrinsics::env_set_var(key.as_ref().to_str().unwrap(), None) }
+    pub fn current_dir() -> crate::io::Result<PathBuf> {
+        crate::io::os_result(crate::intrinsics::fs_path_text("current_dir", "")).map(PathBuf::from)
+    }
+    pub fn set_current_dir<P: AsRef<Path>>(path: P) -> crate::io::Result<()> {
+        crate::io::os_result(crate::intrinsics::fs_path_op("set_current_dir", path.as_ref().to_str().unwrap(), "")).map(|_| ())
+    }
+    pub fn temp_dir() -> PathBuf { var_os("TMPDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp")) }
+    pub fn home_dir() -> Option<PathBuf> { var_os("HOME").map(PathBuf::from) }
 }
 
-// exit, ExitCode and Termination are built in; the module exists so `use std::process;` resolves.
-pub mod process {}
+// exit, ExitCode and Termination are built in; the rest of std::process is written here.
+pub mod process {
+    use crate::ffi::{OsStr, OsString};
+    use crate::fmt;
+    use crate::io::{self, os_result, Read, Write};
+    use crate::iter::Lazy;
+    use crate::path::Path;
+
+    pub struct Stdio { mode: u8, fd: i32 }
+    impl Stdio {
+        pub fn inherit() -> Stdio { Stdio { mode: 0, fd: -1 } }
+        pub fn piped() -> Stdio { Stdio { mode: 1, fd: -1 } }
+        pub fn null() -> Stdio { Stdio { mode: 2, fd: -1 } }
+    }
+    impl fmt::Debug for Stdio {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.debug_struct("Stdio").finish_non_exhaustive() }
+    }
+    impl From<crate::fs::File> for Stdio {
+        fn from(file: crate::fs::File) -> Stdio { Stdio { mode: 3, fd: file.duplicate_fd() } }
+    }
+    impl From<ChildStdout> for Stdio {
+        fn from(stdout: ChildStdout) -> Stdio { Stdio { mode: 3, fd: os_result(crate::intrinsics::fs_dup(stdout.fd)).unwrap() } }
+    }
+    impl From<ChildStderr> for Stdio {
+        fn from(stderr: ChildStderr) -> Stdio { Stdio { mode: 3, fd: os_result(crate::intrinsics::fs_dup(stderr.fd)).unwrap() } }
+    }
+    impl From<ChildStdin> for Stdio {
+        fn from(stdin: ChildStdin) -> Stdio { Stdio { mode: 3, fd: os_result(crate::intrinsics::fs_dup(stdin.fd)).unwrap() } }
+    }
+
+    pub struct Command {
+        program: String,
+        args: Vec<String>,
+        envs: Vec<(String, Option<String>)>,
+        clear: bool,
+        dir: Option<String>,
+        stdin: Option<Stdio>,
+        stdout: Option<Stdio>,
+        stderr: Option<Stdio>,
+    }
+    impl Command {
+        pub fn new<S: AsRef<OsStr>>(program: S) -> Command {
+            let program = program.as_ref().to_str().unwrap().to_string();
+            Command { program: program.clone(), args: vec![program], envs: Vec::new(), clear: false, dir: None,
+                      stdin: None, stdout: None, stderr: None }
+        }
+        pub fn arg<S: AsRef<OsStr>>(&mut self, arg: S) -> &mut Command {
+            self.args.push(arg.as_ref().to_str().unwrap().to_string());
+            self
+        }
+        pub fn args<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(&mut self, args: I) -> &mut Command {
+            for arg in args { self.arg(arg); }
+            self
+        }
+        fn set_env(&mut self, key: String, value: Option<String>) {
+            match self.envs.binary_search_by(|(name, _)| name.as_str().cmp(key.as_str())) {
+                Ok(index) => self.envs[index].1 = value,
+                Err(index) => self.envs.insert(index, (key, value)),
+            }
+        }
+        pub fn env<K: AsRef<OsStr>, V: AsRef<OsStr>>(&mut self, key: K, value: V) -> &mut Command {
+            self.set_env(key.as_ref().to_str().unwrap().to_string(), Some(value.as_ref().to_str().unwrap().to_string()));
+            self
+        }
+        pub fn envs<I: IntoIterator<Item = (K, V)>, K: AsRef<OsStr>, V: AsRef<OsStr>>(&mut self, vars: I) -> &mut Command {
+            for (key, value) in vars { self.env(key, value); }
+            self
+        }
+        pub fn env_remove<K: AsRef<OsStr>>(&mut self, key: K) -> &mut Command {
+            self.set_env(key.as_ref().to_str().unwrap().to_string(), None);
+            self
+        }
+        pub fn env_clear(&mut self) -> &mut Command {
+            self.envs.clear();
+            self.clear = true;
+            self
+        }
+        pub fn current_dir<P: AsRef<Path>>(&mut self, dir: P) -> &mut Command {
+            self.dir = Some(dir.as_ref().to_str().unwrap().to_string());
+            self
+        }
+        pub fn stdin<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Command { self.stdin = Some(cfg.into()); self }
+        pub fn stdout<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Command { self.stdout = Some(cfg.into()); self }
+        pub fn stderr<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Command { self.stderr = Some(cfg.into()); self }
+        pub fn get_program(&self) -> &OsStr { OsStr::new(self.program.as_str()) }
+        pub fn get_args(&self) -> Lazy<&OsStr> {
+            let args: Vec<&OsStr> = self.args[1..].iter().map(|arg| OsStr::new(arg.as_str())).collect();
+            args.into_iter()
+        }
+        pub fn get_envs(&self) -> Lazy<(&OsStr, Option<&OsStr>)> {
+            let envs: Vec<(&OsStr, Option<&OsStr>)> = self.envs.iter()
+                .map(|(key, value)| (OsStr::new(key.as_str()), value.as_ref().map(|value| OsStr::new(value.as_str())))).collect();
+            envs.into_iter()
+        }
+        pub fn get_current_dir(&self) -> Option<&Path> { self.dir.as_ref().map(|dir| Path::new(dir.as_str())) }
+        fn launch(&mut self, default_in: u8, default_out: u8) -> io::Result<Child> {
+            let modes = [&self.stdin, &self.stdout, &self.stderr].map(|stdio| match stdio {
+                Some(stdio) => (stdio.mode, stdio.fd),
+                None => (0, -1),
+            });
+            let stdin = if self.stdin.is_none() { (default_in, -1) } else { modes[0] };
+            let stdout = if self.stdout.is_none() { (default_out, -1) } else { modes[1] };
+            let stderr = if self.stderr.is_none() { (default_out, -1) } else { modes[2] };
+            let dir = match &self.dir { Some(dir) => dir.clone(), None => String::new() };
+            let (pid, fd_in, fd_out, fd_err) = os_result(crate::intrinsics::process_spawn(
+                &self.program, &self.args, &self.envs, self.clear, &dir, stdin, stdout, stderr))?;
+            crate::intrinsics::track_drops();
+            Ok(Child {
+                pid: pid,
+                stdin: if fd_in < 0 { None } else { Some(ChildStdin { fd: fd_in }) },
+                stdout: if fd_out < 0 { None } else { Some(ChildStdout { fd: fd_out }) },
+                stderr: if fd_err < 0 { None } else { Some(ChildStderr { fd: fd_err }) },
+            })
+        }
+        pub fn spawn(&mut self) -> io::Result<Child> { self.launch(0, 0) }
+        pub fn output(&mut self) -> io::Result<Output> { self.launch(2, 1)?.wait_with_output() }
+        pub fn status(&mut self) -> io::Result<ExitStatus> { self.launch(0, 0)?.wait() }
+    }
+    impl fmt::Debug for Command {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            if let Some(dir) = &self.dir { write!(f, "cd {:?} && ", dir)?; }
+            if self.clear {
+                write!(f, "env -i ")?;
+            } else {
+                let mut removed = false;
+                for (key, value) in &self.envs {
+                    if value.is_none() {
+                        if !removed { write!(f, "env ")?; removed = true; }
+                        write!(f, "-u {} ", key)?;
+                    }
+                }
+            }
+            for (key, value) in &self.envs {
+                if let Some(value) = value { write!(f, "{}={:?} ", key, value)?; }
+            }
+            write!(f, "{:?}", self.args[0])?;
+            for arg in &self.args[1..] { write!(f, " {:?}", arg)?; }
+            Ok(())
+        }
+    }
+
+    pub struct Child { pid: u32, pub stdin: Option<ChildStdin>, pub stdout: Option<ChildStdout>, pub stderr: Option<ChildStderr> }
+    impl Child {
+        pub fn id(&self) -> u32 { self.pid }
+        pub fn wait(&mut self) -> io::Result<ExitStatus> {
+            drop(self.stdin.take());
+            os_result(crate::intrinsics::process_wait(self.pid, true)).map(|raw| ExitStatus { raw: raw })
+        }
+        pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            os_result(crate::intrinsics::process_wait(self.pid, false)).map(|raw| if raw < 0 { None } else { Some(ExitStatus { raw: raw }) })
+        }
+        pub fn kill(&mut self) -> io::Result<()> { os_result(crate::intrinsics::process_kill(self.pid)) }
+        pub fn wait_with_output(mut self) -> io::Result<Output> {
+            drop(self.stdin.take());
+            let stdout = self.stdout.take();
+            let stderr = self.stderr.take();
+            let (out, err) = crate::intrinsics::process_read_pair(
+                match &stdout { Some(pipe) => pipe.fd, None => -1 }, match &stderr { Some(pipe) => pipe.fd, None => -1 });
+            let status = self.wait()?;
+            Ok(Output { status: status, stdout: out, stderr: err })
+        }
+    }
+    impl fmt::Debug for Child {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.debug_struct("Child").field("stdin", &self.stdin).field("stdout", &self.stdout)
+                .field("stderr", &self.stderr).finish_non_exhaustive()
+        }
+    }
+    pub struct ChildStdin { fd: i32 }
+    pub struct ChildStdout { fd: i32 }
+    pub struct ChildStderr { fd: i32 }
+    impl Write for ChildStdin {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> { os_result(crate::intrinsics::fs_write(self.fd, buf)) }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    impl Read for ChildStdout {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { os_result(crate::intrinsics::fs_read(self.fd, buf)) }
+        fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> { os_result(crate::intrinsics::fs_read_all(self.fd, buf)) }
+    }
+    impl Read for ChildStderr {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { os_result(crate::intrinsics::fs_read(self.fd, buf)) }
+        fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> { os_result(crate::intrinsics::fs_read_all(self.fd, buf)) }
+    }
+    impl Drop for ChildStdin { fn drop(&mut self) { crate::intrinsics::fs_close(self.fd) } }
+    impl Drop for ChildStdout { fn drop(&mut self) { crate::intrinsics::fs_close(self.fd) } }
+    impl Drop for ChildStderr { fn drop(&mut self) { crate::intrinsics::fs_close(self.fd) } }
+    impl fmt::Debug for ChildStdin {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.debug_struct("ChildStdin").finish_non_exhaustive() }
+    }
+    impl fmt::Debug for ChildStdout {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.debug_struct("ChildStdout").finish_non_exhaustive() }
+    }
+    impl fmt::Debug for ChildStderr {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.debug_struct("ChildStderr").finish_non_exhaustive() }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct ExitStatus { raw: i32 }
+    impl ExitStatus {
+        pub fn success(&self) -> bool { self.code() == Some(0) }
+        pub fn code(&self) -> Option<i32> { if self.raw & 0x7f == 0 { Some((self.raw >> 8) & 0xff) } else { None } }
+        pub fn exit_ok(&self) -> Result<(), ExitStatus> { if self.success() { Ok(()) } else { Err(*self) } }
+    }
+    impl fmt::Debug for ExitStatus {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "ExitStatus(unix_wait_status({}))", self.raw) }
+    }
+    impl fmt::Display for ExitStatus {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            match self.code() {
+                Some(code) => write!(f, "exit status: {}", code),
+                None => {
+                    let signal = self.raw & 0x7f;
+                    write!(f, "signal: {} ({})", signal, crate::intrinsics::signal_name(signal))?;
+                    if self.raw & 0x80 != 0 { write!(f, " (core dumped)")?; }
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct Output { pub status: ExitStatus, pub stdout: Vec<u8>, pub stderr: Vec<u8> }
+    impl fmt::Debug for Output {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            let mut d = f.debug_struct("Output");
+            d.field("status", &self.status);
+            match crate::str::from_utf8(&self.stdout) { Ok(text) => d.field("stdout", &text), Err(_) => d.field("stdout", &self.stdout) };
+            match crate::str::from_utf8(&self.stderr) { Ok(text) => d.field("stderr", &text), Err(_) => d.field("stderr", &self.stderr) };
+            d.finish()
+        }
+    }
+
+    pub fn id() -> u32 { crate::intrinsics::process_id() }
+}
+
+pub mod os {
+    pub mod raw {
+        pub use crate::ffi::{c_char, c_double, c_float, c_int, c_long, c_longlong, c_schar, c_short, c_uchar, c_uint,
+                             c_ulong, c_ulonglong, c_ushort, c_void};
+    }
+}
 pub mod borrow {
     pub trait Borrow<Borrowed: ?Sized> {
         fn borrow(&self) -> &Borrowed;
@@ -4123,12 +6912,99 @@ pub mod usize {
 
 pub mod num_nonzero {
     use crate::fmt;
+    use crate::num::{IntErrorKind, TryFromIntError};
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct NonZero<T>(T);
     impl<T: Copy + PartialEq + Default> NonZero<T> {
         pub fn new(n: T) -> Option<NonZero<T>> { if n == T::default() { None } else { Some(NonZero(n)) } }
+        pub const unsafe fn new_unchecked(n: T) -> NonZero<T> { NonZero(n) }
         pub fn get(self) -> T { self.0 }
     }
+    macro_rules! nonzero {
+        ($t:ty) => {
+            impl NonZero<$t> {
+                pub fn leading_zeros(self) -> u32 { self.0.leading_zeros() }
+                pub fn trailing_zeros(self) -> u32 { self.0.trailing_zeros() }
+                pub fn count_ones(self) -> NonZero<u32> { NonZero(self.0.count_ones()) }
+                pub fn checked_mul(self, other: NonZero<$t>) -> Option<NonZero<$t>> {
+                    match self.0.checked_mul(other.0) { Some(value) => Some(NonZero(value)), None => None }
+                }
+                pub fn saturating_mul(self, other: NonZero<$t>) -> NonZero<$t> { NonZero(self.0.saturating_mul(other.0)) }
+                pub fn checked_pow(self, exp: u32) -> Option<NonZero<$t>> {
+                    match self.0.checked_pow(exp) { Some(value) => Some(NonZero(value)), None => None }
+                }
+                pub fn saturating_pow(self, exp: u32) -> NonZero<$t> { NonZero(self.0.saturating_pow(exp)) }
+            }
+            impl TryFrom<$t> for NonZero<$t> {
+                type Error = TryFromIntError;
+                fn try_from(value: $t) -> Result<NonZero<$t>, TryFromIntError> {
+                    match NonZero::new(value) { Some(n) => Ok(n), None => Err(TryFromIntError(IntErrorKind::Zero)) }
+                }
+            }
+            impl From<NonZero<$t>> for $t {
+                fn from(n: NonZero<$t>) -> $t { n.0 }
+            }
+        };
+    }
+    macro_rules! nonzero_unsigned {
+        ($t:ty) => {
+            impl NonZero<$t> {
+                pub fn checked_add(self, other: $t) -> Option<NonZero<$t>> {
+                    match self.0.checked_add(other) { Some(value) => Some(NonZero(value)), None => None }
+                }
+                pub fn saturating_add(self, other: $t) -> NonZero<$t> { NonZero(self.0.saturating_add(other)) }
+                pub fn is_power_of_two(self) -> bool { self.0.is_power_of_two() }
+                pub fn ilog2(self) -> u32 { self.0.ilog2() }
+                pub fn ilog10(self) -> u32 { self.0.ilog10() }
+            }
+        };
+    }
+    macro_rules! nonzero_signed {
+        ($t:ty) => {
+            impl NonZero<$t> {
+                pub fn abs(self) -> NonZero<$t> { NonZero(self.0.abs()) }
+                pub fn checked_abs(self) -> Option<NonZero<$t>> {
+                    match self.0.checked_abs() { Some(value) => Some(NonZero(value)), None => None }
+                }
+                pub fn saturating_abs(self) -> NonZero<$t> { NonZero(self.0.saturating_abs()) }
+                pub fn wrapping_abs(self) -> NonZero<$t> { NonZero(self.0.wrapping_abs()) }
+                pub fn checked_neg(self) -> Option<NonZero<$t>> {
+                    match self.0.checked_neg() { Some(value) => Some(NonZero(value)), None => None }
+                }
+                pub fn saturating_neg(self) -> NonZero<$t> { NonZero(self.0.saturating_neg()) }
+                pub fn is_negative(self) -> bool { self.0 < 0 }
+                pub fn is_positive(self) -> bool { self.0 > 0 }
+            }
+            impl crate::ops::Neg for NonZero<$t> {
+                type Output = NonZero<$t>;
+                fn neg(self) -> NonZero<$t> { NonZero(-self.0) }
+            }
+        };
+    }
+    nonzero!(u8);
+    nonzero_unsigned!(u8);
+    nonzero!(u16);
+    nonzero_unsigned!(u16);
+    nonzero!(u32);
+    nonzero_unsigned!(u32);
+    nonzero!(u64);
+    nonzero_unsigned!(u64);
+    nonzero!(u128);
+    nonzero_unsigned!(u128);
+    nonzero!(usize);
+    nonzero_unsigned!(usize);
+    nonzero!(i8);
+    nonzero_signed!(i8);
+    nonzero!(i16);
+    nonzero_signed!(i16);
+    nonzero!(i32);
+    nonzero_signed!(i32);
+    nonzero!(i64);
+    nonzero_signed!(i64);
+    nonzero!(i128);
+    nonzero_signed!(i128);
+    nonzero!(isize);
+    nonzero_signed!(isize);
     impl<T: fmt::Debug> fmt::Debug for NonZero<T> {
         fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Debug::fmt(&self.0, f) }
     }
@@ -4167,12 +7043,13 @@ pub mod ascii_bytes {
 
 pub mod hint {
     pub fn black_box<T>(dummy: T) -> T { dummy }
+    pub fn spin_loop() { crate::green::green_yield() }
 }
 
 // Scheduler hooks behind std::thread and std::sync, implemented in rust_in_python.py.
 pub mod green {
     pub fn green_spawn<F, T>(f: F, name: String, named: bool) -> usize;
-    pub fn green_join<T>(id: usize) -> Option<T>;
+    pub fn green_join<T>(id: usize) -> Result<T, Box<dyn crate::any::Any + Send + 'static>>;
     pub fn green_wait(id: usize) -> bool;
     pub fn green_finished(id: usize) -> bool;
     pub fn green_block() -> bool;
@@ -4182,4 +7059,7 @@ pub mod green {
     pub fn green_current_name() -> Option<String>;
     pub fn green_sleep(nanos: u128);
     pub fn green_local<T>(key: &crate::thread::LocalKey<T>) -> &T;
+    pub fn panic_catch<R, F: FnOnce() -> R>(f: F) -> Result<R, Box<dyn crate::any::Any + Send + 'static>>;
+    pub fn panic_raise(payload: Box<dyn crate::any::Any + Send>, resumed: bool) -> !;
+    pub fn panic_swap_hook<H>(hook: Option<H>) -> Option<H>;
 }

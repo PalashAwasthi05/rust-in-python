@@ -1,0 +1,15 @@
+0
+enter inner
+Pending
+leave inner
+drop inner
+Pending
+dropping
+drop second local
+drop first local
+after drop
+enter complete
+leave complete
+drop complete
+end
+drop captured
