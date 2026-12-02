@@ -4055,6 +4055,8 @@ def callable_signature(annotation):
 
 
 def substitute(annotation, arguments, *, defer_const=False):
+    if annotation.__class__ is str:
+        return arguments.get(annotation, annotation)
     if isinstance(annotation, ConstExpression):
         return resolve_const_operands(annotation, functools.partial(substitute, arguments=arguments),
                                       defer_const=defer_const)
