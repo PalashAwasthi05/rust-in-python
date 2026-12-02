@@ -138,6 +138,8 @@ pub mod intrinsics {
     pub fn process_exec(program: &str, args: &Vec<String>, envs: &Vec<(String, Option<String>)>, clear: bool, dir: &str) -> i32;
     pub fn process_read_pair(stdout: i32, stderr: i32) -> (Vec<u8>, Vec<u8>);
     pub fn process_id() -> u32;
+    pub fn available_parallelism() -> usize;
+    pub fn panicking() -> bool;
     pub fn signal_name(signal: i32) -> String;
     pub fn env_args() -> crate::iter::Lazy<String>;
     pub fn env_var(key: &str) -> Option<String>;
@@ -1147,6 +1149,17 @@ pub mod slice {
         }
         pub fn rchunks(&self, size: usize) -> Lazy<&[T]>;
         pub fn split<F: FnMut(&T) -> bool>(&self, pred: F) -> Lazy<&[T]>;
+        pub fn chunk_by<F: FnMut(&T, &T) -> bool>(&self, mut pred: F) -> Lazy<&[T]> {
+            let mut groups = Vec::new();
+            let mut start = 0;
+            for end in 1..=self.len() {
+                if end == self.len() || !pred(&self[end - 1], &self[end]) {
+                    groups.push(&self[start..end]);
+                    start = end;
+                }
+            }
+            crate::intrinsics::lazy_elements(groups)
+        }
         pub fn iter_positions(&self) -> usize { self.len() }
         pub fn concat(&self) -> <T as crate::intrinsics::Join>::Output where T: crate::intrinsics::Join;
         pub fn join<S: crate::intrinsics::Separator>(&self, separator: S) -> <T as crate::intrinsics::Join>::Output where T: crate::intrinsics::Join;
@@ -1646,6 +1659,7 @@ pub mod fmt {
         fill: char,
         align: u8,
         sign_plus: bool,
+        sign_minus: bool,
         sign_aware_zero_pad: bool,
         debug_hex: u8,
     }
@@ -1658,7 +1672,7 @@ pub mod fmt {
         pub fn precision(&self) -> Option<usize> { self.precision }
         pub fn fill(&self) -> char { self.fill }
         pub fn sign_plus(&self) -> bool { self.sign_plus }
-        pub fn sign_minus(&self) -> bool { false }
+        pub fn sign_minus(&self) -> bool { self.sign_minus }
         pub fn sign_aware_zero_pad(&self) -> bool { self.sign_aware_zero_pad }
         pub fn align(&self) -> Option<Alignment> {
             match self.align { 1 => Some(Alignment::Left), 2 => Some(Alignment::Right), 3 => Some(Alignment::Center), _ => None }
@@ -1698,6 +1712,21 @@ pub mod fmt {
         pub fn pad(&mut self, data: &str) -> Result {
             let text = crate::intrinsics::pad_text(data, self.width, self.precision, self.fill, self.align);
             self.buf.push_str(&text);
+            Ok(())
+        }
+        pub fn pad_integral(&mut self, is_nonnegative: bool, prefix: &str, buf: &str) -> Result {
+            let mut sign = String::new();
+            if !is_nonnegative { sign.push('-'); } else if self.sign_plus { sign.push('+'); }
+            if self.alternate { sign.push_str(prefix); }
+            if self.sign_aware_zero_pad {
+                let width = self.width.map(|width| width.saturating_sub(sign.chars().count()));
+                self.buf.push_str(&sign);
+                self.buf.push_str(&crate::intrinsics::pad_text(buf, width, None, '0', 2));
+            } else {
+                sign.push_str(buf);
+                let align = if self.align == 0 { 2 } else { self.align };
+                self.buf.push_str(&crate::intrinsics::pad_text(&sign, self.width, None, self.fill, align));
+            }
             Ok(())
         }
         pub fn alternate(&self) -> bool { self.alternate }
@@ -1998,6 +2027,9 @@ pub mod ops {
     }
     impl<Idx: fmt::Debug> fmt::Debug for RangeTo<Idx> {
         fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("..")?; fmt::Debug::fmt(&self.end, f) }
+    }
+    impl<Idx: fmt::Debug> fmt::Debug for RangeToInclusive<Idx> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("..=")?; fmt::Debug::fmt(&self.end, f) }
     }
     impl fmt::Debug for RangeFull {
         fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "..") }
@@ -2801,6 +2833,18 @@ pub mod collections {
     map_methods!(HashMap, Eq + crate::hash::Hash);
     map_methods!(BTreeMap, Ord);
 
+    impl<K: Ord, V> BTreeMap<K, V> {
+        pub fn split_off(&mut self, key: &K) -> BTreeMap<K, V> {
+            let mut tail = BTreeMap::new();
+            while let Some((last, _)) = self.last_key_value() {
+                if last < key { break; }
+                let (k, v) = self.pop_last().unwrap();
+                tail.insert(k, v);
+            }
+            tail
+        }
+    }
+
     macro_rules! set_methods {
         ($set:ident, $($key:tt)+) => {
             impl<T> $set<T> {
@@ -2874,6 +2918,17 @@ pub mod collections {
     }
     set_methods!(HashSet, Eq + crate::hash::Hash);
     set_methods!(BTreeSet, Ord);
+
+    impl<T: Ord> BTreeSet<T> {
+        pub fn split_off(&mut self, value: &T) -> BTreeSet<T> {
+            let mut tail = BTreeSet::new();
+            while let Some(last) = self.last() {
+                if last < value { break; }
+                tail.insert(self.pop_last().unwrap());
+            }
+            tail
+        }
+    }
 
     #[derive(Clone, PartialEq, Eq, Default, PartialOrd, Ord, Hash)]
     pub struct VecDeque<T> { items: Vec<T> }
@@ -3051,6 +3106,11 @@ pub mod collections {
         }
         pub fn into_vec(self) -> Vec<T> { self.items }
         pub fn into_sorted_vec(self) -> Vec<T> { let mut items = self.items; items.sort(); items }
+        pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) {
+            let mut items = crate::mem::take(&mut self.items);
+            items.retain(f);
+            *self = BinaryHeap::from_vec(items);
+        }
         pub fn iter(&self) -> Lazy<&T> { crate::intrinsics::lazy_elements(&self.items) }
         pub fn drain(&mut self) -> Lazy<T> { self.items.drain(..) }
         pub fn extend<It: Iterator<Item = T>, I: IntoIterator<IntoIter = It>>(&mut self, iter: I) {
@@ -3496,27 +3556,35 @@ pub mod sync {
     }
     pub type TryLockResult<T> = Result<T, TryLockError<T>>;
 
-    pub struct Mutex<T> { value: RefCell<T>, locked: Cell<bool> }
+    pub struct Mutex<T> { value: RefCell<T>, locked: Cell<bool>, poisoned: Cell<bool> }
     pub struct MutexGuard<'a, T> { lock: &'a Mutex<T> }
 
     impl<T> Mutex<T> {
-        pub fn new(value: T) -> Mutex<T> { Mutex { value: RefCell::new(value), locked: Cell::new(false) } }
+        pub fn new(value: T) -> Mutex<T> { Mutex { value: RefCell::new(value), locked: Cell::new(false), poisoned: Cell::new(false) } }
         pub fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
             while self.locked.get() {
                 if !green_block() { panic!("deadlock: Mutex::lock can never acquire the lock"); }
             }
             self.locked.set(true);
-            Ok(MutexGuard { lock: self })
+            let guard = MutexGuard { lock: self };
+            if self.poisoned.get() { Err(PoisonError::new(guard)) } else { Ok(guard) }
         }
         pub fn try_lock(&self) -> TryLockResult<MutexGuard<'_, T>> {
             if self.locked.get() { return Err(TryLockError::WouldBlock); }
             self.locked.set(true);
-            Ok(MutexGuard { lock: self })
+            let guard = MutexGuard { lock: self };
+            if self.poisoned.get() { Err(TryLockError::Poisoned(PoisonError::new(guard))) } else { Ok(guard) }
         }
-        pub fn is_poisoned(&self) -> bool { false }
-        pub fn clear_poison(&self) {}
-        pub fn into_inner(self) -> LockResult<T> { Ok(self.value.into_inner()) }
-        pub fn get_mut(&mut self) -> LockResult<&mut T> { Ok(self.value.get_mut()) }
+        pub fn is_poisoned(&self) -> bool { self.poisoned.get() }
+        pub fn clear_poison(&self) { self.poisoned.set(false) }
+        pub fn into_inner(self) -> LockResult<T> {
+            let poisoned = self.poisoned.get();
+            let value = self.value.into_inner();
+            if poisoned { Err(PoisonError::new(value)) } else { Ok(value) }
+        }
+        pub fn get_mut(&mut self) -> LockResult<&mut T> {
+            if self.poisoned.get() { Err(PoisonError::new(self.value.get_mut())) } else { Ok(self.value.get_mut()) }
+        }
     }
     impl<T: Default> Default for Mutex<T> {
         fn default() -> Mutex<T> { Mutex::new(T::default()) }
@@ -3532,7 +3600,7 @@ pub mod sync {
             } else {
                 d.field("data", &*crate::intrinsics::refcell_value(&self.value));
             }
-            d.field("poisoned", &false);
+            d.field("poisoned", &self.poisoned.get());
             d.finish_non_exhaustive()
         }
     }
@@ -3545,6 +3613,7 @@ pub mod sync {
     }
     impl<'a, T> Drop for MutexGuard<'a, T> {
         fn drop(&mut self) {
+            if crate::thread::panicking() { self.lock.poisoned.set(true); }
             self.lock.locked.set(false);
             green_progress();
         }
@@ -3557,25 +3626,27 @@ pub mod sync {
     }
 
     // `state` counts readers above zero and marks a writer with -1.
-    pub struct RwLock<T> { value: RefCell<T>, state: Cell<isize> }
+    pub struct RwLock<T> { value: RefCell<T>, state: Cell<isize>, poisoned: Cell<bool> }
     pub struct RwLockReadGuard<'a, T> { lock: &'a RwLock<T> }
     pub struct RwLockWriteGuard<'a, T> { lock: &'a RwLock<T> }
 
     impl<T> RwLock<T> {
-        pub fn new(value: T) -> RwLock<T> { RwLock { value: RefCell::new(value), state: Cell::new(0) } }
+        pub fn new(value: T) -> RwLock<T> { RwLock { value: RefCell::new(value), state: Cell::new(0), poisoned: Cell::new(false) } }
         pub fn read(&self) -> LockResult<RwLockReadGuard<'_, T>> {
             while self.state.get() < 0 {
                 if !green_block() { panic!("deadlock: RwLock::read can never acquire the lock"); }
             }
             self.state.set(self.state.get() + 1);
-            Ok(RwLockReadGuard { lock: self })
+            let guard = RwLockReadGuard { lock: self };
+            if self.poisoned.get() { Err(PoisonError::new(guard)) } else { Ok(guard) }
         }
         pub fn write(&self) -> LockResult<RwLockWriteGuard<'_, T>> {
             while self.state.get() != 0 {
                 if !green_block() { panic!("deadlock: RwLock::write can never acquire the lock"); }
             }
             self.state.set(-1);
-            Ok(RwLockWriteGuard { lock: self })
+            let guard = RwLockWriteGuard { lock: self };
+            if self.poisoned.get() { Err(PoisonError::new(guard)) } else { Ok(guard) }
         }
         pub fn try_read(&self) -> TryLockResult<RwLockReadGuard<'_, T>> {
             if self.state.get() < 0 { return Err(TryLockError::WouldBlock); }
@@ -3587,9 +3658,16 @@ pub mod sync {
             self.state.set(-1);
             Ok(RwLockWriteGuard { lock: self })
         }
-        pub fn is_poisoned(&self) -> bool { false }
-        pub fn into_inner(self) -> LockResult<T> { Ok(self.value.into_inner()) }
-        pub fn get_mut(&mut self) -> LockResult<&mut T> { Ok(self.value.get_mut()) }
+        pub fn is_poisoned(&self) -> bool { self.poisoned.get() }
+        pub fn clear_poison(&self) { self.poisoned.set(false) }
+        pub fn into_inner(self) -> LockResult<T> {
+            let poisoned = self.poisoned.get();
+            let value = self.value.into_inner();
+            if poisoned { Err(PoisonError::new(value)) } else { Ok(value) }
+        }
+        pub fn get_mut(&mut self) -> LockResult<&mut T> {
+            if self.poisoned.get() { Err(PoisonError::new(self.value.get_mut())) } else { Ok(self.value.get_mut()) }
+        }
     }
     impl<T: Default> Default for RwLock<T> {
         fn default() -> RwLock<T> { RwLock::new(T::default()) }
@@ -3602,7 +3680,7 @@ pub mod sync {
             } else {
                 d.field("data", &*crate::intrinsics::refcell_value(&self.value));
             }
-            d.field("poisoned", &false);
+            d.field("poisoned", &self.poisoned.get());
             d.finish_non_exhaustive()
         }
     }
@@ -3625,6 +3703,7 @@ pub mod sync {
     }
     impl<'a, T> Drop for RwLockWriteGuard<'a, T> {
         fn drop(&mut self) {
+            if crate::thread::panicking() { self.lock.poisoned.set(true); }
             self.lock.state.set(0);
             green_progress();
         }
@@ -3681,7 +3760,7 @@ pub mod sync {
             if timed_out { crate::green::green_sleep(dur.as_nanos()); }
             match lock.lock() {
                 Ok(guard) => Ok((guard, WaitTimeoutResult(timed_out))),
-                Err(_) => panic!("poisoned lock"),
+                Err(error) => Err(PoisonError::new((error.into_inner(), WaitTimeoutResult(timed_out)))),
             }
         }
         pub fn wait_timeout_while<'a, T, F: FnMut(&mut T) -> bool>(&self, guard: MutexGuard<'a, T>, dur: crate::time::Duration, mut condition: F) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)> {
@@ -3986,7 +4065,10 @@ pub mod thread {
     pub fn sleep_ms(ms: u32) { crate::green::green_sleep(ms as u128 * 1_000_000) }
     pub fn yield_now() { crate::green::green_yield() }
     pub fn park() { crate::green::green_yield() }
-    pub fn panicking() -> bool { false }
+    pub fn available_parallelism() -> crate::io::Result<crate::num::NonZero<usize>> {
+        Ok(crate::num::NonZero::new(crate::intrinsics::available_parallelism()).unwrap())
+    }
+    pub fn panicking() -> bool { crate::intrinsics::panicking() }
 
     #[derive(Clone)]
     pub struct Thread { id: u64, name: Option<String> }

@@ -14913,7 +14913,8 @@ class Interpreter:
         align = {"<": 1, ">": 2, "^": 3}.get(spec.align if spec is not None else None, 0)
         return Value(ctor, ("", alternate, optional(width), optional(precision),
                             Character(spec.fill if spec is not None else " "), align,
-                            bool(spec is not None and spec.sign == "+"), bool(spec is not None and spec.zero),
+                            bool(spec is not None and spec.sign == "+"), bool(spec is not None and spec.sign == "-"),
+                            bool(spec is not None and spec.zero),
                             " xX".index(spec.debug_hex) if spec is not None and spec.debug_hex else 0))
 
     def call_trait_method(self, trait, name, receiver, values):
@@ -15054,9 +15055,9 @@ class Interpreter:
     @staticmethod
     def formatter_spec(stored, kind):
         """The FormatSpec a std::fmt::Formatter value carries."""
-        _, alternate, width, precision, fill, align, plus, zero, debug_hex = stored.fields
+        _, alternate, width, precision, fill, align, plus, minus, zero, debug_hex = stored.fields
         return FormatSpec(kind, str(fill), {1: "<", 2: ">", 3: "^"}.get(align),
-                          "+" if plus else None, alternate, zero,
+                          "+" if plus else "-" if minus else None, alternate, zero,
                           width.fields[0] if width.fields else 0, precision.fields[0] if precision.fields else None,
                           " xX"[debug_hex].strip() if kind == "?" else "")
 
@@ -19117,6 +19118,16 @@ def rust_process_read_pair(interpreter, result, stdout, stderr):
 @intrinsic
 def rust_process_id(interpreter, result):
     return os.getpid()
+
+
+@intrinsic
+def rust_panicking(interpreter, result):
+    return isinstance(sys.exc_info()[1], RustPanic)
+
+
+@intrinsic
+def rust_available_parallelism(interpreter, result):
+    return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
 
 
 @intrinsic
