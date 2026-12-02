@@ -28,6 +28,7 @@ pub mod intrinsics {
     impl Separator for &String {}
     impl<T> Separator for &[T] {}
     impl<T> Separator for &Vec<T> {}
+    impl<T> Separator for &T {}
     pub trait Join { type Output; }
     impl Join for String { type Output = String; }
     impl Join for &str { type Output = String; }
@@ -7951,6 +7952,18 @@ pub mod array {
         type Error = Vec<T>;
         fn try_from(value: Vec<T>) -> Result<[T; N], Vec<T>> {
             if value.len() == N { Ok(collect_exact(value.into_iter())) } else { Err(value) }
+        }
+    }
+    impl<T, const N: usize> TryFrom<Box<[T]>> for Box<[T; N]> {
+        type Error = Box<[T]>;
+        fn try_from(value: Box<[T]>) -> Result<Box<[T; N]>, Box<[T]>> {
+            if value.len() == N { Ok(Box::new(collect_exact(crate::intrinsics::lazy_elements::<Box<[T]>, crate::iter::Lazy<T>>(value)))) } else { Err(value) }
+        }
+    }
+    impl<T, const N: usize> TryFrom<Vec<T>> for Box<[T; N]> {
+        type Error = Vec<T>;
+        fn try_from(value: Vec<T>) -> Result<Box<[T; N]>, Vec<T>> {
+            if value.len() == N { Ok(Box::new(collect_exact(value.into_iter()))) } else { Err(value) }
         }
     }
     impl<T: Copy, const N: usize> TryFrom<&[T]> for [T; N] {

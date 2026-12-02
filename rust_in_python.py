@@ -17967,7 +17967,14 @@ def method_join(interpreter, result, items, separator):
     if result == STRING:
         return text_of(separator).join(values) if not isinstance(separator, Character) else separator.join(values)
     joined = []
-    gap = items_of(separator)
+    program = interpreter.program
+    joiner, separator_type = (program.concrete_type(kind) for kind in interpreter.intrinsic_types)
+    joiner = joiner.inner if isinstance(joiner, ReferenceType) else joiner
+    element = joiner.element if isinstance(joiner, (ArrayType, SliceType)) else collection_element(joiner)
+    if isinstance(separator_type, ReferenceType) and separator_type.inner == element:
+        gap = (separator.read(),)
+    else:
+        gap = items_of(separator)
     for index, value in enumerate(values):
         if index:
             joined.extend(map(interpreter.clone_value, gap))
@@ -19779,6 +19786,8 @@ def rust_set_range(interpreter, result, value, bounds):
 
 @intrinsic
 def rust_lazy_elements(interpreter, result, items):
+    if isinstance(items, BoxValue):
+        items = items.read()
     if isinstance(items, (Address, SliceAddress)):
         return lazy(child(items, index) for index in range(len(items_of(items))))
     return lazy(items.items)
