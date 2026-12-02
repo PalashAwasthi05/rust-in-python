@@ -1,0 +1,42 @@
+0
+true true false
+saw 4
+Some(4)
+Some((4, 'c')) None
+(Some(1), Some('x'))
+Some(4) None None
+Some([5])
+Some(10) None
+Some("hi")
+Some("HI")
+Some(5) Some(5)
+Some(3)
+Ok(Some(3))
+Err("none")
+8
+5
+4
+[4]
+None
+Some(-1)
+Some(9)
+Some("s")
+0
+Some(1) Some(2)
+Some(4)
+Some(2)
+Some(5)
+Some(8)
+Ok(4)
+true
+4
+1
+Some(3)
+true
+None
+["a"]
+4
+Some(Ok(5))
+true
+Some(1.3333333333333333)
+Some(2)

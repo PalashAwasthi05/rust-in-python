@@ -1,0 +1,46 @@
+0
+'a' true false true false false true 1 Some(10) "A" 97
+false true true 1 \u{61}
+'Z' true false true false false false 1 None "Z" 90
+false true false 1 \u{5a}
+'9' false true true false false false 1 Some(9) "9" 57
+false true true 1 \u{39}
+' ' false false false true false false 1 None " " 32
+false false false 1 \u{20}
+'é' true false true false false true 2 None "É" 233
+false false false 1 \u{e9}
+'\n' false false false true true false 1 None "\n" 10
+false false false 1 \u{a}
+'😀' false false false false false false 4 None "😀" 128512
+false false false 2 \u{1f600}
+'ß' true false true false false true 2 None "SS" 223
+false false false 1 \u{df}
+'_' false false false false false false 1 None "_" 95
+true true false 1 \u{5f}
+Some('A')
+None
+Some('7')
+Some('b')
+'A'
+'a'
+true
+Ok(233)
+233
+Ok('😀')
+"é"
+[195, 169, 0, 0]
+"abcde"
+['d', 'c', 'b', 'a']
+\'
+\"
+'\'' '"'
+1114111
+true
+"i\u{307}"
+2
+true
+'�'
+'\0'
+'\u{200b}'
+X
+true

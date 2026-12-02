@@ -1,0 +1,39 @@
+0
+XYZhello 8
+Some('o')
+'X'
+YZhe
+YZ
+Y Z
+"" true
+HELLO world
+"HELLO " "world"
+worldabcdef!
+"worldabcdef!"
+true
+H�i
+"hi"
+worldabcdef!
+ABC
+CBA
+ab a-b-c
+true
+"ABC"
+Some((2, 'C'))
+ababab
+adef
+"xy"
+xyz
+leak
+Ok('a')
+true
+Ok(true)
+Ok(3.5)
+true
+Ok(12)
+Err(ParseIntError { kind: PosOverflow })
+Err(ParseIntError { kind: Empty })
+Ok(1000.0)
+Ok(inf)
+Err(ParseFloatError { kind: Invalid })
+Err(ParseBoolError)

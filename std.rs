@@ -100,6 +100,7 @@ pub mod intrinsics {
     pub fn hash_value<T>(value: &T) -> u64;
     pub fn track_drops();
     pub fn box_unsized<T, U: ?Sized>(value: T) -> Box<U>;
+    pub fn slice_regroup<T, const N: usize>(items: &[T], size: usize) -> &[[T; N]];
     pub fn pad_text(text: &str, width: Option<usize>, precision: Option<usize>, fill: char, align: u8) -> String;
     pub fn clock_nanos() -> u128;
     pub fn wall_nanos() -> u128;
@@ -376,11 +377,39 @@ pub mod iter {
         fn le<I: IntoIterator>(self, other: I) -> bool where Self: Sized { crate::intrinsics::iter_compare(self, other, 1) <= 0 }
         fn gt<I: IntoIterator>(self, other: I) -> bool where Self: Sized { crate::intrinsics::iter_compare(self, other, 1) > 0 }
         fn ge<I: IntoIterator>(self, other: I) -> bool where Self: Sized { crate::intrinsics::iter_compare(self, other, 1) >= 0 }
+        fn partial_cmp<I: IntoIterator>(self, other: I) -> Option<crate::cmp::Ordering> where Self: Sized, Self::Item: PartialOrd<I::Item> {
+            let mut left = self;
+            let mut right = other.into_iter();
+            loop {
+                match (left.next(), right.next()) {
+                    (None, None) => return Some(crate::cmp::Ordering::Equal),
+                    (None, Some(_)) => return Some(crate::cmp::Ordering::Less),
+                    (Some(_), None) => return Some(crate::cmp::Ordering::Greater),
+                    (Some(x), Some(y)) => match x.partial_cmp(&y) {
+                        Some(crate::cmp::Ordering::Equal) => {}
+                        order => return order,
+                    },
+                }
+            }
+        }
         fn cmp<I: IntoIterator>(self, other: I) -> crate::cmp::Ordering where Self: Sized {
             let order = crate::intrinsics::iter_compare(self, other, 1);
             if order < 0 { crate::cmp::Ordering::Less } else if order > 0 { crate::cmp::Ordering::Greater } else { crate::cmp::Ordering::Equal }
         }
         fn is_sorted(self) -> bool where Self: Sized { crate::intrinsics::iter_is_sorted(self) }
+        fn is_sorted_by<F>(self, compare: F) -> bool where Self: Sized, F: FnMut(&Self::Item, &Self::Item) -> bool {
+            let mut iter = self;
+            let mut compare = compare;
+            let mut last = match iter.next() { Some(item) => item, None => return true };
+            while let Some(item) = iter.next() {
+                if !compare(&last, &item) { return false; }
+                last = item;
+            }
+            true
+        }
+        fn is_sorted_by_key<F, K>(self, f: F) -> bool where Self: Sized, F: FnMut(Self::Item) -> K, K: PartialOrd {
+            self.map(f).is_sorted()
+        }
         fn sum_by<B>(self) -> B where Self: Sized { crate::intrinsics::iter_collect_into(self) }
         fn cycle(self) -> Lazy<Self::Item> where Self: Sized { crate::intrinsics::iter_cycle(self) }
         fn array_chunks_vec(self, size: usize) -> Lazy<Vec<Self::Item>> where Self: Sized { crate::intrinsics::iter_chunks(self, size) }
@@ -817,6 +846,8 @@ pub mod iter {
 
     pub fn repeat_n<T: Clone>(value: T, count: usize) -> Take<Repeat<T>> { repeat(value).take(count) }
 
+    pub fn zip<A: IntoIterator, B: IntoIterator>(a: A, b: B) -> Zip<A::IntoIter, B::IntoIter> { a.into_iter().zip(b) }
+
     #[derive(Clone)]
     pub struct FromFn<F> { f: F }
     impl<T, F: FnMut() -> Option<T>> Iterator for FromFn<F> {
@@ -1129,6 +1160,8 @@ pub mod slice {
 
     pub unsafe fn from_raw_parts<'a, T>(data: *const T, len: usize) -> &'a [T];
     pub unsafe fn from_raw_parts_mut<'a, T>(data: *mut T, len: usize) -> &'a mut [T];
+    pub fn from_ref<T>(s: &T) -> &[T] { unsafe { from_raw_parts(s as *const T, 1) } }
+    pub fn from_mut<T>(s: &mut T) -> &mut [T] { unsafe { from_raw_parts_mut(s as *mut T, 1) } }
 
     pub struct ChunksExact<'a, T> { chunks: Lazy<&'a [T]>, rem: &'a [T] }
     impl<'a, T> Iterator for ChunksExact<'a, T> {
@@ -1146,6 +1179,8 @@ pub mod slice {
         pub fn last_mut(&mut self) -> Option<&mut T>;
         pub fn get(&self, index: usize) -> Option<&T>;
         pub fn get_mut(&mut self, index: usize) -> Option<&mut T>;
+        pub fn get_range<R: crate::ops::RangeBounds>(&self, range: R) -> Option<&[T]>;
+        pub fn get_mut_range<R: crate::ops::RangeBounds>(&mut self, range: R) -> Option<&mut [T]>;
         pub fn split_first(&self) -> Option<(&T, &[T])>;
         pub fn split_last(&self) -> Option<(&T, &[T])>;
         pub fn split_at(&self, mid: usize) -> (&[T], &[T]);
@@ -1235,6 +1270,27 @@ pub mod vec {
         pub fn resize_with<F: FnMut() -> T>(&mut self, new_len: usize, f: F);
         pub fn drain<R: crate::ops::RangeBounds>(&mut self, range: R) -> Lazy<T>;
         pub fn into_boxed_slice(self) -> Box<[T]> { crate::intrinsics::box_unsized(self) }
+        pub fn leak<'a>(self) -> &'a mut [T] { Box::leak(self.into_boxed_slice()) }
+        pub fn extend_from_within<R: crate::ops::RangeBounds>(&mut self, src: R) where T: Clone {
+            let (start, end) = crate::intrinsics::range_resolve(src, self.len());
+            for i in start..end {
+                let item = self[i].clone();
+                self.push(item);
+            }
+        }
+        pub fn pop_if<F: FnOnce(&mut T) -> bool>(&mut self, predicate: F) -> Option<T> {
+            let len = self.len();
+            if len == 0 || !predicate(&mut self[len - 1]) { None } else { self.pop() }
+        }
+        pub fn extract_if<R: crate::ops::RangeBounds, F: FnMut(&mut T) -> bool>(&mut self, range: R, mut filter: F) -> Lazy<T> {
+            let (start, mut end) = crate::intrinsics::range_resolve(range, self.len());
+            let mut extracted = Vec::new();
+            let mut i = start;
+            while i < end {
+                if filter(&mut self[i]) { extracted.push(self.remove(i)); end -= 1; } else { i += 1; }
+            }
+            crate::intrinsics::lazy_elements(extracted)
+        }
         pub unsafe fn set_len(&mut self, new_len: usize) { crate::intrinsics::vec_set_len(self, new_len) }
         pub fn splice<R: crate::ops::RangeBounds, I: IntoIterator<Item = T>>(&mut self, range: R, replace_with: I) -> Lazy<T> {
             let (start, end) = crate::intrinsics::range_resolve(range, self.len());
@@ -1578,6 +1634,9 @@ pub mod option {
             }
         }
         pub fn unwrap_unchecked(self) -> T { self.unwrap() }
+        pub fn as_slice(&self) -> &[T] {
+            match self { Some(value) => crate::slice::from_ref(value), None => &[] }
+        }
     }
 
     impl<T: Clone> Option<&T> {
@@ -1730,6 +1789,31 @@ pub mod result {
                 Ok(value) => panic!("{}: {:?}", msg, value),
                 Err(err) => err,
             }
+        }
+        pub unsafe fn unwrap_unchecked(self) -> T {
+            match self { Ok(value) => value, Err(_) => unreachable!() }
+        }
+        pub unsafe fn unwrap_err_unchecked(self) -> E {
+            match self { Ok(_) => unreachable!(), Err(err) => err }
+        }
+    }
+
+    impl<E> Result<String, E> {
+        pub fn as_deref(&self) -> Result<&str, &E> {
+            match self { Ok(value) => Ok(value.as_str()), Err(err) => Err(err) }
+        }
+        pub fn as_deref_mut(&mut self) -> Result<&mut str, &mut E> {
+            match self { Ok(value) => Ok(value.as_mut_str()), Err(err) => Err(err) }
+        }
+    }
+    impl<T, E> Result<Box<T>, E> {
+        pub fn as_deref(&self) -> Result<&T, &E> {
+            match self { Ok(value) => Ok(&**value), Err(err) => Err(err) }
+        }
+    }
+    impl<T, E> Result<Vec<T>, E> {
+        pub fn as_deref(&self) -> Result<&[T], &E> {
+            match self { Ok(value) => Ok(value.as_slice()), Err(err) => Err(err) }
         }
     }
 
@@ -2501,6 +2585,7 @@ pub mod string {
         pub fn from_utf8_lossy(v: &[u8]) -> String;
         pub fn replace_range<R: crate::ops::RangeBounds>(&mut self, range: R, replace_with: &str);
         pub fn into_boxed_str(self) -> Box<str> { crate::intrinsics::box_unsized(self) }
+        pub fn leak<'a>(self) -> &'a mut str { Box::leak(self.into_boxed_str()) }
         pub fn from_iter<I: IntoIterator>(iter: I) -> String {
             let mut text = String::new();
             text.extend(iter);
@@ -4095,6 +4180,37 @@ pub mod cell {
     impl<'b, T: ?Sized> Drop for RefMut<'b, T> {
         fn drop(&mut self) { self.borrow.set(0); }
     }
+    impl<'b, T: ?Sized> Ref<'b, T> {
+        pub fn clone(orig: &Ref<'b, T>) -> Ref<'b, T> {
+            orig.borrow.set(orig.borrow.get() + 1);
+            Ref { value: orig.value, borrow: orig.borrow }
+        }
+        pub fn map<U: ?Sized, F: FnOnce(&T) -> &U>(orig: Ref<'b, T>, f: F) -> Ref<'b, U> {
+            let value = f(orig.value);
+            let borrow = orig.borrow;
+            crate::mem::forget(orig);
+            Ref { value: value, borrow: borrow }
+        }
+        pub fn filter_map<U: ?Sized, F: FnOnce(&T) -> Option<&U>>(orig: Ref<'b, T>, f: F) -> Result<Ref<'b, U>, Ref<'b, T>> {
+            match f(orig.value) {
+                Some(value) => {
+                    let borrow = orig.borrow;
+                    crate::mem::forget(orig);
+                    Ok(Ref { value: value, borrow: borrow })
+                }
+                None => Err(orig),
+            }
+        }
+    }
+    impl<'b, T: ?Sized> RefMut<'b, T> {
+        pub fn map<U: ?Sized, F: FnOnce(&mut T) -> &mut U>(orig: RefMut<'b, T>, f: F) -> RefMut<'b, U> {
+            let mut orig = orig;
+            let pointer: *mut T = &mut *orig.value;
+            let borrow = orig.borrow;
+            crate::mem::forget(orig);
+            RefMut { value: f(unsafe { &mut *pointer }), borrow: borrow }
+        }
+    }
     impl<'b, T: fmt::Display> fmt::Display for Ref<'b, T> {
         fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Display::fmt(self.value, f) }
     }
@@ -4167,7 +4283,10 @@ pub mod cell {
         }
     }
     impl<T: fmt::Debug> fmt::Debug for RefCell<T> {
-        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.debug_struct("RefCell").field("value", &self.value).finish() }
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            if self.borrow.get() < 0 { return f.debug_struct("RefCell").field("value", &format_args!("<borrowed>")).finish(); }
+            f.debug_struct("RefCell").field("value", &self.value).finish()
+        }
     }
 
     impl<T> Cell<T> {
@@ -4189,6 +4308,68 @@ pub mod cell {
     }
     impl<T: fmt::Debug + Copy> fmt::Debug for Cell<T> {
         fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.debug_struct("Cell").field("value", &self.value).finish() }
+    }
+
+    pub struct OnceCell<T> { value: RefCell<Option<T>> }
+    impl<T> OnceCell<T> {
+        pub fn new() -> OnceCell<T> { OnceCell { value: RefCell::new(None) } }
+        pub fn get(&self) -> Option<&T> { crate::intrinsics::refcell_value(&self.value).as_ref() }
+        pub fn get_mut(&mut self) -> Option<&mut T> { self.value.get_mut().as_mut() }
+        pub fn set(&self, value: T) -> Result<(), T> {
+            let slot = crate::intrinsics::refcell_value(&self.value);
+            if slot.is_some() { return Err(value); }
+            *slot = Some(value);
+            Ok(())
+        }
+        pub fn get_or_init<F: FnOnce() -> T>(&self, f: F) -> &T {
+            if crate::intrinsics::refcell_value(&self.value).is_none() {
+                let value = f();
+                let slot = crate::intrinsics::refcell_value(&self.value);
+                if slot.is_some() { panic!("reentrant init"); }
+                *slot = Some(value);
+            }
+            crate::intrinsics::refcell_value(&self.value).as_ref().unwrap()
+        }
+        pub fn into_inner(self) -> Option<T> { self.value.into_inner() }
+        pub fn take(&mut self) -> Option<T> { self.value.get_mut().take() }
+    }
+    impl<T> Default for OnceCell<T> {
+        fn default() -> OnceCell<T> { OnceCell::new() }
+    }
+    impl<T: fmt::Debug> fmt::Debug for OnceCell<T> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            match self.get() {
+                Some(value) => f.debug_tuple("OnceCell").field(value).finish(),
+                None => f.write_str("OnceCell(<uninit>)"),
+            }
+        }
+    }
+    impl<T: Clone> Clone for OnceCell<T> {
+        fn clone(&self) -> OnceCell<T> { OnceCell { value: RefCell::new(self.get().cloned()) } }
+    }
+    impl<T: PartialEq> PartialEq for OnceCell<T> {
+        fn eq(&self, other: &OnceCell<T>) -> bool { self.get() == other.get() }
+    }
+    impl<T> From<T> for OnceCell<T> {
+        fn from(value: T) -> OnceCell<T> { OnceCell { value: RefCell::new(Some(value)) } }
+    }
+
+    pub struct LazyCell<T> { cell: OnceCell<T>, init: fn() -> T }
+    impl<T> LazyCell<T> {
+        pub fn new(init: fn() -> T) -> LazyCell<T> { LazyCell { cell: OnceCell::new(), init: init } }
+        pub fn force(this: &LazyCell<T>) -> &T { this.cell.get_or_init(this.init) }
+    }
+    impl<T> crate::ops::Deref for LazyCell<T> {
+        type Target = T;
+        fn deref(&self) -> &T { LazyCell::force(self) }
+    }
+    impl<T: fmt::Debug> fmt::Debug for LazyCell<T> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            match self.cell.get() {
+                Some(value) => f.debug_tuple("LazyCell").field(value).finish(),
+                None => f.write_str("LazyCell(<uninit>)"),
+            }
+        }
     }
 
     #[derive(Debug)]
@@ -4829,6 +5010,10 @@ pub mod time {
     impl crate::ops::Mul<u32> for Duration {
         type Output = Duration;
         fn mul(self, factor: u32) -> Duration { self.checked_mul(factor).expect("overflow when multiplying duration by scalar") }
+    }
+    impl crate::ops::Mul<Duration> for u32 {
+        type Output = Duration;
+        fn mul(self, rhs: Duration) -> Duration { rhs * self }
     }
     impl crate::ops::Div<u32> for Duration {
         type Output = Duration;
@@ -7527,6 +7712,109 @@ pub mod array {
             let (middle, right) = rest.split_at_mut(1);
             (left, &mut middle[0], right)
         }
+        pub fn rsplit<F: FnMut(&T) -> bool>(&self, pred: F) -> crate::iter::Lazy<&[T]> {
+            let mut parts: Vec<&[T]> = self.split(pred).collect();
+            parts.reverse();
+            crate::intrinsics::lazy_elements(parts)
+        }
+        pub fn splitn<F: FnMut(&T) -> bool>(&self, n: usize, mut pred: F) -> crate::iter::Lazy<&[T]> {
+            let mut parts = Vec::new();
+            if n == 0 { return crate::intrinsics::lazy_elements(parts); }
+            let mut start = 0;
+            for i in 0..self.len() {
+                if parts.len() + 1 == n { break; }
+                if pred(&self[i]) { parts.push(&self[start..i]); start = i + 1; }
+            }
+            parts.push(&self[start..]);
+            crate::intrinsics::lazy_elements(parts)
+        }
+        pub fn rsplitn<F: FnMut(&T) -> bool>(&self, n: usize, mut pred: F) -> crate::iter::Lazy<&[T]> {
+            let mut parts = Vec::new();
+            if n == 0 { return crate::intrinsics::lazy_elements(parts); }
+            let mut end = self.len();
+            let mut i = self.len();
+            while i > 0 && parts.len() + 1 < n {
+                i -= 1;
+                if pred(&self[i]) { parts.push(&self[i + 1..end]); end = i; }
+            }
+            parts.push(&self[..end]);
+            crate::intrinsics::lazy_elements(parts)
+        }
+        pub fn split_inclusive<F: FnMut(&T) -> bool>(&self, mut pred: F) -> crate::iter::Lazy<&[T]> {
+            let mut parts = Vec::new();
+            let mut start = 0;
+            for i in 0..self.len() {
+                if pred(&self[i]) { parts.push(&self[start..i + 1]); start = i + 1; }
+            }
+            if start < self.len() { parts.push(&self[start..]); }
+            crate::intrinsics::lazy_elements(parts)
+        }
+        pub fn rsplit_inclusive<F: FnMut(&T) -> bool>(&self, pred: F) -> crate::iter::Lazy<&[T]> {
+            let mut parts: Vec<&[T]> = self.split_inclusive(pred).collect();
+            parts.reverse();
+            crate::intrinsics::lazy_elements(parts)
+        }
+        pub fn first_chunk<const N: usize>(&self) -> Option<&[T; N]> {
+            if self.len() < N { None } else { Some(unsafe { &*(self.as_ptr() as *const [T; N]) }) }
+        }
+        pub fn first_chunk_mut<const N: usize>(&mut self) -> Option<&mut [T; N]> {
+            if self.len() < N { None } else { Some(unsafe { &mut *(self.as_mut_ptr() as *mut [T; N]) }) }
+        }
+        pub fn last_chunk<const N: usize>(&self) -> Option<&[T; N]> {
+            if self.len() < N { None } else { self[self.len() - N..].first_chunk::<N>() }
+        }
+        pub fn last_chunk_mut<const N: usize>(&mut self) -> Option<&mut [T; N]> {
+            let len = self.len();
+            if len < N { None } else { self[len - N..].first_chunk_mut::<N>() }
+        }
+        pub fn split_first_chunk<const N: usize>(&self) -> Option<(&[T; N], &[T])> {
+            if self.len() < N { return None; }
+            let (first, rest) = self.split_at(N);
+            Some((first.first_chunk::<N>().unwrap(), rest))
+        }
+        pub fn split_last_chunk<const N: usize>(&self) -> Option<(&[T], &[T; N])> {
+            if self.len() < N { return None; }
+            let (rest, last) = self.split_at(self.len() - N);
+            Some((rest, last.first_chunk::<N>().unwrap()))
+        }
+        pub fn as_chunks<const N: usize>(&self) -> (&[[T; N]], &[T]) {
+            let (multiple, rest) = self.split_at(self.len() / N * N);
+            (crate::intrinsics::slice_regroup(multiple, N), rest)
+        }
+        pub fn as_rchunks<const N: usize>(&self) -> (&[T], &[[T; N]]) {
+            let (rest, multiple) = self.split_at(self.len() % N);
+            (rest, crate::intrinsics::slice_regroup(multiple, N))
+        }
+        pub fn fill_with<F: FnMut() -> T>(&mut self, mut f: F) {
+            for item in self.iter_mut() { *item = f(); }
+        }
+        pub fn swap_with_slice(&mut self, other: &mut [T]) {
+            if self.len() != other.len() { panic!("destination and source slices have different lengths"); }
+            for i in 0..self.len() { crate::mem::swap(&mut self[i], &mut other[i]); }
+        }
+        pub fn copy_within<R: crate::ops::RangeBounds>(&mut self, src: R, dest: usize) where T: Copy {
+            let (start, end) = crate::intrinsics::range_resolve(src, self.len());
+            if dest > self.len() - (end - start) { panic!("dest is out of bounds"); }
+            let copied = self[start..end].to_vec();
+            self[dest..dest + copied.len()].copy_from_slice(&copied);
+        }
+        pub fn split_at_checked(&self, mid: usize) -> Option<(&[T], &[T])> {
+            if mid <= self.len() { Some(self.split_at(mid)) } else { None }
+        }
+        pub fn split_at_mut_checked(&mut self, mid: usize) -> Option<(&mut [T], &mut [T])> {
+            if mid <= self.len() { Some(self.split_at_mut(mid)) } else { None }
+        }
+        pub fn strip_prefix(&self, prefix: &[T]) -> Option<&[T]> where T: PartialEq {
+            if self.starts_with(prefix) { Some(&self[prefix.len()..]) } else { None }
+        }
+        pub fn strip_suffix(&self, suffix: &[T]) -> Option<&[T]> where T: PartialEq {
+            if self.ends_with(suffix) { Some(&self[..self.len() - suffix.len()]) } else { None }
+        }
+        pub fn is_sorted(&self) -> bool where T: PartialOrd { self.iter().is_sorted() }
+        pub fn is_sorted_by<F: FnMut(&T, &T) -> bool>(&self, mut compare: F) -> bool {
+            self.windows(2).all(|pair| compare(&pair[0], &pair[1]))
+        }
+        pub fn is_sorted_by_key<K: PartialOrd, F: FnMut(&T) -> K>(&self, f: F) -> bool { self.iter().map(f).is_sorted() }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7546,6 +7834,12 @@ pub mod array {
         type Error = TryFromSliceError;
         fn try_from(value: &[T]) -> Result<[T; N], TryFromSliceError> {
             if value.len() == N { Ok(collect_exact(value.iter().copied())) } else { Err(TryFromSliceError(())) }
+        }
+    }
+    impl<'a, T, const N: usize> TryFrom<&'a [T]> for &'a [T; N] {
+        type Error = TryFromSliceError;
+        fn try_from(value: &'a [T]) -> Result<&'a [T; N], TryFromSliceError> {
+            if value.len() == N { Ok(unsafe { &*(value.as_ptr() as *const [T; N]) }) } else { Err(TryFromSliceError(())) }
         }
     }
 }

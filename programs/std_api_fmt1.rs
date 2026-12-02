@@ -1,0 +1,50 @@
+fn main() {
+use std::fmt::Write;
+let mut s = String::new();
+write!(s, "{}-{:>5}", 1, "ab").unwrap();
+writeln!(s, "|{:^7}|", "mid").unwrap();
+print!("{}", s);
+println!("{}", format_args!("{} {}", 1, 2));
+let w = 8; let p = 3;
+println!("[{:w$.p$}] [{:>1$}] [{:.*}] [{:>width$}]", 3.14159, 7, 2, 1.23456, "r", width = w);
+println!("[{:*^9}] [{:─<6}] [{:é>4}]", "hi", "ab", 1);
+println!("[{:+05}] [{:05}] [{:<05}] [{:^+8.2}]", 42, -42, 7, 1.5);
+println!("[{:#x}] [{:#X}] [{:#o}] [{:#b}] [{:#010x}] [{:08b}]", 255, 255, 8, 5, 255, 5u8);
+println!("[{:x}] [{:X}]", -1i8, 3000u32);
+println!("[{:e}] [{:E}] [{:e}] [{:.2e}]", 1234, 1500u64, 0, 123456);
+println!("[{:?}] [{:?}]", "tab\t\"q\"\\ é\u{0}\u{7f}\r\n", '\u{301}');
+println!("[{:#?}]", (1, "a"));
+#[derive(Debug)] struct P { x: i32, y: Vec<u8> }
+#[derive(Debug)] struct U;
+#[derive(Debug)] struct T(i32, String);
+#[derive(Debug)] enum E { A, B { v: i32 }, C(u8) }
+println!("{:?} {:?} {:?}", P { x: 1, y: vec![2] }, U, T(3, "s".into()));
+println!("{:#?}", P { x: 1, y: vec![2, 3] });
+println!("{:?} {:?} {:#?}", E::A, E::B { v: 2 }, E::C(9));
+println!("{:10?}|{:<8?}|{:+?}", Some(1), "x", 5);
+println!("{:5}|{:<5}|{:^5}|{:>5}", true, 'c', "é", 1.5);
+println!("{:.3}|{:8.3}|{:.0}", "abcdef", "abcdef", "abc");
+println!("{:?} {:?}", 1.0f64, 0.1f32);
+println!("{:#?}", vec![(1, 'a')]);
+println!("{:#?}", std::collections::BTreeMap::from([(1, "a")]));
+println!("{:?}", std::collections::BTreeSet::from(["x"]));
+println!("{:08.3} {:+.2e}", -3.14159, 12345.678);
+println!("{0} {0:?} {name}", "n", name = "nm");
+let name = "cap"; println!("{name:>6} {name:?}");
+println!("{{}} {:%>4}", 5);
+println!("{:>+8.2?}", 2.0f64);
+println!("{:#06b}", -1i8 as u8);
+println!("{:width$.prec$e}", 1234.5, width = 12, prec = 2);
+println!("{}", format!("{:?}", ()));
+println!("{:?}", ((), (1,), [(); 2]));
+println!("{:?}", "multi\nline");
+println!("{:?}", String::from("\u{1F600}\u{200d}"));
+println!("{:>10}", format!("{:?}", Some("x")));
+println!("{:?} {:?}", i128::MAX, -0.0f64);
+println!("{:5}|{:<5}|", 1u8, -1i64);
+println!("{:e}", 1e100f64);
+println!("{:e}", 123.0f32);
+println!("{:.3e}", 0.00012345f64);
+println!("{:x?}", vec![255, 16]);
+println!("{:#X?}", [10u8]);
+}

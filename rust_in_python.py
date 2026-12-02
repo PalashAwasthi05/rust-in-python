@@ -20,12 +20,15 @@ from dataclasses import replace as dataclass_replace
 from decimal import Decimal
 from fractions import Fraction
 import functools
+import gc
+import hashlib
 import itertools
 import json
 import math
 import operator
 import os
 from pathlib import Path
+import pickle
 import re
 import signal
 import string
@@ -330,6 +333,9 @@ class OpaqueFragment:
     token: Token
     fragment: str
     items: tuple
+
+
+FAST_REPLACE.update((TokenGroup, OpaqueFragment))
 
 
 def token_trees(tokens):
@@ -1101,6 +1107,20 @@ impl {T} {
     pub fn checked_sub_unsigned(self, rhs: {U}) -> Option<{T}>;
     pub fn checked_add_unsigned(self, rhs: {U}) -> Option<{T}>;
     pub fn is_multiple_of(self, rhs: {T}) -> bool;
+    pub fn to_be(self) -> {T} { self.swap_bytes() }
+    pub fn to_le(self) -> {T} { self }
+    pub fn from_be(x: {T}) -> {T} { x.swap_bytes() }
+    pub fn from_le(x: {T}) -> {T} { x }
+    pub fn cast_unsigned(self) -> {U} { self as {U} }
+    pub fn cast_signed(self) -> {S} { self as {S} }
+    pub fn unbounded_shl(self, rhs: u32) -> {T} { if rhs < {T}::BITS { self << rhs } else { 0 } }
+    pub fn unbounded_shr(self, rhs: u32) -> {T} { if rhs < {T}::BITS { self >> rhs } else { self >> ({T}::BITS - 1) >> 1 } }
+    pub fn strict_add(self, rhs: {T}) -> {T} { self + rhs }
+    pub fn strict_sub(self, rhs: {T}) -> {T} { self - rhs }
+    pub fn strict_mul(self, rhs: {T}) -> {T} { self * rhs }
+    pub fn strict_div(self, rhs: {T}) -> {T} { self / rhs }
+    pub fn strict_rem(self, rhs: {T}) -> {T} { self % rhs }
+    pub fn strict_pow(self, exp: u32) -> {T} { self.pow(exp) }
 }
 impl crate::str::FromStr for {T} {
     type Err = crate::num::ParseIntError;
@@ -1124,6 +1144,10 @@ impl {T} {
     pub fn div_ceil(self, rhs: {T}) -> {T} {
         let quotient = self / rhs;
         if self % rhs > 0 { quotient + 1 } else { quotient }
+    }
+    pub fn checked_next_multiple_of(self, rhs: {T}) -> Option<{T}> {
+        if rhs == 0 { return None; }
+        match self % rhs { 0 => Some(self), remainder => self.checked_add(rhs - remainder) }
     }
 }
 """
@@ -1173,6 +1197,22 @@ impl {T} {
     pub fn is_sign_positive(self) -> bool;
     pub fn is_sign_negative(self) -> bool;
     pub fn is_normal(self) -> bool;
+    pub fn is_subnormal(self) -> bool { self.classify() == crate::num::FpCategory::Subnormal }
+    pub fn classify(self) -> crate::num::FpCategory {
+        if self.is_nan() { crate::num::FpCategory::Nan }
+        else if self.is_infinite() { crate::num::FpCategory::Infinite }
+        else if self == 0.0 { crate::num::FpCategory::Zero }
+        else if self.is_normal() { crate::num::FpCategory::Normal }
+        else { crate::num::FpCategory::Subnormal }
+    }
+    pub fn midpoint(self, other: {T}) -> {T};
+    pub fn next_up(self) -> {T} {
+        if self.is_nan() || self == {T}::INFINITY { return self; }
+        if self == 0.0 { return {T}::from_bits(1); }
+        let bits = self.to_bits();
+        {T}::from_bits(if self > 0.0 { bits + 1 } else { bits - 1 })
+    }
+    pub fn next_down(self) -> {T} { -(-self).next_up() }
     pub fn total_cmp(&self, other: &{T}) -> crate::cmp::Ordering;
     pub fn to_bits(self) -> {B};
     pub fn from_bits(bits: {B}) -> {T};
@@ -1194,6 +1234,8 @@ SCALAR_STD = "pub mod num {\n    pub use crate::num_wrapping::{Saturating, Wrapp
     pub struct ParseIntError { kind: IntErrorKind }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum IntErrorKind { Empty, InvalidDigit, PosOverflow, NegOverflow, Zero }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FpCategory { Nan, Infinite, Zero, Subnormal, Normal }
     impl ParseIntError {
         pub fn kind(&self) -> &IntErrorKind { &self.kind }
     }
@@ -1302,13 +1344,33 @@ def integer_conversions():
             "    use crate::num::TryFromIntError;\n    " + "\n    ".join(lines) + "\n}\n")
 
 
+RUN_GC_THRESHOLDS = gc.get_threshold()
+COMPILE_GC_THRESHOLD = 50_000
 STD_SOURCE = Path(__file__).with_name("std.rs").read_text(encoding="utf-8") + SCALAR_STD + integer_conversions()
 
 
 @functools.lru_cache(maxsize=None)
 def std_token_trees(edition):
-    """The standard library's token trees, lexed once per edition and process: tokens and trees are immutable."""
-    return token_trees(lex(STD_SOURCE, edition=edition, source_file="<std>"))[0]
+    """The standard library's token trees, lexed once per edition and process: tokens and trees are immutable.
+    They are also pickled to the user cache directory, keyed on the interpreter source, the standard library,
+    the edition, the Python version and the module name the classes pickle under, so later runs skip lexing;
+    an unreadable or unwritable cache is ignored."""
+    digest = hashlib.sha256(b"\0".join((Path(__file__).read_bytes(), STD_SOURCE.encode(), edition.encode(),
+                                         sys.version.encode(), __name__.encode()))).hexdigest()[:32]
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "rust-in-python" / f"std-{digest}.pickle"
+    try:
+        return pickle.loads(cache.read_bytes())
+    except Exception:
+        pass
+    trees = token_trees(lex(STD_SOURCE, edition=edition, source_file="<std>"))[0]
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        partial = cache.with_name(f"{cache.name}.{os.getpid()}")
+        partial.write_bytes(pickle.dumps(trees, protocol=pickle.HIGHEST_PROTOCOL))
+        os.replace(partial, cache)
+    except (OSError, pickle.PicklingError, RecursionError):
+        pass
+    return trees
 
 ITERATOR = MODULE_SEPARATOR.join(("std", "iter", "Iterator"))
 INTO_ITERATOR = MODULE_SEPARATOR.join(("std", "iter", "IntoIterator"))
@@ -2616,6 +2678,13 @@ def is_static_str(annotation):
     return is_str_reference(annotation) and is_static_reference(annotation)
 
 
+def named_result_lifetime(result):
+    """The lifetimes a function type declares in scope for its result, like `'a` in `dyn Fn() -> &'a T`."""
+    if isinstance(result, ReferenceType) and result.lifetime:
+        return {result.lifetime: set()}
+    return {}
+
+
 def is_static_reference(annotation):
     return isinstance(annotation, ReferenceType) and not annotation.mutable and annotation.lifetime == "'static"
 
@@ -2625,6 +2694,10 @@ def contained_references(annotation, seen=()):
     struct or enum with reference fields holds in its type arguments and fields."""
     if isinstance(annotation, ReferenceType):
         yield annotation
+        return
+    if isinstance(annotation, DynType) and annotation.lifetime:
+        # A trait object bounded by a lifetime, like `Box<dyn Fn() + 'a>`, may hold borrows for that lifetime.
+        yield ReferenceType(annotation, False, annotation.lifetime)
         return
     if borrowing_iterator(annotation):
         # A built-in iterator over a borrowed collection, like `s.chars()` inside Peekable, borrows its source.
@@ -3678,6 +3751,8 @@ class DynType:
     trait: str
     bindings: tuple = ()
     arguments: tuple = ()
+    # A non-'static lifetime bound, like `'a` in `dyn Fn() + 'a`, which a value of the type borrows for.
+    lifetime: str | None = field(default=None, compare=False)
 
     def __str__(self):
         if self.arguments:
@@ -3881,6 +3956,10 @@ def overlapping_types(first, second):
         return len(first.elements) == len(second.elements) and all(
             overlapping_types(a, b) for a, b in zip(first.elements, second.elements)
         )
+    if isinstance(first, ReferenceType) and isinstance(second, ReferenceType):
+        return first.mutable == second.mutable and overlapping_types(first.inner, second.inner)
+    if isinstance(first, SliceType) and isinstance(second, SliceType):
+        return overlapping_types(first.element, second.element)
     return first == second
 
 
@@ -4009,7 +4088,7 @@ def substitute(annotation, arguments, *, defer_const=False):
     if isinstance(annotation, DynType):
         return DynType(annotation.trait, tuple((name, substitute(value, arguments))
                                                 for name, value in annotation.bindings),
-                       tuple(substitute(value, arguments) for value in annotation.arguments))
+                       tuple(substitute(value, arguments) for value in annotation.arguments), annotation.lifetime)
     return arguments.get(annotation, annotation)
 
 
@@ -4028,6 +4107,8 @@ class Program:
     default_variants: dict = field(default_factory=dict)
     traits: dict = field(default_factory=dict)
     impls: list = field(default_factory=list)
+    impls_by_trait: dict = field(default_factory=dict)
+    impls_indexed: int = 0
     call_functions: dict = field(default_factory=dict)
     dispatches: dict = field(default_factory=dict)
     traits_in_scope: dict = field(default_factory=dict)
@@ -4362,9 +4443,11 @@ class Program:
         key = (annotation, trait, arguments_wanted)
         if key in seen:
             return None
-        for impl in self.impls:
-            if impl.trait != trait:
-                continue
+        if self.impls_indexed != len(self.impls):
+            self.impls_by_trait, self.impls_indexed = {}, len(self.impls)
+            for impl in self.impls:
+                self.impls_by_trait.setdefault(impl.trait, []).append(impl)
+        for impl in self.impls_by_trait.get(trait, ()):
             arguments = {}
             matched = match_types(impl.target, annotation, impl.parameters, arguments)
             if matched and arguments_wanted is not None:
@@ -4907,11 +4990,14 @@ class Parser:
                     if not self.accept(","):
                         break
                 self.expect(">")
+            lifetime = None
             while self.current.text == "+" and (is_lifetime(self.peek()) or self.peek() in {"Send", "Sync", "Unpin"}):
-                # Auto traits and lifetime bounds on trait objects do not change behaviour here.
+                # Auto traits do not change behaviour here.
                 self.advance()
-                self.advance()
-            return DynType(trait, tuple(sorted(bindings)), tuple(arguments))
+                bound = self.advance().text
+                if is_lifetime(bound) and bound != "'static":
+                    lifetime = bound if bound != "'_" else ERASED_LIFETIME
+            return DynType(trait, tuple(sorted(bindings)), tuple(arguments), lifetime)
         if token.text == "Self" and self.self_type is not None:
             if self.accept("::"):
                 return self.associated_projection(self.self_type, self.current_trait)
@@ -4946,8 +5032,6 @@ class Parser:
                 return STATIC_STR
             if static_string and not lifetime:
                 raise token.error("missing lifetime specifier")
-            if lifetime and lifetime.text == "'static" and mutable:
-                raise lifetime.error("mutable 'static references are unsupported")
             if lifetime and lifetime.text != "'static" and (signature is None or lifetime.text not in signature):
                 raise lifetime.error(f"undeclared or unsupported lifetime {lifetime.text}")
             return ReferenceType(self.type_name(signature=signature), mutable, lifetime.text if lifetime else None)
@@ -8409,6 +8493,9 @@ class Checker:
         self.trait_obligations = []
         self.pending_selections = []
         self.error_conversions = []
+        self.constant_bindings = {}
+        self.constant_names = {}
+        self.path_receivers = {}
         self.mutable_places = set()
         self.deref_sources = {}
         self.pretyped = {}
@@ -8634,9 +8721,42 @@ class Checker:
             declaration = self.program.types.get(name) if isinstance(name, str) else None
             return declaration is not None and declaration[0].module[:1] != STD_ROOT
 
-        verdicts = [local(kind) for kind in (impl.target, *impl.trait_arguments)]
-        # Impls over bare type parameters are left alone rather than risk rejecting valid blanket impls.
-        return None not in verdicts and not any(verdicts)
+        for kind in (impl.target, *impl.trait_arguments):
+            verdict = local(kind)
+            if verdict:
+                return None
+            if verdict is None:
+                while isinstance(kind, ReferenceType) or is_box(kind):
+                    kind = kind.inner if isinstance(kind, ReferenceType) else kind.arguments[0]
+                return (f"type parameter `{kind}` must be used as an argument to some local type "
+                        f"(e.g., `MyStruct<{kind}>`)")
+        return "only traits defined in the current crate can be implemented for types defined outside of the crate"
+
+    def disjoint_by_bounds(self, general, specific):
+        '''Whether 'impl<X: Local> T for Vec<X>' cannot cover 'impl T for Vec<String>': the concrete type fails a
+        bound that no other crate can add, because the bound's trait or the type is local.'''
+        found = {}
+        templates = (general.target, *self.program.trait_arguments(general.trait, general.trait_arguments,
+                                                                   general.target))
+        actuals = (specific.target, *self.program.trait_arguments(specific.trait, specific.trait_arguments,
+                                                                  specific.target))
+        if not all(template is None or actual is None or match_types(template, actual, general.parameters, found)
+                   for template, actual in zip(templates, actuals)):
+            return False
+        for parameter, value in found.items():
+            if not isinstance(parameter, TypeParameter) or any(
+                    isinstance(part, TypeParameter) for part in type_leaves(value)):
+                continue
+            name = value.name if isinstance(value, AppliedType) else value
+            declaration = self.program.types.get(name) if isinstance(name, str) else None
+            local_type = declaration is not None and declaration[0].module[:1] != STD_ROOT
+            for bound in parameter.bounds:
+                definition = self.program.traits.get(bound)
+                local_trait = definition is not None and definition.name.module[:1] != STD_ROOT
+                if (local_trait or local_type) and bound not in {"?Sized", "Sized"} and not self.program.implements(
+                        value, bound):
+                    return True
+        return False
 
     def check_implementations(self):
         for trait in self.program.traits.values():
@@ -8671,9 +8791,8 @@ class Checker:
                 name = owner.name if isinstance(owner, AppliedType) else owner
                 if name in {OPTION, RESULT} or name not in self.program.types:
                     raise impl.token.error("Termination can only be implemented for a type defined in this crate")
-            if impl.trait is not None and impl.token.module[:1] != STD_ROOT and self.orphan(impl):
-                raise impl.token.error("only traits defined in the current crate can be implemented for types "
-                                       "defined outside of the crate")
+            if impl.trait is not None and impl.token.module[:1] != STD_ROOT and (message := self.orphan(impl)):
+                raise impl.token.error(message)
             target_parameters = set(self.type_parts(impl.target))
             for argument in impl.trait_arguments:
                 target_parameters.update(type_leaves(argument))
@@ -8693,7 +8812,9 @@ class Checker:
                         overlapping_types(first, second) for first, second in zip(
                             self.program.trait_arguments(impl.trait, previous.trait_arguments, previous.target),
                             self.program.trait_arguments(impl.trait, impl.trait_arguments, impl.target))):
-                    if impl.trait or previous.methods.keys() & impl.methods.keys():
+                    if (impl.trait or previous.methods.keys() & impl.methods.keys()) and not any(
+                            self.disjoint_by_bounds(general, specific) for general, specific in ((previous, impl),
+                                                                                                (impl, previous))):
                         raise impl.token.error("conflicting implementations")
             if impl.trait is None or impl.trait in {"Send", "Sync"} and not impl.methods:
                 continue
@@ -8844,7 +8965,7 @@ class Checker:
             return resolve_const_operands(annotation, self.resolve, defer_const=defer_const)
         if isinstance(annotation, DynType):
             return DynType(annotation.trait, tuple((name, self.resolve(value)) for name, value in annotation.bindings),
-                           tuple(self.resolve(value) for value in annotation.arguments))
+                           tuple(self.resolve(value) for value in annotation.arguments), annotation.lifetime)
         if isinstance(annotation, AssociatedType):
             projected = replace(annotation, owner=self.resolve(annotation.owner),
                                 arguments=tuple(map(self.resolve, annotation.arguments)),
@@ -9130,6 +9251,10 @@ class Checker:
             if not literal and (isinstance(annotation, TypeVariable) or trait in TRAIT_MODULES or not any(
                     isinstance(part, TypeVariable) for part in type_leaves(annotation))):
                 continue
+            if isinstance(annotation, TypeVariable) and self.builtin_trait_arguments("i32", trait, ()):
+                # Every integer type has the built-in impl too, so an extra impl like 'Mul<Duration> for u32'
+                # leaves the literal ambiguous until it falls back to i32, as in rustc.
+                continue
             impls = [impl for impl in self.program.impls if impl.trait == trait
                      and may_match_types(impl.target, annotation, impl.parameters)]
             if len(impls) != 1 or literal and any(isinstance(part, TypeParameter) for part in type_leaves(impls[0].target)):
@@ -9256,7 +9381,10 @@ class Checker:
             source, target = self.resolve(source), self.resolve(target)
             if source == target:
                 continue
-            if self.program.implementation(target, CONVERT_FROM, arguments_wanted=(source,)) is None:
+            if self.program.implementation(target, CONVERT_FROM, arguments_wanted=(source,)) is None and not (
+                    isinstance(target, TypeParameter) and any(
+                        binding.item == ARGS_ITEM and binding.bound == CONVERT_FROM and expected == TupleType((source,))
+                        for binding, expected in target.associated_bindings.items())):
                 raise token.error(f"? cannot convert {source} into {target}")
             self.program.try_conversions[id(expr)] = (source, target)
         for receiver, trait, arguments, token in self.trait_obligations:
@@ -9295,7 +9423,12 @@ class Checker:
             function = self.program.call_functions[id(expr)]
             function.params = [(name, mutable, self.resolve(kind)) for name, mutable, kind in function.params]
             function.result = self.resolve(function.result)
-            function.return_inputs = Parser.return_inputs(function.name, function.params, function.result, {})
+            try:
+                function.return_inputs = Parser.return_inputs(function.name, function.params, function.result,
+                                                              named_result_lifetime(function.result))
+            except RustError:
+                # A closure call's result may borrow from its captures, which the call carries instead.
+                function.return_inputs = ()
 
     def constant_integer(self, expr):
         """The value of an integer operand built only from literals, or None."""
@@ -9305,6 +9438,10 @@ class Checker:
             return None
         if expr.kind == "literal" and type(expr.args[1]) is int:
             return expr.args[1]
+        if expr.kind == "name" and id(expr) in self.constant_names:
+            return self.constant_integer(self.constant_names[id(expr)])
+        if expr.kind == "name" and expr.token.text in {f"{annotation}::MIN", f"{annotation}::MAX"}:
+            return INTEGER_BOUNDS[annotation][expr.token.text.endswith("MAX")] - expr.token.text.endswith("MAX")
         if expr.kind == "unary" and expr.token.text == "-":
             value = self.constant_integer(expr.args[0])
             return None if value is None else -value
@@ -9331,18 +9468,25 @@ class Checker:
                     raise expr.token.error("this operation will panic at runtime: index out of bounds: "
                                            f"the length is {length.value} but the index is {index}")
                 continue
-            if expr.kind != "binary":
-                continue
             annotation = self.program.expr_types.get(id(expr))
-            if annotation not in INTEGER_TYPES:
+            if expr.kind == "unary" and annotation in INTEGER_TYPES and "arithmetic_overflow" not in ALLOWED_LINTS:
+                if self.constant_integer(expr.args[0]) == INTEGER_BOUNDS[annotation][0]:
+                    raise expr.token.error(f"this arithmetic operation will overflow: attempt to negate "
+                                           f"`{annotation}::MIN`, which would overflow")
+                continue
+            if expr.kind != "binary" or annotation not in INTEGER_TYPES:
                 continue
             right = self.constant_integer(expr.args[1])
             if right is None:
                 continue
             if word in {"/", "%"}:
+                action = "divide" if word == "/" else "calculate the remainder of"
                 if right == 0 and "unconditional_panic" not in ALLOWED_LINTS:
-                    action = "divide" if word == "/" else "calculate the remainder of"
                     raise expr.token.error(f"this operation will panic at runtime: attempt to {action} by zero")
+                if (right == -1 and self.constant_integer(expr.args[0]) == INTEGER_BOUNDS[annotation][0]
+                        and "unconditional_panic" not in ALLOWED_LINTS):
+                    raise expr.token.error(f"this operation will panic at runtime: attempt to {action} "
+                                           f"`{annotation}::MIN` by -1, which would overflow")
                 continue
             if "arithmetic_overflow" in ALLOWED_LINTS:
                 continue
@@ -9452,7 +9596,7 @@ class Checker:
             self.check_type(annotation.result, token, allow_never=True)
             if isinstance(annotation.result, ReferenceType):
                 params = [(token, False, kind) for kind in annotation.parameters]
-                Parser.return_inputs(token, params, annotation.result, {})
+                Parser.return_inputs(token, params, annotation.result, named_result_lifetime(annotation.result))
             return
         if isinstance(annotation, IteratorType):
             self.check_type(annotation.item, token)
@@ -10649,6 +10793,8 @@ class Checker:
                     return self.constant_type(expr, scope, expected)
             binding = self.local_binding(scope, token)
             if binding is not None:
+                if id(binding) in self.constant_bindings:
+                    self.constant_names[id(expr)] = self.constant_bindings[id(binding)][1]
                 captures = CaptureContext.of_capture(scope, token)
                 if captures is not None:
                     captures.uses[token.key] = captures.uses.get(token.key, 0) + 1
@@ -10831,6 +10977,8 @@ class Checker:
                 if parameter and (name in scope.bindings or name in scope.parent.bindings):
                     raise token.error(f"duplicate parameter {token.binding(name).text!r}")
                 scope.bindings[name] = Binding(kind, mutable)
+                if source.kind == "bind" and not mutable and value is not None and not parameter:
+                    self.constant_bindings[id(scope.bindings[name])] = (scope.bindings[name], value)
             return NEVER if actual == NEVER else "()"
         if kind == "discard":
             value, requires_unit = args
@@ -10909,6 +11057,8 @@ class Checker:
             if actual in INTEGER_TYPES:
                 if token.text == "-" and INTEGER_BOUNDS[actual][0] == 0:
                     raise token.error(f"cannot negate {actual} with '-'")
+                if token.text == "-" and token.source_file != "<std>":
+                    self.constant_lints.append((expr, None))
                 return actual
             if isinstance(actual, TypeVariable):
                 self.unary_operands.append((actual, token))
@@ -11523,7 +11673,13 @@ class Checker:
             CaptureContext.mark_mutable(scope, expr.args[0])
         token = expr.token
         params = [(replace(token, text="_"), False, kind) for kind in callee.parameters]
-        inputs = Parser.return_inputs(token, params, callee.result, {})
+        try:
+            inputs = Parser.return_inputs(token, params, callee.result, named_result_lifetime(callee.result))
+        except RustError:
+            if closure is None:
+                raise
+            # A closure's result may borrow from its captures, which the call carries instead.
+            inputs = ()
         self.program.call_functions[id(expr)] = Function(token, params, callee.result, None, inputs)
         self.indirect_calls.append(expr)
         return self.check_call(expr, scope, expected, callee.parameters, callee.result, {})
@@ -11614,12 +11770,20 @@ class Checker:
             return NEVER
         base = actual.inner if isinstance(actual, ReferenceType) else actual
         base = self.resolve(base)
+        if (name in {"get", "get_mut"} and len(rest) == 1 and rest[0].kind == "range_value"
+                and (isinstance(base, (SliceType, ArrayType)) or isinstance(base, AppliedType) and base.name == VEC)):
+            expr.token = replace(expr.token, text=f"{name}_range")
+            return self.method_type(expr, scope, expected)
         if isinstance(base, TypeVariable) and (base.integer_literal or base.float_literal):
             representative = "f64" if base.float_literal else "i32"
             if not any(name in trait.methods and self.implements(representative, trait_name)
                        for trait_name, trait in self.program.traits.items()):
-                self.require(base, representative, expr.token)
-                base = representative
+                if id(expr) in self.path_receivers:
+                    base = self.path_receivers[id(expr)]
+                    self.require(actual.inner if isinstance(actual, ReferenceType) else actual, base, expr.token)
+                else:
+                    kind = "float" if base.float_literal else "integer"
+                    raise expr.token.error(f"can't call method `{name}` on ambiguous numeric type `{{{kind}}}`")
         if base in FLOAT_TYPES and name in {*FLOAT_PREDICATES, "abs", "sqrt"} and not rest and expr.type_arguments is None:
             if isinstance(actual, ReferenceType):
                 original = Expr("deref", original.token, (original, False))
@@ -12312,9 +12476,14 @@ class Checker:
                     continue
                 found = {}
                 declared = self.program.trait_arguments(trait, impl.trait_arguments, impl.target)
-                if loose_match(impl.target, receiver, impl.parameters, found) and all(
-                        template is None or loose_match(template, argument, impl.parameters, found)
-                        for template, argument in zip(declared, arguments)):
+                if all(template is None or loose_match(template, argument, impl.parameters, found)
+                       for template, argument in zip(declared, arguments)) and loose_match(
+                        impl.target, receiver, impl.parameters, found) and not any(
+                        (isinstance(value, (SliceType, DynType)) or value == "str") and "?Sized" not in parameter.bounds
+                        or not any(isinstance(part, TypeVariable) for part in type_leaves(value))
+                        and not all(self.implements(value, bound) for bound in parameter.bounds if bound != "?Sized")
+                        for parameter, value in found.items() if isinstance(parameter, TypeParameter)
+                        and not parameter.const_type):
                     matches.append((impl, declared))
             if len(matches) != 1:
                 self.pending_selections.append(entry)
@@ -12392,6 +12561,7 @@ class Checker:
                 if not traits:
                     # Built-in methods like `str::len(s)` or `f64::sqrt(x)` take their receiver first.
                     method = Expr("method", replace(expr.token, text=name), expr.args)
+                    self.path_receivers[id(method)] = owner
                     result = self.method_type(method, scope, expected)
                     expr.kind, expr.token, expr.args = method.kind, method.token, method.args
                     for table in (self.program.call_types, self.program.call_functions, self.program.dispatches):
@@ -12754,16 +12924,19 @@ class Checker:
     def literal_compare(self, left, right, trait, token):
         """`price == 499` with `impl PartialEq<i64> for Cents`: the literal takes the one numeric type compared with."""
         left, right = self.resolve(left), self.resolve(right)
-        if (not isinstance(right, TypeVariable) or not (right.integer_literal or right.float_literal)
-                or isinstance(left, TypeVariable) or left in PRIMITIVES):
+        flipped = isinstance(left, TypeVariable) and not isinstance(right, TypeVariable)
+        literal, other = (left, right) if flipped else (right, left)
+        if (not isinstance(literal, TypeVariable) or not (literal.integer_literal or literal.float_literal)
+                or isinstance(other, TypeVariable) or other in PRIMITIVES):
             return
-        if not isinstance(left, (str, AppliedType)) or self.program.layout(left) is None:
+        if not isinstance(other, (str, AppliedType)) or self.program.layout(other) is None:
             return
-        numbers = FLOAT_TYPES if right.float_literal else INTEGER_TYPES
+        numbers = FLOAT_TYPES if literal.float_literal else INTEGER_TYPES
         matches = [kind for kind in numbers
-                   if self.program.implementation(left, trait, arguments_wanted=(kind,)) is not None]
+                   if (self.program.implementation(kind, trait, arguments_wanted=(other,)) if flipped
+                       else self.program.implementation(other, trait, arguments_wanted=(kind,))) is not None]
         if len(matches) == 1:
-            self.require(right, matches[0], token)
+            self.require(literal, matches[0], token)
 
     def binary_type(self, token, left, right):
         word = token.text
@@ -12947,10 +13120,12 @@ class MoveState:
     written: frozenset = frozenset()
     # (reference local, borrowed local) pairs recorded when a borrow is assigned to a local.
     pointing: frozenset = frozenset()
+    # Locals still holding their whole value on some path, which a drop flag drops at scope end.
+    present: frozenset = frozenset()
 
     def merge(self, other):
         return MoveState(self.missing | other.missing, self.written | other.written,
-                         self.pointing | other.pointing)
+                         self.pointing | other.pointing, self.present | other.present)
 
     def transfer(self, effect):
         if effect is None:
@@ -12959,24 +13134,26 @@ class MoveState:
         if kind == "write" and place.holder:
             return self
         if kind == "move":
-            return MoveState(self.missing | {(place, "moved")}, self.written, self.pointing)
+            present = self.present if place.fields else self.present - {place.local}
+            return MoveState(self.missing | {(place, "moved")}, self.written, self.pointing, present)
         if kind == "points_to":
             pointing = frozenset(item for item in self.pointing if item[0] is not place.local)
             return MoveState(self.missing, self.written,
-                             pointing | {(place.local, origin) for origin in effect.roots})
+                             pointing | {(place.local, origin) for origin in effect.roots}, self.present)
         if kind == "storage_dead":
             # References assigned a borrow of a local that goes out of scope dangle from here on.
             dangling = {(Place(local), f"dangling:{origin.token.text}")
                         for local, origin in self.pointing if origin is place.local}
             pointing = frozenset(item for item in self.pointing if place.local not in item)
-            return MoveState(self.missing | dangling, self.written, pointing)
+            return MoveState(self.missing | dangling, self.written, pointing, self.present)
         if kind in {"declare", "uninitialized", "write"}:
             missing = frozenset(item for item in self.missing if not place.contains(item[0]))
             pointing = self.pointing if place.fields else frozenset(
                 item for item in self.pointing if item[0] is not place.local)
             if kind == "uninitialized":
-                return MoveState(missing | {(place, "uninitialized")}, self.written - {place.local}, pointing)
-            return MoveState(missing, self.written | {place.local}, pointing)
+                return MoveState(missing | {(place, "uninitialized")}, self.written - {place.local}, pointing,
+                                 self.present - {place.local})
+            return MoveState(missing, self.written | {place.local}, pointing, self.present | {place.local})
         return self
 
     def validate(self, effect):
@@ -13164,9 +13341,10 @@ class Ownership:
             found = set()
             locals_used = node.effect.reference_uses()
             if node.effect.kind == "drop_use":
-                # A value moved away on some path, like a guard passed to drop(), is not dropped here.
+                # A value moved away on every path, like a guard passed to drop(), is not dropped here; one moved
+                # on only some paths is dropped through its drop flag on the others.
                 local = node.effect.place.local
-                if not any(item.local is local and not item.fields for item, _ in nodes[node].missing):
+                if local in nodes[node].present:
                     locals_used = {local}
             if node.effect.kind not in {"declare", "uninitialized", "end_temporaries", "storage_dead", "rebind",
                                         "attach"}:
@@ -13626,12 +13804,19 @@ class Ownership:
         constructor = expr.kind == "call" and self.program.constructors.get(token.text) is not None
         temporaries = []
         held = []
+        callee_loan = None
         if expr.kind == "indirect_call":
             pointer, *args = args
             annotation = self.annotation(pointer)
+            if ungroup(pointer).kind == "name":
+                callee_loan = scope.find(ungroup(pointer).token).loan
             if isinstance(annotation, FunctionType) and annotation.closure:
                 closure = self.program.functions[annotation.closure]
                 cursor, lease = self.lower_closure(pointer, scope, cursor, consume=closure.consumes_captures)
+                callee_loan = lease
+                if (lease and lease.mutable and not closure.consumes_captures and isinstance(result_type, ReferenceType)
+                        and result_type.mutable and not self.program.call_functions[id(expr)].return_inputs):
+                    raise token.error("captured variable cannot escape FnMut closure body")
                 if not closure.consumes_captures and any(capture.mutable for capture in closure.captures):
                     receiver = ungroup(pointer)
                     if receiver.kind == "name":
@@ -13749,6 +13934,9 @@ class Ownership:
             # A variant or tuple struct built from borrows, like `Some(&mut x)`, holds their loans.
             loans = tuple(passed.values())
             return cursor, self.merge_loans(loans, any(loan.mutable for loan in loans), from_call=True)
+        if callee_loan and (isinstance(result_type, ReferenceType) or holds_references(result_type)):
+            # A closure or boxed Fn result, like `(|| &v[0])()`, can borrow what the callee captured.
+            return cursor, callee_loan
         return cursor, None
 
     def store_argument_loans(self, function, args, passed, scope, cursor, token):
@@ -13762,6 +13950,10 @@ class Ownership:
         elif not function.params or function.params[0][0].text != "self":
             return cursor
         receiver = ungroup(args[0])
+        while receiver.kind in {"call", "vector_method"} and receiver.args and (
+                any(reference.mutable for reference in contained_references(self.annotation(receiver)))):
+            # A chain like `map.entry(k).or_default().push(r)` stores into the map its receiver chain borrows.
+            receiver = ungroup(receiver.args[0])
         if receiver.kind != "borrow" or not receiver.args[1]:
             return cursor
         target = ungroup(receiver.args[0])
@@ -14097,15 +14289,26 @@ class Ownership:
                 # Keep an address for type-checked expressions in the dead tail.
                 loan = Loan(Place(Local(source.token, annotation.mutable)), annotation.mutable)
                 return self.declare(source, types, scope, cursor, loan=loan)
-            parts = ungroup(value)
-            if (parts.kind == "tuple" and not otherwise and isinstance(pattern.tag, Constructor)
-                    and pattern.tag.path == "" and len(pattern.children) == len(parts.args)
-                    and not pattern.aliases and not pattern.alternatives
-                    and all(child.tag is None and not child.aliases and not child.alternatives
-                            and not child.by_reference for child in pattern.children)):
-                # `let (a, b) = (&mut x, &mut y);` gives each binding only the borrow of its own element.
-                loans = {}
+            def leaves(pattern, parts):
+                if not (parts.kind == "tuple" and isinstance(pattern.tag, Constructor) and pattern.tag.path == ""
+                        and len(pattern.children) == len(parts.args)
+                        and not pattern.aliases and not pattern.alternatives):
+                    return None
+                found = []
                 for child, item in zip(pattern.children, parts.args):
+                    if child.aliases or child.alternatives or child.by_reference:
+                        return None
+                    nested = [(child, item)] if child.tag is None else leaves(child, ungroup(item))
+                    if nested is None:
+                        return None
+                    found += nested
+                return found
+
+            elements = None if otherwise else leaves(pattern, ungroup(value))
+            if elements is not None:
+                # `let ((a, b), c) = ((&mut x, &y), &mut z);` gives each binding only the borrow of its own element.
+                loans = {}
+                for child, item in elements:
                     item_type = self.annotation(item)
                     if isinstance(item_type, ReferenceType):
                         cursor, loans[child.binding] = self.lower_reference(item, scope, cursor, extend_to=scope)
@@ -17471,11 +17674,14 @@ def method_get(interpreter, result, items, index):
         start, stop = interpreter.range_bounds(index, len(items_of(items)))
         if start is None:
             return option(interpreter, result)
-        return option(interpreter, result, SliceAddress(*interpreter.slice_parts(items), start, stop))
+        root, offset = interpreter.slice_parts(items)
+        return option(interpreter, result, SliceAddress(root, offset + start, offset + stop))
     return option(interpreter, result, child(items, index)) if index < len(items_of(items)) else option(interpreter, result)
 
 
 INTRINSICS[".get_mut"] = method_get
+INTRINSICS[".get_range"] = method_get
+INTRINSICS[".get_mut_range"] = method_get
 
 
 @intrinsic
@@ -19170,11 +19376,11 @@ def float_extreme(pick):
 
 
 for _name, _function in {
-    "floor": lambda x: float(math.floor(x)) if math.isfinite(x) else x,
-    "ceil": lambda x: float(math.ceil(x)) if math.isfinite(x) else x,
-    "round": rust_round, "round_ties_even": lambda x: float(round(x)) if math.isfinite(x) else x,
-    "trunc": lambda x: float(math.trunc(x)) if math.isfinite(x) else x,
-    "fract": lambda x: x - math.trunc(x) if math.isfinite(x) else math.nan,
+    "floor": lambda x: math.copysign(math.floor(x), x) if math.isfinite(x) else x,
+    "ceil": lambda x: math.copysign(math.ceil(x), x) if math.isfinite(x) else x,
+    "round": rust_round, "round_ties_even": lambda x: math.copysign(round(x), x) if math.isfinite(x) else x,
+    "trunc": lambda x: math.copysign(math.trunc(x), x) if math.isfinite(x) else x,
+    "fract": lambda x: x - math.copysign(math.trunc(x), x) if math.isfinite(x) else math.nan,
     "cbrt": lambda x: math.copysign(abs(x) ** (1 / 3), x) if math.isfinite(x) else x,
     "powi": safe(lambda x, n: math.pow(x, n)), "powf": safe(math.pow), "exp": safe(math.exp),
     "exp2": safe(lambda x: math.pow(2.0, x)), "exp_m1": safe(math.expm1),
@@ -20808,6 +21014,13 @@ def rust_box_unsized(interpreter, result, value):
     return BoxValue(Address(Binding(value, True)), result.arguments[0])
 
 
+@intrinsic
+def rust_slice_regroup(interpreter, result, items, size):
+    values = items_of(items)
+    return Address(Binding(ArrayValue(tuple(ArrayValue(values[start:start + size])
+                                            for start in range(0, len(values), size))), False))
+
+
 def any_downcast(interpreter, result, this):
     """`<dyn Any>::downcast_ref` and `downcast_mut`: the trait object's data if its concrete type is T."""
     while not isinstance(this, DynAddress) and isinstance(this, Address):
@@ -21458,6 +21671,7 @@ def rust_async_suspend(interpreter, result):
 
 
 def compile_program(source, *, proc_extern=(), extern_source=(), source_path=None, edition="2021"):
+    gc.set_threshold(COMPILE_GC_THRESHOLD, *RUN_GC_THRESHOLDS[1:])
     PROJECTION_BOUNDS.clear()
     TYPE_BOUNDS.clear()
     STATIC_PARAMETERS.clear()
@@ -21509,6 +21723,7 @@ def compile_program(source, *, proc_extern=(), extern_source=(), source_path=Non
     Ownership(program).check()
     program.normalized = {}
     program.layouts = {}
+    gc.set_threshold(*RUN_GC_THRESHOLDS)
     return program
 
 
