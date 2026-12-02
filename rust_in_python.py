@@ -11328,6 +11328,8 @@ class Ownership:
         self.program = program
         self.loops = []
         self.guarded = set()
+        # The loan the items a borrowing receiver yields share, by the loan the receiver holds.
+        self.item_loans = {}
         REFERENCE_HOLDERS.clear()
         for name, (token, constructors) in program.types.items():
             fields = tuple(kind for ctor in constructors for _, kind in ctor.fields)
@@ -11735,11 +11737,17 @@ class Ownership:
             cursor, place = self.lower_address(target, scope, cursor)
             expiring = frozenset()
             if place is None:
-                cursor = self.lower(target, scope, cursor)
+                held = None
+                if borrowing_iterator(self.annotation(target)):
+                    cursor, held = self.lower_iterator(target, scope, cursor)
+                elif holds_references(self.annotation(target)):
+                    cursor, held = self.lower_holding(target, scope, cursor)
+                else:
+                    cursor = self.lower(target, scope, cursor)
                 promoted = (not mutable and self.promotable(target)
                             or place_root(target).kind in {"static_item", "lazy_static"})
                 local = Local(Token("<temporary value>", expr.token.line, expr.token.column),
-                              not promoted, static=promoted)
+                              not promoted, held, static=promoted)
                 place = Place(local)
                 cursor = self.emit(cursor, "declare", place, expr.token)
                 if not promoted:
@@ -11971,6 +11979,18 @@ class Ownership:
             # Option<&T>::ok_or, map, or as_deref pass the borrow of a by-value argument on to their result.
             mutable = any(reference.mutable for reference in contained_references(result_type))
             return cursor, self.merge_loans(tuple(held), mutable, from_call=True)
+        if (function and 0 in passed and function.params and function.params[0][0].text == "self"
+                and not any(contained_references(function.result))
+                and not set(type_leaves(function.result)) & set(function.method_parameters)
+                and (isinstance(result_type, ReferenceType) or holds_references(result_type))
+                and passed[0].place.local.loan):
+            # A result whose references come from the receiver's type, like Iterator::next on `v.iter_mut()`,
+            # borrows what the receiver holds rather than the receiver itself, so moving the receiver stays allowed.
+            held = passed[0].place.local.loan
+            if held not in self.item_loans:
+                self.item_loans[held] = Loan(held.place, held.mutable, held.parents, possible=held.possible,
+                                             expiring=held.expiring)
+            return cursor, self.item_loans[held]
         if constructor and function is None and passed and holds_references(result_type):
             # A variant or tuple struct built from borrows, like `Some(&mut x)`, holds their loans.
             loans = tuple(passed.values())
