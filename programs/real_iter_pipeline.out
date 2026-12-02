@@ -1,0 +1,31 @@
+0
+bad: Err("invalid digit found in string")
+bad2: Err(ParseIntError { kind: InvalidDigit })
+  east: 2 sales, revenue    3.750
+ north: 3 sales, revenue   20.500
+ south: 3 sales, revenue   11.000
+  west: 2 sales, revenue   11.000
+moving avg: [7.00, 3.67, 6.33, 5.00, 8.00, 6.00, 5.67, 6.33]
+chunk sums: [21, 30, 13] exact rem [2, 11]
+running: [10, 14, 21, 21, 33, 36, 45, 51, 53, 64]
+take_while: [10, 4, 7, 0]
+skip_while: [12, 3, 9, 6, 2, 11]
+letters: appepeapapplplapplpe
+rev step: [11, 9, 0, 10]
+odd pairs: [(7, "pear"), (3, "plum"), (9, "plum"), (11, "pear")]
+big 5 small 5
+names ["apple", "pear", "pear", "apple", "apple", "plum", "plum", "apple", "plum", "pear"]
+prices [0.5, 0.75, 0.8, 0.5, 0.45, 1.25, 1.1, 0.55, 1.3, 0.7]
+cheapest south apple / most south 12
+product of nonzero units: 11975040
+runs: [(10, 1), (4, 1), (7, 1), (0, 1), (12, 1), (3, 1), (9, 1), (6, 1), (2, 1), (11, 1)]
+1x2 2x1 3x3
+totals: [("apple", 28), ("pear", 22), ("plum", 14)]
+lookup[3]=east len=10
+None Some([20, 8, 14])
+10;4;7;0;12;3;9;6;2;11
+pos Some(7) rpos Some(6) any true all true
+last >10: Some("pear"), count=4
+avg 6.400 stddev 3.8781 max Some(12) min Some(0)
+[8, 7, 3, 2, 1] [1, 2, 3] Some(30)
+["a0", "b1", "c2", "a3", "b4", "c5", "a6"] last=Some("a6") nth=Some("b4")

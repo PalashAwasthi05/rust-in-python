@@ -1,0 +1,38 @@
+0
+create existing: Err(AlreadyExists)
+.gitignore (7 B)
+Cargo.toml (24 B)
+data/
+  a.csv (12 B)
+  b.csv (4 B)
+docs/
+  README.md (25 B)
+  img/
+    logo.svg (6 B)
+empty/
+src/
+  lib.rs (14 B)
+  main.rs (13 B)
+  util/
+    mod.rs (30 B)
+    strings.rs (0 B)
+Stats {
+    files: 10,
+    dirs: 6,
+    bytes: 135,
+    by_ext: {
+        "<none>": 1,
+        "csv": 2,
+        "md": 1,
+        "rs": 4,
+        "svg": 1,
+        "toml": 1,
+    },
+}
+rust files: ["src/lib.rs", "src/main.rs", "src/util/mod.rs", "src/util/strings.rs"]
+a.csv: rows=2 sum=10
+b.csv: rows=0 sum=0
+csv rows 2
+largest Some((30, "mod.rs (30 B)"))
+remove non-empty dir: true
+exists after cleanup: false

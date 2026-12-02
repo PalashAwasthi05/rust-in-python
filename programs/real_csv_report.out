@@ -1,0 +1,23 @@
+0
+error: line 7: column "salary": invalid digit found in string
+  caused by: invalid digit found in string / "invalid digit found in string"
+error: line 8: unterminated quote
+error: line 9: expected 4 columns, found 3
+error: line 10: column "rating": invalid float literal
+  caused by: invalid float literal / "invalid float literal"
+dept       n       total        mean  rating
+eng        2      255000   127500.00   4.650
+ops        2      173000    86500.00   4.150
+sales      2      134000    67000.00   3.650
+#1 "Lee \"Ace\" Kim" eng 4.8
+#2 "Smith, Jane" eng 4.5
+#3 "Ola" ops 4.4
+median salary 86500 of 6
+"Smith, Jane",eng,120000
+Bob The Builder Jones,ops,85000
+"Lee ""Ace"" Kim",eng,135000
+Ana,sales,70000
+Zoe,sales,64000
+Ola,ops,88000
+plain message / "plain message"
+"line 3: unterminated quote" downcast Some(true)
