@@ -1,0 +1,46 @@
+{
+  "failing_tests: test": {
+    "status": 101,
+    "stdout": "\nrunning 8 tests\ntest tests::eq_fails ... FAILED\ntest tests::err_result ... FAILED\ntest tests::ignored_reason ... ignored, too slow\ntest tests::ne_fails ... FAILED\ntest tests::no_panic - should panic ... FAILED\ntest tests::passes ... ok\ntest tests::plain_assert ... FAILED\ntest tests::wrong_message - should panic ... FAILED\n\nfailures:\n\n---- tests::eq_fails stdout ----\ncaptured line\n\nthread 'tests::eq_fails' panicked at src/lib.rs:6:9:\nassertion `left == right` failed: math is hard\n  left: 2\n right: 3\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n---- tests::err_result stdout ----\nError: \"bad\"\n\n---- tests::ne_fails stdout ----\n\nthread 'tests::ne_fails' panicked at src/lib.rs:9:21:\nassertion `left != right` failed\n  left: 2\n right: 2\n\n---- tests::no_panic stdout ----\nnote: test did not panic as expected at src/lib.rs:14:8\n---- tests::plain_assert stdout ----\n\nthread 'tests::plain_assert' panicked at src/lib.rs:11:36:\nassertion failed: x > 2\n\n---- tests::wrong_message stdout ----\n\nthread 'tests::wrong_message' panicked at src/lib.rs:17:26:\nboom\nnote: panic did not contain expected string\n      panic message: \"boom\"\n expected substring: \"other\"\n\nfailures:\n    tests::eq_fails\n    tests::err_result\n    tests::ne_fails\n    tests::no_panic\n    tests::plain_assert\n    tests::wrong_message\n\ntest result: FAILED. 1 passed; 6 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+  },
+  "failing_tests: test eq": {
+    "status": 101,
+    "stdout": "\nrunning 1 test\ntest tests::eq_fails ... FAILED\n\nfailures:\n\n---- tests::eq_fails stdout ----\ncaptured line\n\nthread 'tests::eq_fails' panicked at src/lib.rs:6:9:\nassertion `left == right` failed: math is hard\n  left: 2\n right: 3\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    tests::eq_fails\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s\n\n"
+  },
+  "library: run -- a b": {
+    "status": 0,
+    "stdout": "square has area 9\nrectangle has area 8\ntotal 17 units\nargs [\"a\", \"b\"]\n"
+  },
+  "library: run --bin report": {
+    "status": 0,
+    "stdout": "report: 26\n"
+  },
+  "library: run --no-default-features --features metric": {
+    "status": 0,
+    "stdout": "shape has area 9\nshape has area 8\ntotal 17 m2\nargs []\n"
+  },
+  "library: test": {
+    "status": 0,
+    "stdout": "\nrunning 6 tests\ntest area::area_of_rect ... ok\ntest tests::labels ... ok\ntest tests::parses ... ok\ntest tests::rejects_negative - should panic ... ok\ntest tests::slow_one ... ignored\ntest tests::squares_add_up ... ok\n\ntest result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 2 tests\ntest integration_label ... ok\ntest integration_total ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+  },
+  "library: test -- --ignored": {
+    "status": 101,
+    "stdout": "\nrunning 1 test\ntest tests::slow_one ... FAILED\n\nfailures:\n\n---- tests::slow_one stdout ----\n\nthread 'tests::slow_one' panicked at src/lib.rs:46:9:\nnever runs\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    tests::slow_one\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s\n\n"
+  },
+  "library: test tests:: --lib": {
+    "status": 0,
+    "stdout": "\nrunning 5 tests\ntest tests::labels ... ok\ntest tests::parses ... ok\ntest tests::rejects_negative - should panic ... ok\ntest tests::slow_one ... ignored\ntest tests::squares_add_up ... ok\n\ntest result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 1 filtered out; finished in 0.00s\n\n"
+  },
+  "workspace: run": {
+    "status": 0,
+    "stdout": "Robot with fields [name, position]\na shiny widget with fields [id]\nRobot { name: \"r2\", position: Point { x: 2, y: -3 } }\n*** (2, -3) ***\n*** (0, 0) ***\nenter compute\nleave compute\n[1, 4, 9, 16, 25] sum 55\nlet chains from edition 2024, geometry from 2018\n"
+  },
+  "workspace: run -p app": {
+    "status": 0,
+    "stdout": "Robot with fields [name, position]\na shiny widget with fields [id]\nRobot { name: \"r2\", position: Point { x: 2, y: -3 } }\n*** (2, -3) ***\n*** (0, 0) ***\nenter compute\nleave compute\n[1, 4, 9, 16, 25] sum 55\nlet chains from edition 2024, geometry from 2018\n"
+  },
+  "workspace: test": {
+    "status": 0,
+    "stdout": "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 2 tests\ntest tests::manhattan ... ok\ntest tests::origin_is_zero ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+  }
+}

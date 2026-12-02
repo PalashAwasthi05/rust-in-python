@@ -21807,7 +21807,7 @@ def toml_loads(text):
     tables, arrays of tables, dotted keys, strings, integers, booleans, arrays, and inline tables."""
     try:
         import tomllib
-    except ModuleNotFoundError:
+    except ImportError:
         tomllib = None
     if tomllib is not None:
         try:
@@ -22302,7 +22302,7 @@ def cargo_main(argv):
             print(f"error: test failed, to rerun pass `{flag}`", file=sys.stderr)
             return 101
     for package in selected:
-        if package.lib is not None and not (args.bin or args.test):
+        if package.lib is not None and not (args.lib or args.bin or args.test):
             print(f"   Doc-tests {package.lib_name}", file=sys.stderr, flush=True)
             if re.search(r"^\s*//[/!].*```", package.lib.read_text(encoding="utf-8"), re.M):
                 print("note: documentation tests are not run", file=sys.stderr)
