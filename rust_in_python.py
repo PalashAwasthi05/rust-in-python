@@ -565,7 +565,7 @@ class MacroExpander:
                     path.append(identifier_text(tree_text(items[position + 1])))
                     position += 2
                 macro = self.qualified.get(tuple(path))
-                raw_address = path[-1] if path[-2] == "ptr" else None
+                raw_address = path[-1] if path[-2] in {"ptr", "mem"} else None
                 namespace = path[0]
                 builtin = path[1] if len(path) == 2 and namespace in {"std", "core", "alloc"} else None
                 argument = position + 1
@@ -604,6 +604,18 @@ class MacroExpander:
                                   closing=replace(group.closing, text=")"), items=self.expand(group.items, macros, depth))
                 result.extend((replace(item, text="&"), replace(item, text="raw"),
                                replace(item, text="mut" if raw_address == "addr_of_mut" else "const"), operand))
+                index = argument + 1
+                continue
+            if (not macro and raw_address == "offset_of" and argument < len(items)
+                    and tree_text(items[argument - 1]) == "!" and isinstance(items[argument], TokenGroup)):
+                group = items[argument]
+                comma = max(position for position, part in enumerate(group.items) if tree_text(part) == ",")
+                field = "".join(tree_text(part) for part in group.items[comma + 1:])
+                result.extend((*(replace(item, text=text) for text in ("std", "::", "mem", "::", "offset_of_field", "::", "<")),
+                               *self.expand(group.items[:comma], macros, depth), replace(item, text=">"),
+                               replace(group, opening=replace(group.opening, text="("),
+                                       closing=replace(group.closing, text=")"),
+                                       items=(replace(item, text=display(field, True)),))))
                 index = argument + 1
                 continue
             if (builtin and argument < len(items) and tree_text(items[argument - 1]) == "!"
@@ -981,7 +993,9 @@ MUT_POINTER = MODULE_SEPARATOR.join(("std", "ptr", "MutPtr"))
 RAW_POINTERS = {CONST_POINTER, MUT_POINTER}
 MEM_TRANSMUTE = MODULE_SEPARATOR.join(("std", "mem", "transmute"))
 ENV_SETTERS = {MODULE_SEPARATOR.join(("std", "env", name)) for name in ("set_var", "remove_var")}
+C_VOID = MODULE_SEPARATOR.join(("std", "ffi", "c_void"))
 MANUALLY_DROP = MODULE_SEPARATOR.join(("std", "mem", "ManuallyDrop"))
+MAYBE_UNINIT = MODULE_SEPARATOR.join(("std", "mem", "MaybeUninit"))
 STRING = MODULE_SEPARATOR.join(("alloc", "string", "String"))
 EXIT_CODE = MODULE_SEPARATOR.join(("std", "process", "ExitCode"))
 TERMINATION = MODULE_SEPARATOR.join(("std", "process", "Termination"))
@@ -1158,6 +1172,12 @@ impl {T} {
     pub fn total_cmp(&self, other: &{T}) -> crate::cmp::Ordering;
     pub fn to_bits(self) -> {B};
     pub fn from_bits(bits: {B}) -> {T};
+    pub fn to_be_bytes(self) -> [u8; {N}] { self.to_bits().to_be_bytes() }
+    pub fn to_le_bytes(self) -> [u8; {N}] { self.to_bits().to_le_bytes() }
+    pub fn to_ne_bytes(self) -> [u8; {N}] { self.to_bits().to_le_bytes() }
+    pub fn from_be_bytes(bytes: [u8; {N}]) -> {T} { {T}::from_bits({B}::from_be_bytes(bytes)) }
+    pub fn from_le_bytes(bytes: [u8; {N}]) -> {T} { {T}::from_bits({B}::from_le_bytes(bytes)) }
+    pub fn from_ne_bytes(bytes: [u8; {N}]) -> {T} { {T}::from_bits({B}::from_le_bytes(bytes)) }
 }
 impl crate::str::FromStr for {T} {
     type Err = crate::num::ParseFloatError;
@@ -1248,7 +1268,7 @@ SCALAR_STD = "pub mod num {\n    pub use crate::num_wrapping::{Saturating, Wrapp
               for kind in sorted(INTEGER_TYPES)) + "".join(
     UNSIGNED_METHODS.replace("{T}", kind).replace("{S}", "i" + kind[1:])
     for kind in sorted(INTEGER_TYPES) if kind.startswith("u")) + "".join(
-    FLOAT_METHODS.replace("{T}", kind).replace("{B}", "u" + kind[1:]) for kind in sorted(FLOAT_TYPES)) + "}\n"
+    FLOAT_METHODS.replace("{T}", kind).replace("{B}", "u" + kind[1:]).replace("{N}", str(int(kind[1:]) // 8)) for kind in sorted(FLOAT_TYPES)) + "}\n"
 def integer_conversions():
     """From impls for lossless integer conversions and TryFrom for the rest, as Rust's std provides."""
     lines = []
@@ -1343,10 +1363,12 @@ AUTO_TRAIT_RULES = {
     (RC, "Unpin"): (), (ARC, "Unpin"): (), (WEAK, "Unpin"): (), (ARC_WEAK, "Unpin"): (),
     ("ConstPtr", "Unpin"): (), ("MutPtr", "Unpin"): (),
     ("JoinHandle", "Send"): (), ("JoinHandle", "Sync"): (),
+    ("ConstPtr", "Send"): False, ("ConstPtr", "Sync"): False, ("MutPtr", "Send"): False, ("MutPtr", "Sync"): False,
+    ("NonNull", "Send"): False, ("NonNull", "Sync"): False,
 }
 WEAK_TYPES = {WEAK, ARC_WEAK}
 POINTER_TYPES = {BOX, *RC_TYPES, *WEAK_TYPES}
-INDIRECT_TYPES = {VEC, BOX, *RC_TYPES, *WEAK_TYPES, *(MODULE_SEPARATOR.join(("std", "collections", name)) for name in (
+INDIRECT_TYPES = {VEC, BOX, *RC_TYPES, *WEAK_TYPES, *RAW_POINTERS, MODULE_SEPARATOR.join(("std", "ptr", "NonNull")), *(MODULE_SEPARATOR.join(("std", "collections", name)) for name in (
     "HashMap", "BTreeMap", "HashSet", "BTreeSet", "VecDeque", "BinaryHeap"))}
 MAP_TYPES = {MODULE_SEPARATOR.join(("std", "collections", name)): name
              for name in ("HashMap", "BTreeMap", "HashSet", "BTreeSet")}
@@ -1559,6 +1581,9 @@ class Modules:
         self.const_functions = {}
         self.active_const_functions = set()
         self.const_methods = set()
+        self.const_types = []
+        self.const_scratch = None
+        self.anonymous_constants = 0
         self.type_aliases = {}
         self.alias_names = set()
         self.lazy_items = {}
@@ -1764,6 +1789,11 @@ class Modules:
                 index = end
                 continue
             if word in {"fn", "struct", "@union", "enum", "trait", "const", "static", "type", "impl", "macro_rules"}:
+                if word == "const" and index + 1 < len(items) and tree_text(items[index + 1]) == "_":
+                    # `const _: T = ...;` is evaluated for its checks and never named.
+                    self.anonymous_constants += 1
+                    items = (*items[:index + 1], replace(items[index + 1], text=f"_anonymous_{self.anonymous_constants}"),
+                             *items[index + 2:])
                 end = self.item_end(items, index, word)
                 if word not in {"impl", "macro_rules"} and index + 1 < len(items):
                     name = items[index + 1]
@@ -1783,6 +1813,8 @@ class Modules:
                             if body is not None:
                                 symbol = unit.symbols[identifier_text(name.text)]
                                 self.enum_variants[symbol.name] = self.variant_names(body.items)
+                if expanded and word in {"impl", "enum", "struct", "@union"} and unit.path[:1] != STD_ROOT:
+                    self.const_types.append((unit, (*kept_attributes, *items[index:end])))
                 if expanded and word in {"const", "static", "type"}:
                     unit.declarations.append(items[index:end])
                 else:
@@ -1815,13 +1847,20 @@ class Modules:
             if tree_text(items[index]) == "#":
                 index += 2
                 continue
-            end = Modules.item_end(items, index, "fn")
+            static = "static" in (tree_text(item) for item in items[index:index + 4])
+            end = Modules.item_end(items, index, "static" if static else "fn")
             words = [tree_text(item) for item in items[index:end]]
+            if static:
+                # A foreign static reads the C library's symbol of that name when it is first used.
+                safe = "safe" in words[:words.index("static")]
+                output.extend(item for item in items[index:end - 1] if tree_text(item) not in {"safe", "unsafe"})
+                output.extend((replace(items[end - 1], text="="),
+                               replace(items[end - 1], text="@foreign_safe_static" if safe else "@foreign_static"),
+                               items[end - 1]))
+                index = end
+                continue
             if "fn" not in words:
-                raise items[index].error("only functions are supported in extern blocks")
-            parameters = items[index + words.index("fn") + 2]
-            if isinstance(parameters, TokenGroup) and any(tree_text(item) == "..." for item in parameters.items):
-                raise items[index].error("variadic foreign functions are unsupported")
+                raise items[index].error("only functions and statics are supported in extern blocks")
             marker = "@foreign_safe" if "safe" in words[:words.index("fn")] else "@foreign"
             output.append(replace(items[index], text=marker))
             output.extend(item for item in items[index:end] if tree_text(item) not in {"safe", "unsafe"})
@@ -2451,6 +2490,24 @@ class Modules:
                 self.lazy_fallback = True
             pending = [(unit, segment) for unit, segment, _ in remaining]
 
+    def const_program(self):
+        """The crate's own type declarations and inherent impls, parsed into a program of their own on first use, so
+        constant evaluation can build struct and enum values and call const fn methods while the crate's constants
+        are read, before the crate itself is parsed. A declaration that cannot be read yet is retried on later uses."""
+        if self.const_scratch is None:
+            self.const_scratch = Program(type_aliases=self.type_aliases, statics=self.statics,
+                                         lazy_items=self.lazy_items, edition=self.edition)
+            self.const_scratch.add_prelude()
+        pending, self.const_types = self.const_types, []
+        for unit, segment in pending:
+            last = next(flatten_trees(segment))
+            try:
+                Parser("", tokens=(*flatten_trees(segment), replace(last, text="")), modules=self,
+                       unit=unit).parse(self.const_scratch)
+            except RustError:
+                self.const_types.append((unit, segment))
+        return self.const_scratch
+
     def read_const_function(self, name):
         unit, segment = self.const_functions[name]
         parser = Parser("", tokens=(*flatten_trees(segment), replace(segment[0], text="")),
@@ -2505,6 +2562,7 @@ class Function:
     foreign: bool = False
     # Lifetime arguments the result's struct types named before they were erased, like 'a in Token<'a>.
     result_lifetimes: tuple = ()
+    variadic: bool = False
 
 
 @dataclass(frozen=True)
@@ -2834,6 +2892,8 @@ class ConstAggregate:
     kind: str
     items: tuple
     fields: tuple | None = None
+    # The const generic arguments of the impl whose method built this value, for its later method calls.
+    generics: tuple = field(default=(), compare=False)
 
     def item(self, name, token):
         if self.fields is not None and name in self.fields:
@@ -2843,8 +2903,31 @@ class ConstAggregate:
         raise token.error("unsupported constant expression")
 
 
+@dataclass(frozen=True, eq=False)
+class ConstPlace:
+    """A `&mut` reference during constant evaluation: the place expression it borrows and the scopes naming it."""
+    expr: Expr
+    env: list
+
+
 CONST_UNIT = ConstAggregate("tuple", ())
 CONST_EVAL_STEP_LIMIT = 500_000
+# The char and u8 tests const fns may call, and two case conversions handled beside them.
+ASCII_CONST_METHODS = {
+    "is_ascii": str.isascii,
+    "is_ascii_digit": lambda c: c.isascii() and c.isdigit(),
+    "is_ascii_alphabetic": lambda c: c.isascii() and c.isalpha(),
+    "is_ascii_alphanumeric": lambda c: c.isascii() and c.isalnum(),
+    "is_ascii_uppercase": lambda c: "A" <= c <= "Z",
+    "is_ascii_lowercase": lambda c: "a" <= c <= "z",
+    "is_ascii_hexdigit": lambda c: c in string.hexdigits,
+    "is_ascii_punctuation": lambda c: c in string.punctuation,
+    "is_ascii_whitespace": lambda c: c in " \t\n\x0c\r",
+    "is_ascii_graphic": lambda c: "!" <= c <= "~",
+    "is_ascii_control": lambda c: ord(c) < 32 or ord(c) == 127,
+    "to_ascii_uppercase": None,
+    "to_ascii_lowercase": None,
+}
 
 
 class ConstEvaluator:
@@ -2920,13 +3003,31 @@ class ConstEvaluator:
             return last is None or number < ordinal(last.args[1]) + int(inclusive)
         if kind == "or":
             return any(self.bind(alternative, value, scope) for alternative in pattern.args)
-        if kind in {"pattern_anonymous_tuple", "pattern_array"} and isinstance(value, ConstAggregate):
+        if kind == "pattern_reference":
+            return self.bind(pattern.args[1], value, scope)
+        if kind in {"pattern_anonymous_tuple", "pattern_array", "pattern_tuple"} and isinstance(value, ConstAggregate):
+            if kind == "pattern_tuple" and value.kind != token.text:
+                return False
             items = pattern.args
-            if any(ungroup(item).kind == "rest" for item in items):
-                raise token.error("unsupported constant expression")
-            return len(items) == len(value.items) and all(self.bind(item, part, scope)
-                                                          for item, part in zip(items, value.items))
-        if kind == "pattern_record" and isinstance(value, ConstAggregate) and value.kind == token.text:
+            rests = [index for index, item in enumerate(items) if ungroup(item).kind == "rest" or (
+                ungroup(item).kind == "pattern_binding" and ungroup(ungroup(item).args[1]).kind == "rest")]
+            if not rests:
+                return len(items) == len(value.items) and all(self.bind(item, part, scope)
+                                                              for item, part in zip(items, value.items))
+            prefix, suffix = items[:rests[0]], items[rests[0] + 1:]
+            if len(prefix) + len(suffix) > len(value.items):
+                return False
+            middle = value.items[len(prefix):len(value.items) - len(suffix)]
+            rest = ungroup(items[rests[0]])
+            if rest.kind == "pattern_binding" and not self.bind(rest.args[0], replace(value, items=middle), scope):
+                return False
+            return all(self.bind(item, part, scope) for item, part in zip(
+                (*prefix, *suffix), (*value.items[:len(prefix)], *value.items[len(value.items) - len(suffix):])))
+        if kind == "pattern_unit" and self.constructor(token.text) is not None:
+            return isinstance(value, ConstAggregate) and value.kind == token.text
+        if kind == "pattern_record" and isinstance(value, ConstAggregate):
+            if value.kind != token.text:
+                return False
             fields, _ = pattern.args
             return all(self.bind(item, value.items[value.item(name.text, name)], scope) for name, item in fields)
         raise token.error("unsupported constant expression")
@@ -2939,9 +3040,18 @@ class ConstEvaluator:
                 raise place.token.error("unsupported constant expression")
             scope[place.token.key] = value
             return
+        if place.kind == "deref":
+            target = self.eval(place.args[0], env)
+            if not isinstance(target, ConstPlace):
+                raise place.token.error("unsupported constant expression")
+            self.assign(target.expr, value, target.env)
+            return
         if place.kind in {"field", "index"}:
             base, selector = place.args
             aggregate = self.eval(base, env)
+            while isinstance(aggregate, ConstPlace):
+                base, env = aggregate.expr, aggregate.env
+                aggregate = self.eval(base, env)
             if not isinstance(aggregate, ConstAggregate):
                 raise place.token.error("unsupported constant expression")
             if place.kind == "field":
@@ -2990,26 +3100,94 @@ class ConstEvaluator:
                               f"which would overflow") from None
         return ConstValue(value, kind)
 
-    def call(self, expr, env):
+    def method(self, owner, member, token):
+        """The const fn `member` of an inherent impl of the type `owner`, read from the crate's declarations."""
+        modules = self.parser.modules
+        for impl in modules.const_program().impls:
+            target = impl.target.name if isinstance(impl.target, AppliedType) else impl.target
+            function = impl.methods.get(member)
+            if impl.trait is None and target == owner and function is not None and function.body is not None:
+                if not function.associated_const and function.name.text not in modules.const_methods:
+                    raise token.error("unsupported constant expression")
+                return function
+        return None
+
+    def constructor(self, path):
+        """The tuple or unit struct or variant a path names, or None."""
+        if path.rpartition("::")[0] in {OPTION, RESULT}:
+            return path
+        ctor = self.parser.modules.const_program().constructors.get(path)
+        return ctor and ctor.path
+
+    def call(self, expr, env, receiver=None, hint=None):
         token = expr.token
-        if token.text not in self.parser.modules.const_functions:
-            raise token.error("unsupported constant expression")
-        if token.text not in self.functions:
-            self.functions[token.text] = self.parser.modules.read_const_function(token.text)
-        parser, function = self.functions[token.text]
-        if len(expr.args) != len(function.params):
-            raise token.error(f"expected {len(function.params)} const function arguments")
         generics = {}
+        if receiver is not None:
+            value = receiver
+            while isinstance(value, ConstPlace):
+                value = self.eval(value.expr, value.env)
+            owner = self.parser.modules.const_program().constructors.get(value.kind)
+            function = owner and self.method(owner.annotation, token.text, token)
+            if function is None:
+                raise token.error("unsupported constant expression")
+            parser = self.parser
+            generics = dict(value.generics)
+            kind = function.params[0][2]
+            if isinstance(kind, ReferenceType) and kind.mutable and not isinstance(receiver, ConstPlace):
+                if ungroup(expr.args[0]).kind not in {"name", "field", "index"}:
+                    raise token.error("unsupported constant expression")
+                receiver = ConstPlace(ungroup(expr.args[0]), env)
+            elif not (isinstance(kind, ReferenceType) and kind.mutable):
+                receiver = value
+            expr = replace(expr, args=tuple(expr.args[1:]))
+        elif token.text in self.parser.modules.const_functions:
+            if token.text not in self.functions:
+                self.functions[token.text] = self.parser.modules.read_const_function(token.text)
+            parser, function = self.functions[token.text]
+        else:
+            owner, separator, member = token.text.rpartition("::")
+            if expr.qualified and expr.qualified[1] is None and not separator:
+                target = expr.qualified[0]
+                owner, separator, member = target.name if isinstance(target, AppliedType) else target, "::", token.text
+            if owner in INTEGER_TYPES and member in {"from_le_bytes", "from_be_bytes", "from_ne_bytes"}:
+                data = self.eval(expr.args[0], env)
+                if not isinstance(data, ConstAggregate) or len(data.items) != INTEGER_WIDTHS[owner] // 8:
+                    raise token.error("unsupported constant expression")
+                number = int.from_bytes(bytes(item.value % 256 for item in data.items),
+                                        "big" if member == "from_be_bytes" else "little")
+                return ConstValue(truncate_integer(number, owner), owner)
+            if owner in INTEGER_TYPES and expr.args:
+                receiver = Expr("cast", expr.args[0].token, (expr.args[0], owner))
+                return self.eval(Expr("method", replace(token, text=member), (receiver, *expr.args[1:])), env, hint)
+            function = self.method(owner, member, token) if separator else None
+            if function is None:
+                path = self.constructor(token.text)
+                if path is None:
+                    raise token.error("unsupported constant expression")
+                return ConstAggregate(path, tuple(self.eval(argument, env) for argument in expr.args))
+            parser = self.parser
+        if len(expr.args) + (receiver is not None) != len(function.params):
+            raise token.error(f"expected {len(function.params)} const function arguments")
         supplied = tuple(substitute(argument, self.generics) for argument in expr.type_arguments or ())
         for parameter, argument in zip(function.type_parameters, supplied):
             if parameter.const_type:
                 if not isinstance(argument, ConstValue):
                     raise token.error("unsupported constant expression")
                 generics[parameter] = replace(argument, kind=parameter.const_type)
+        arguments = [self.eval(argument, env, substitute(kind, generics) if kind in CONST_VALUE_TYPES else None)
+                     for argument, (_, _, kind) in zip(expr.args, function.params[receiver is not None:])]
+        if receiver is not None:
+            arguments.insert(0, receiver)
+        # A const parameter left out is inferred from an array argument's length or the expected array length.
+        for kind, value in (*zip((kind for _, _, kind in function.params), arguments), (function.result, hint)):
+            kind = kind.inner if isinstance(kind, ReferenceType) else kind
+            if isinstance(kind, ArrayType) and isinstance(kind.length, TypeParameter) and kind.length not in generics:
+                if isinstance(value, ConstAggregate) and value.kind == "array":
+                    generics[kind.length] = ConstValue(len(value.items), kind.length.const_type)
+                elif isinstance(value, ArrayType) and isinstance(value.length, ConstValue):
+                    generics[kind.length] = replace(value.length, kind=kind.length.const_type)
         if any(parameter.const_type and parameter not in generics for parameter in function.type_parameters):
             raise token.error("unsupported constant expression")
-        arguments = [self.eval(argument, env, substitute(kind, generics) if kind in CONST_VALUE_TYPES else None)
-                     for argument, (_, _, kind) in zip(expr.args, function.params)]
         self.step(token)
         outer = self.parser, self.generics
         self.parser, self.generics = parser, generics
@@ -3030,6 +3208,8 @@ class ConstEvaluator:
         if kind == "literal":
             if args[0] == "()":
                 return CONST_UNIT
+            if is_str_reference(args[0]):
+                return ConstAggregate("str", tuple(ConstValue(byte, "u8") for byte in args[1].encode()))
             if args[0] not in CONST_VALUE_TYPES:
                 raise token.error("unsupported constant expression")
             value = args[1]
@@ -3038,10 +3218,16 @@ class ConstEvaluator:
             return ConstValue(value, None if expr.unsuffixed else args[0])
         if kind == "name":
             scope = self.lookup(env, token)
+            if scope is None and self.constructor(token.text) is not None:
+                return ConstAggregate(self.constructor(token.text), ())
             if scope is None:
+                owner, separator, member = token.text.rpartition("::")
+                function = self.method(owner, member, token) if separator else None
+                if function is not None and function.associated_const:
+                    return self.conform(self.eval(function.body, [{}], function.result), function.result, token)
                 return self.parser.const_expression(expr, hint)
             value = scope[token.key]
-            if not isinstance(value, (ConstValue, ConstAggregate)):
+            if not isinstance(value, (ConstValue, ConstAggregate, ConstPlace)):
                 raise token.error("unsupported constant expression")
             return value
         if kind in {"const_value", "static_item"}:
@@ -3061,6 +3247,18 @@ class ConstEvaluator:
                 self.generics = outer
         if kind == "inline_const":
             return self.eval(args[0], env, hint)
+        if kind == "byte_string":
+            return ConstAggregate("array", tuple(ConstValue(byte, "u8") for byte in args))
+        if kind == "borrow":
+            target = ungroup(args[0])
+            if args[1] and target.kind == "deref":
+                return self.eval(target.args[0], env)
+            if args[1] and target.kind in {"name", "field", "index"}:
+                return ConstPlace(target, env)
+            return self.eval(args[0], env, hint.inner if isinstance(hint, ReferenceType) else None)
+        if kind == "deref":
+            value = self.eval(args[0], env, hint)
+            return self.eval(value.expr, value.env, hint) if isinstance(value, ConstPlace) else value
         if kind in {"block", "loop", "while"}:
             try:
                 if kind == "block":
@@ -3171,6 +3369,9 @@ class ConstEvaluator:
             if target not in CONST_VALUE_TYPES:
                 raise token.error("unsupported constant expression")
             value = self.eval(operand, env)
+            program = self.parser.modules.const_program()
+            if isinstance(value, ConstAggregate) and not value.items and value.kind in program.constructors:
+                value = ConstValue(program.discriminant(program.constructors[value.kind]))
             if not isinstance(value, ConstValue):
                 raise token.error("unsupported constant expression")
             return ConstValue(convert_scalar(value.value, target), target)
@@ -3194,26 +3395,62 @@ class ConstEvaluator:
                 if not isinstance(base, ConstAggregate) or base.kind != token.text:
                     raise token.error("unsupported constant expression")
                 values = dict(zip(base.fields, base.items)) | values
-            return ConstAggregate(token.text, tuple(values.values()), tuple(values))
+            return ConstAggregate(token.text, tuple(values.values()), tuple(values), tuple(self.generics.items()))
         if kind == "field":
             aggregate = self.eval(args[0], env)
+            while isinstance(aggregate, ConstPlace):
+                aggregate = self.eval(aggregate.expr, aggregate.env)
             if not isinstance(aggregate, ConstAggregate):
                 raise token.error("unsupported constant expression")
             name = args[1].text if isinstance(args[1], Token) else str(args[1])
             return aggregate.items[aggregate.item(name, token)]
         if kind == "index":
             aggregate = self.eval(args[0], env)
+            while isinstance(aggregate, ConstPlace):
+                aggregate = self.eval(aggregate.expr, aggregate.env)
             if not isinstance(aggregate, ConstAggregate):
                 raise token.error("unsupported constant expression")
             return aggregate.items[self.position(aggregate, self.eval(args[1], env, "usize"), token)]
         if kind == "method":
             receiver, *arguments = args
-            value = self.eval(receiver, env)
-            if token.text in {"len", "is_empty"} and not arguments and isinstance(value, ConstAggregate):
-                if value.kind != "array":
-                    raise token.error("unsupported constant expression")
+            place = value = self.eval(receiver, env)
+            while isinstance(value, ConstPlace):
+                value = self.eval(value.expr, value.env)
+            if token.text in {"len", "is_empty"} and not arguments and isinstance(value, ConstAggregate) and (
+                    value.kind in {"array", "str"}):
                 return ConstValue(len(value.items) if token.text == "len" else not value.items,
                                   "usize" if token.text == "len" else "bool")
+            if token.text == "as_bytes" and not arguments and isinstance(value, ConstAggregate) and value.kind == "str":
+                return replace(value, kind="array")
+            if isinstance(value, ConstAggregate) and value.kind.rpartition("::")[0] == OPTION and (
+                    token.text in {"is_some", "is_none", "unwrap", "unwrap_or"}):
+                if token.text in {"is_some", "is_none"}:
+                    return ConstValue(bool(value.items) == (token.text == "is_some"), "bool")
+                if value.items:
+                    return value.items[0]
+                if token.text == "unwrap":
+                    raise token.error("evaluation panicked: called `Option::unwrap()` on a `None` value")
+                return self.eval(arguments[0], env, hint)
+            if isinstance(value, ConstAggregate):
+                return self.call(expr, env, place, hint)
+            if isinstance(value, ConstValue) and (isinstance(value.value, Character) or value.kind == "u8") and (
+                    token.text in ASCII_CONST_METHODS or token.text in {"to_digit", "len_utf8"}):
+                character = value.value if isinstance(value.value, Character) else chr(value.value)
+                if token.text in {"to_ascii_uppercase", "to_ascii_lowercase"} and not arguments:
+                    changed = character.upper() if token.text == "to_ascii_uppercase" else character.lower()
+                    changed = changed if character.isascii() else character
+                    return ConstValue(Character(changed) if isinstance(value.value, Character) else ord(changed),
+                                      value.kind)
+                if token.text in ASCII_CONST_METHODS and not arguments:
+                    return ConstValue(ASCII_CONST_METHODS[token.text](character), "bool")
+                if token.text == "len_utf8" and not arguments and isinstance(value.value, Character):
+                    return ConstValue(len(character.encode()), "usize")
+                if token.text == "to_digit" and len(arguments) == 1 and isinstance(value.value, Character):
+                    radix = self.eval(arguments[0], env, "u32").value
+                    digit = int(character, 36) if character.isascii() and character.isalnum() else radix
+                    return ConstAggregate(f"{OPTION}::Some", (ConstValue(digit, "u32"),)) if digit < radix else (
+                        ConstAggregate(f"{OPTION}::None", ()))
+                raise token.error("unsupported constant expression")
             if not isinstance(value, ConstValue) or type(value.value) is not int or value.kind not in INTEGER_TYPES:
                 raise token.error("unsupported constant expression")
             operands = [self.eval(argument, env) for argument in arguments]
@@ -3227,7 +3464,40 @@ class ConstEvaluator:
                     raise token.error("evaluation panicked: attempt to multiply with overflow")
                 return ConstValue(result, value.kind)
             unsigned = number % (1 << width)
+            lower, upper = INTEGER_BOUNDS[value.kind]
+            if len(operands) == 1 and isinstance(operands[0], ConstValue) and type(operands[0].value) is int:
+                other = operands[0].value
+                word = token.text.partition("_")[2]
+                if token.text in {"checked_add", "checked_sub", "checked_mul", "checked_div", "checked_rem"}:
+                    result = None if word in {"div", "rem"} and not other else binary(
+                        {"add": "+", "sub": "-", "mul": "*", "div": "/", "rem": "%"}[word], number, other, token,
+                        "i128", runtime=True)
+                    if result is None or not lower <= result < upper:
+                        return ConstAggregate(f"{OPTION}::None", ())
+                    return ConstAggregate(f"{OPTION}::Some", (ConstValue(result, value.kind),))
+                if token.text in {"saturating_add", "saturating_sub", "saturating_mul"}:
+                    result = ARITHMETIC[{"add": "+", "sub": "-", "mul": "*"}[word]](number, other)
+                    return ConstValue(min(max(result, lower), upper - 1), value.kind)
+                if token.text in {"rotate_left", "rotate_right"}:
+                    shift = other % width if token.text == "rotate_left" else -other % width
+                    rotated = ((unsigned << shift) | (unsigned >> (width - shift))) % (1 << width)
+                    return ConstValue(truncate_integer(rotated, value.kind), value.kind)
+                if token.text in {"rem_euclid", "div_euclid"} and other:
+                    quotient, remainder = number // other, number % other
+                    if remainder < 0 or (remainder and other < 0):
+                        quotient, remainder = quotient + 1, remainder - other
+                    return ConstValue(remainder if token.text == "rem_euclid" else quotient, value.kind)
+            if token.text in {"to_le_bytes", "to_be_bytes", "to_ne_bytes"} and not operands:
+                data = unsigned.to_bytes(width // 8, "big" if token.text == "to_be_bytes" else "little")
+                return ConstAggregate("array", tuple(ConstValue(byte, "u8") for byte in data))
+            if token.text in {"swap_bytes", "reverse_bits"} and not operands:
+                if token.text == "swap_bytes":
+                    flipped = int.from_bytes(unsigned.to_bytes(width // 8, "little"), "big")
+                else:
+                    flipped = int(format(unsigned, f"0{width}b")[::-1], 2)
+                return ConstValue(truncate_integer(flipped, value.kind), value.kind)
             results = {"count_ones": bin(unsigned).count("1"),
+                       "count_zeros": width - bin(unsigned).count("1"),
                        "leading_zeros": width - unsigned.bit_length(),
                        "trailing_zeros": (unsigned & -unsigned).bit_length() - 1 if unsigned else width,
                        "is_power_of_two": number > 0 and number & (number - 1) == 0,
@@ -3239,7 +3509,7 @@ class ConstEvaluator:
             result_kind = {"abs": value.kind, "is_power_of_two": "bool"}.get(token.text, "u32")
             return ConstValue(results[token.text], result_kind)
         if kind == "call":
-            return self.call(expr, env)
+            return self.call(expr, env, hint=hint)
         if kind == "panic":
             if not args:
                 message = PANIC_PREFIXES.get(token.text, "explicit panic")
@@ -4189,7 +4459,7 @@ class Program:
             if rule is None:
                 return every(trait)
             return rule is not False and every(*rule)
-        if annotation in seen:
+        if annotation in seen or any(impl.trait == trait and type_head(impl.target) == name for impl in self.impls):
             return True
         seen.add(annotation)
         try:
@@ -4781,6 +5051,8 @@ class Parser:
                 self.validate_const_function(function)
             function.unsafe = bool(unsafe) or bool(foreign) and foreign.text == "@foreign"
             function.foreign = bool(foreign)
+            if function.variadic and (not foreign or not function.params):
+                raise name.error("C-variadic parameters are only allowed in foreign functions after another parameter")
             program.functions[name.text] = function
         return program
 
@@ -4800,7 +5072,15 @@ class Parser:
         params = []
         pattern_bindings = []
         receiver = False
+        variadic = False
         while self.current.text != ")":
+            if self.current.text == ".." and self.peek() == ".":
+                self.advance()
+                self.advance()
+                variadic = True
+                if not declaration:
+                    raise self.current.error("C-variadic function definitions are not supported")
+                break
             if method and not params and self.is_self_parameter():
                 param, mutable, annotation = self.self_parameter(lifetimes)
                 receiver = True
@@ -4858,7 +5138,8 @@ class Parser:
             body = Expr("block", body.token, ([], Expr("async", body.token, (body, True, result.bindings[0][1]))))
         function = Function(name, params, result, body, return_inputs, tuple(self.type_parameters.values()),
                             method_parameters=tuple(parameters.values()) if method else (),
-                            lifetimes=lifetimes, self_sized=sized_receiver, result_lifetimes=result_lifetimes)
+                            lifetimes=lifetimes, self_sized=sized_receiver, result_lifetimes=result_lifetimes,
+                            variadic=variadic)
         function.where_bounds = where_bounds
         self.type_parameters = outer_parameters
         self.lifetime_scope = outer_lifetimes
@@ -4873,6 +5154,12 @@ class Parser:
         self.expect(":")
         annotation = self.type_name(static_string=False)
         self.expect("=")
+        if foreign := self.accept("@foreign_static") or self.accept("@foreign_safe_static"):
+            self.expect(";")
+            self.modules.lazy_items[name.text] = LazyItem(
+                name, "static", annotation, Expr("foreign_static", name, (annotation, foreign.text == "@foreign_static")),
+                mutable)
+            return
         expression = self.expression()
         if (annotation not in CONST_VALUE_TYPES or mutable) and self.modules is not None:
             # Non-scalar constants are re-evaluated at each use; statics are initialized once on first use.
@@ -6053,7 +6340,7 @@ class Parser:
             return Expr("array", token, tuple(elements))
         if (parameter := self.type_parameters.get(identifier_text(word))) and parameter.const_type:
             return Expr("const_value", token, (parameter,))
-        if word in self.constants:
+        if word in self.constants and self.current.text != "::" and identifier_text(word) not in self.type_parameters:
             constant = self.constants[word]
             return Expr("literal", token, (constant.kind, constant.value))
         if (word == "c" and self.current.text.startswith('"') and self.current.line == token.line
@@ -6110,6 +6397,8 @@ class Parser:
                 item = self.modules.lazy_items[path.text]
                 if item.kind == "static" and item.mutable and not self.unsafe_depth and not self.in_std:
                     raise path.error("use of mutable static is unsafe and requires an unsafe block or function")
+                if item.expression.kind == "foreign_static" and item.expression.args[1] and not self.unsafe_depth:
+                    raise path.error("use of extern static is unsafe and requires an unsafe block or function")
                 return Expr("lazy_" + item.kind, path, (item,))
             if allow_record and self.current.text == "{":
                 path, type_arguments = self.alias_record_path(path, type_arguments)
@@ -6362,6 +6651,12 @@ class Parser:
                         return substitute(read(method.body, method.result), found)
         if expr.kind == "call" and expr.qualified is None and expr.type_arguments is None:
             if self.modules is None or expr.token.text not in self.modules.const_functions:
+                if self.modules is not None and not defer_const:
+                    try:
+                        return ConstEvaluator(self).scalar(expr, hint, locals)
+                    except RustError as error:
+                        if not const_runtime_only(error):
+                            raise
                 raise expr.token.error("constant evaluation requires a const function")
             if not defer_const:
                 try:
@@ -7096,12 +7391,15 @@ class RawPointer:
                           self.stride)
 
     def key(self):
+        """The pointer's identity: its root place, field path, and byte offset, or its machine address."""
         if self.place is None:
             return None, self.index
-        place = self.place
-        while isinstance(place, DynAddress):
+        place, offset = self.place, self.index * self.stride
+        if isinstance(place, ByteView):
+            place, offset = place.address, place.shift + offset
+        while isinstance(place, (DynAddress, WrapperView)):
             place = place.address
-        return id(getattr(place, "binding", place)), tuple(part.text for part in getattr(place, "fields", ())), self.index
+        return id(getattr(place, "binding", place)), tuple(part.text for part in getattr(place, "fields", ())), offset
 
     def __eq__(self, other):
         return isinstance(other, RawPointer) and self.key() == other.key()
@@ -7113,7 +7411,145 @@ class RawPointer:
         key = self.key()
         if key[0] is None:
             return key[1]
-        return 0x5600_0000_0000 + ((key[0] + (hash(key[1]) & 0xffff) * 0x1000) & 0xff_ffff_fff0) + self.index * self.stride
+        base = INTERPRETER_ADDRESSES.start + ((key[0] * 0x1000 + (hash(key[1]) & 0xffff) * 0x10) & 0xff_ffff_fff0)
+        place = self.place.address if isinstance(self.place, ByteView) else self.place
+        PLACE_ADDRESSES[base] = place
+        return base + key[2]
+
+
+# The made-up addresses of interpreter places, and the place each address printed so far starts, so an integer cast
+# back to a pointer finds its place again. A foreign pointer is never dereferenced inside this range.
+INTERPRETER_ADDRESSES = range(0x5600_0000_0000, 0x5700_0000_0000)
+PLACE_ADDRESSES = {}
+
+
+@dataclass(frozen=True)
+class WrapperView:
+    """The array at `address` seen through its elements' MaybeUninit and ManuallyDrop wrappers, so element `i` is the
+    wrapped value, the place a `*mut MaybeUninit<T>` cast to `*mut T` points into."""
+    address: object
+    path: tuple
+
+    def child(self, field):
+        place = self.address.child(field)
+        for name in self.path:
+            place = place.child(name)
+        return place
+
+    def read(self):
+        return ArrayValue(tuple(self.child(Offset(index)).read() for index in range(len(self.address.read().items))))
+
+    def write(self, value):
+        for index, item in enumerate(value.items):
+            self.child(Offset(index)).write(item)
+
+
+@dataclass(frozen=True)
+class ByteView:
+    """The plain value of type `base` at `address` seen as consecutive `pointee` values starting `shift` bytes in, the
+    place a raw pointer cast to another plain pointee type points into. An array base whose length is None takes
+    the length the array has when it is read."""
+    address: object
+    base: object
+    pointee: object
+    program: object
+    shift: int = 0
+
+    def encoded(self):
+        value = self.address.read()
+        base = self.base
+        if isinstance(base, ArrayType) and base.length is None:
+            base = ArrayType(base.element, ConstValue(len(value.items)))
+        return base, plain_bytes(value, base, self.program)
+
+    def child(self, field):
+        return ByteAddress(view=self, offset=self.shift + field.value * plain_size(self.pointee, self.program),
+                           pointee=self.pointee)
+
+    def read(self):
+        size = plain_size(self.pointee, self.program)
+        count = (len(self.encoded()[1]) - self.shift) // size
+        return ArrayValue(tuple(self.child(Offset(index)).read() for index in range(count)))
+
+    def write(self, value):
+        for index, item in enumerate(value.items):
+            self.child(Offset(index)).write(item)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ByteAddress(Address):
+    """One `pointee` value `offset` bytes into a ByteView's underlying value. It is an Address with no binding, so
+    references to it read and write through like any other place."""
+    binding: Binding = None
+    view: ByteView
+    offset: int
+    pointee: object
+
+    def child(self, field):
+        program = self.view.program
+        if isinstance(self.pointee, ArrayType):
+            index = field.value if field.__class__ is Offset else int(field.text)
+            size = plain_size(self.pointee.element, program)
+            if not 0 <= index < self.pointee.length.value:
+                raise RustPanic(f"index out of bounds: the len is {self.pointee.length.value} but the index is {index}")
+            return ByteAddress(view=self.view, offset=self.offset + index * size, pointee=self.pointee.element)
+        ctor, fields = plain_record(self.pointee, program)[:2]
+        kind, offset = fields[ctor.index(field)]
+        return ByteAddress(view=self.view, offset=self.offset + offset, pointee=kind)
+
+    def read(self):
+        data = self.view.encoded()[1]
+        size = plain_size(self.pointee, self.view.program)
+        if not 0 <= self.offset <= len(data) - size:
+            raise RustPanic("dereference of an out-of-bounds raw pointer")
+        return plain_value(data[self.offset:], self.pointee, self.view.program)
+
+    def write(self, value):
+        base, data = self.view.encoded()
+        part = plain_bytes(value, self.pointee, self.view.program)
+        if not 0 <= self.offset <= len(data) - len(part):
+            raise RustPanic("dereference of an out-of-bounds raw pointer")
+        self.view.address.write(plain_value(data[:self.offset] + part + data[self.offset + len(part):], base,
+                                            self.view.program))
+
+
+@dataclass(frozen=True, kw_only=True)
+class ForeignAddress(Address):
+    """A plain value or raw pointer of type `pointee` in memory that C code owns, at machine address `address`. It is
+    an Address with no binding, so references to it read and write through like any other place."""
+    binding: Binding = None
+    address: int
+    pointee: object
+    program: object
+
+    def child(self, field):
+        if isinstance(self.pointee, ArrayType):
+            index = field.value if field.__class__ is Offset else int(field.text)
+            return ForeignAddress(address=self.address + index * plain_size(self.pointee.element, self.program),
+                                  pointee=self.pointee.element, program=self.program)
+        ctor, fields = plain_record(self.pointee, self.program)[:2]
+        kind, offset = fields[ctor.index(field)]
+        return ForeignAddress(address=self.address + offset, pointee=kind, program=self.program)
+
+    def read(self):
+        import ctypes
+        if isinstance(self.pointee, AppliedType) and self.pointee.name in RAW_POINTERS:
+            return RawPointer(None, ctypes.c_void_p.from_address(self.address).value or 0, True,
+                              plain_size(self.pointee.arguments[0], self.program) or 1)
+        size = plain_size(self.pointee, self.program)
+        if size is None:
+            raise RustError(f"cannot read a {self.pointee} from foreign memory")
+        return plain_value(ctypes.string_at(self.address, size), self.pointee, self.program)
+
+    def write(self, value):
+        import ctypes
+        if isinstance(value, RawPointer):
+            ctypes.c_void_p.from_address(self.address).value = value.address() or None
+            return
+        data = plain_bytes(value, self.pointee, self.program)
+        if data is None:
+            raise RustError(f"cannot write a {self.pointee} to foreign memory")
+        ctypes.memmove(self.address, data, len(data))
 
 
 def raw_pointer(value, stride=1):
@@ -7124,6 +7560,11 @@ def raw_pointer(value, stride=1):
         return RawPointer(value.address if isinstance(value, BoxValue) else Address(value.cell), 0, True, stride)
     if isinstance(value, int):
         return RawPointer(None, value, True, stride)
+    if isinstance(value, ForeignAddress):
+        return RawPointer(None, value.address, True, stride)
+    if isinstance(value, ByteAddress):
+        view = value.view
+        return RawPointer(ByteView(view.address, view.base, value.pointee, view.program, value.offset), 0, False, stride)
     if isinstance(value, SliceAddress):
         return RawPointer(value.address, value.start, False, stride)
     if isinstance(value, Address) and value.fields and value.fields[-1].__class__ is Offset:
@@ -7241,28 +7682,67 @@ class Value:
 class UnionValue(Value):
     """A union: every field decoded from the same little-endian bytes, which writes to any field update."""
     raw: bytes = b""
+    program: object = field(default=None, compare=False)
 
     def replace(self, path, value):
         if not path:
             return value
         index = self.constructor.index(path[0])
         return union_value(self.constructor, index, self.fields[index].replace(path[1:], value) if path[1:] else value,
-                           self.raw)
+                           self.raw, self.program)
 
 
-def plain_size(annotation):
-    """The byte size of an integer, float, bool, char, or array of them; None for other types."""
+def plain_layout(annotation, program=None):
+    """The (size, alignment) of an integer, float, bool, char, or array or #[repr(C)] struct of them; None for
+    other types. Structs need the program that declares them."""
     if annotation in INTEGER_WIDTHS:
-        return INTEGER_WIDTHS[annotation] // 8
+        size = INTEGER_WIDTHS[annotation] // 8
+        return size, min(size, 8 if annotation not in {"i128", "u128"} else 16)
     if annotation in {"f32", "f64", "bool", "char"}:
-        return {"f32": 4, "f64": 8, "bool": 1, "char": 4}[annotation]
+        size = {"f32": 4, "f64": 8, "bool": 1, "char": 4}[annotation]
+        return size, size
     if isinstance(annotation, ArrayType) and isinstance(annotation.length, ConstValue):
-        element = plain_size(annotation.element)
-        return None if element is None else element * annotation.length.value
-    return None
+        element = plain_layout(annotation.element, program)
+        return None if element is None else (element[0] * annotation.length.value, element[1])
+    record = plain_record(annotation, program)
+    return None if record is None else record[2:]
 
 
-def plain_bytes(value, annotation):
+def plain_record(annotation, program):
+    """A plain #[repr(C)] struct's or a union's constructor, (field type, byte offset) pairs, size, and alignment;
+    else None."""
+    if program is None or not isinstance(annotation, (str, AppliedType)):
+        return None
+    union = type_head(annotation) in program.unions
+    if not union and not {"C", "transparent"} & set(program.reprs.get(type_head(annotation), ())):
+        return None
+    layout = program.layout(annotation)
+    if layout is None or len(layout[1]) != 1 or "::" in layout[1][0].path:
+        return None
+    fields, size, align = [], 0, 1
+    for _, kind in layout[1][0].fields:
+        kind = program.concrete_type(program.normalize(kind))
+        part = plain_layout(kind, program)
+        if part is None:
+            return None
+        if union:
+            fields.append((kind, 0))
+            size = max(size, part[0])
+        else:
+            size = (size + part[1] - 1) // part[1] * part[1]
+            fields.append((kind, size))
+            size += part[0]
+        align = max(align, part[1])
+    return layout[1][0], fields, (size + align - 1) // align * align, align
+
+
+def plain_size(annotation, program=None):
+    """The byte size of a plain type (see plain_layout); None for other types."""
+    layout = plain_layout(annotation, program)
+    return None if layout is None else layout[0]
+
+
+def plain_bytes(value, annotation, program=None):
     """A plain value's little-endian bytes, as transmute and unions see them."""
     if annotation in INTEGER_WIDTHS:
         width = INTEGER_WIDTHS[annotation]
@@ -7273,12 +7753,21 @@ def plain_bytes(value, annotation):
         return bytes((int(value),))
     if annotation == "char":
         return ord(value).to_bytes(4, "little")
-    if isinstance(annotation, ArrayType) and plain_size(annotation) is not None:
-        return b"".join(plain_bytes(item, annotation.element) for item in value.items)
-    return None
+    if isinstance(annotation, ArrayType) and plain_size(annotation, program) is not None:
+        return b"".join(plain_bytes(item, annotation.element, program) for item in value.items)
+    record = plain_record(annotation, program)
+    if record is None:
+        return None
+    if isinstance(value, UnionValue):
+        return value.raw.ljust(record[2], b"\0")
+    data = bytearray(record[2])
+    for item, (kind, offset) in zip(value.fields, record[1]):
+        part = plain_bytes(item, kind, program)
+        data[offset:offset + len(part)] = part
+    return bytes(data)
 
 
-def plain_value(data, annotation):
+def plain_value(data, annotation, program=None):
     """The value of a plain type that the leading bytes of data encode."""
     if annotation in INTEGER_WIDTHS:
         return int.from_bytes(data[:INTEGER_WIDTHS[annotation] // 8], "little", signed=annotation.startswith("i"))
@@ -7289,19 +7778,26 @@ def plain_value(data, annotation):
         return bool(data[0])
     if annotation == "char":
         return Character(chr(int.from_bytes(data[:4], "little")))
-    size = plain_size(annotation.element)
-    return ArrayValue(tuple(plain_value(data[index * size:], annotation.element)
-                            for index in range(annotation.length.value)))
+    if isinstance(annotation, ArrayType):
+        size = plain_size(annotation.element, program)
+        return ArrayValue(tuple(plain_value(data[index * size:], annotation.element, program)
+                                for index in range(annotation.length.value)))
+    record = plain_record(annotation, program)
+    if type_head(annotation) in program.unions:
+        return union_value(record[0], 0, plain_value(data, record[1][0][0], program), data[:record[2]], program)
+    return Value(record[0], tuple(plain_value(data[offset:], kind, program) for kind, offset in record[1]))
 
 
-def union_value(ctor, index, value, raw=b""):
-    data = plain_bytes(value, ctor.fields[index][1])
+def union_value(ctor, index, value, raw=b"", program=None):
+    kinds = [kind if program is None else program.concrete_type(program.normalize(kind)) for _, kind in ctor.fields]
+    data = plain_bytes(value, kinds[index], program)
     if data is None:
-        return UnionValue(ctor, tuple(value if position == index else None for position in range(len(ctor.fields))))
-    sizes = [plain_size(kind) for _, kind in ctor.fields]
+        return UnionValue(ctor, tuple(value if position == index else None for position in range(len(ctor.fields))),
+                          program=program)
+    sizes = [plain_size(kind, program) for kind in kinds]
     raw = (data + raw[len(data):]).ljust(max(size or 0 for size in sizes), b"\0")
-    return UnionValue(ctor, tuple(value if position == index else None if size is None else plain_value(raw, kind)
-                                  for position, ((_, kind), size) in enumerate(zip(ctor.fields, sizes))), raw)
+    return UnionValue(ctor, tuple(value if position == index else None if size is None else plain_value(raw, kind, program)
+                                  for position, (kind, size) in enumerate(zip(kinds, sizes))), raw, program)
 
 
 class Offset:
@@ -7980,7 +8476,7 @@ class Checker:
                 raise expr.token.error(f"cannot call non-const method {dispatch[2]!r} of trait "
                                        f"{dispatch[0].replace(MODULE_SEPARATOR, '::')} in {context}")
             if (kind == "call" and isinstance(target, Function) and target.name.source_file != "<std>"
-                    and self.program.functions.get(target.name.text) is target
+                    and not target.associated_const and self.program.functions.get(target.name.text) is target
                     and target.name.text not in self.modules.const_functions
                     and target.name.text not in self.modules.const_methods):
                 raise expr.token.error(f"cannot call non-const function {word!r} in {context}")
@@ -7990,7 +8486,8 @@ class Checker:
             if item.name.source_file == "<std>":
                 continue
             # Every thread can reach a static, so its type must be Sync unless it is `static mut`.
-            if item.kind == "static" and not item.mutable and not self.implements(item.annotation, "Sync"):
+            if (item.kind == "static" and not item.mutable and item.expression.kind != "foreign_static"
+                    and not self.implements(item.annotation, "Sync")):
                 raise item.name.error(f"`{item.annotation}` cannot be shared between threads safely")
             if item.kind == "static" and item.name.expansion_site:
                 continue
@@ -8169,7 +8666,7 @@ class Checker:
                             self.program.trait_arguments(impl.trait, impl.trait_arguments, impl.target))):
                     if impl.trait or previous.methods.keys() & impl.methods.keys():
                         raise impl.token.error("conflicting implementations")
-            if impl.trait is None:
+            if impl.trait is None or impl.trait in {"Send", "Sync"} and not impl.methods:
                 continue
             trait = self.program.traits.get(impl.trait)
             if trait is None:
@@ -9391,7 +9888,15 @@ class Checker:
             self.require(ctor.annotation, annotation, token)
             if style == "record":
                 fields, rest = args
-                indices = self.field_indices(ctor, fields, rest, token)
+                if type_head(ctor.annotation) in self.program.unions:
+                    if rest:
+                        raise token.error("`..` cannot be used in union patterns")
+                    if len(fields) != 1:
+                        raise token.error("union patterns should have exactly one field")
+                    if token_position(token) not in UNSAFE_TOKENS:
+                        raise token.error("access to union field is unsafe and requires unsafe function or block")
+                indices = self.field_indices(ctor, fields, rest or type_head(ctor.annotation) in self.program.unions,
+                                             token)
                 assignments = zip(indices, (value for _, value in fields))
             else:
                 assignments = self.positional_patterns(args, len(ctor.fields), token, ctor.path)
@@ -9562,6 +10067,21 @@ class Checker:
             # Pin<Box<T>> unsizes to Pin<Box<dyn Trait>> as its pointer does.
             self.check_dyn_conversion(self.resolve(result.arguments[0]).arguments[0],
                                       self.resolve(expected.arguments[0]).arguments[0], expr.token)
+            result = expected
+        elif (isinstance(expected, AppliedType) and expected.name in RAW_POINTERS and isinstance(result, ReferenceType)
+              and (result.mutable or expected.name == CONST_POINTER)):
+            # `&mut x` coerces to `*mut T` and `*const T`, and `&x` to `*const T`, as if cast.
+            self.require(result.inner, expected.arguments[0], expr.token)
+            original = replace(expr)
+            for table in (self.program.call_types, self.program.call_functions, self.program.dispatches):
+                if id(expr) in table:
+                    table[id(original)] = table.pop(id(expr))
+            self.program.expr_types[id(original)] = result
+            expr.kind, expr.args, expr.label = "pointer_cast", (original, expected), None
+            result = expected
+        elif (isinstance(expected, AppliedType) and expected.name == CONST_POINTER and isinstance(result, AppliedType)
+              and result.name == MUT_POINTER):
+            self.require(result.arguments[0], expected.arguments[0], expr.token)
             result = expected
         result = self.coerce_reference(expr, result, expected, scope)
         self.program.expr_types[id(expr)] = result
@@ -9939,6 +10459,8 @@ class Checker:
         if kind == "raw_pointee":
             pointer = self.resolve(self.type_of(args[0], scope))
             return ReferenceType(pointer.arguments[0], pointer.name == MUT_POINTER)
+        if kind == "foreign_static":
+            return args[0]
         if kind == "literal":
             annotation, value = args
             hint = self.resolve(expected)
@@ -9981,7 +10503,14 @@ class Checker:
             hint = self.resolve(expected)
             hint = hint if hint in CONST_VALUE_TYPES else None
             parser = Parser("", modules=self.modules, unit=self.modules.units[token.module])
-            value = parser.const_expression(args[0], hint)
+            try:
+                value = parser.const_expression(args[0], hint)
+            except RustError as error:
+                if not const_runtime_only(error) and "requires a const function" not in str(error):
+                    raise
+                # A block that builds a non-scalar value, like `const { MaybeUninit::uninit() }`, runs where it is.
+                expr.kind, expr.args = "group", (args[0],)
+                return self.type_of(expr, scope, expected)
             annotation = const_kind(value) or hint
             if annotation is None:
                 annotation = "f64" if isinstance(value.value, float) else "i32"
@@ -10010,8 +10539,9 @@ class Checker:
             annotation = self.type_of(base, scope)
             if kind == "index" and isinstance(annotation, ArrayType) and token.source_file != "<std>":
                 self.constant_lints.append((expr, annotation.length))
-            while isinstance(annotation, ReferenceType):
-                base = Expr("deref", base.token, (base, False))
+            while isinstance(annotation, ReferenceType) or is_box(annotation):
+                base = Expr("box_deref" if is_box(annotation) else "deref", base.token,
+                            (base,) if is_box(annotation) else (base, False))
                 expr.args = (base, *bounds)
                 annotation = self.type_of(base, scope)
             string_range = kind == "range_index" and annotation in {"str", STRING}
@@ -10690,8 +11220,9 @@ class Checker:
             length = None
         elif kind == "array_repeat":
             value, length = args
+            constant = ungroup(value).kind in {"inline_const", "lazy_const"}
             element = self.type_of(value, scope, element)
-            if not isinstance(length, ConstValue) or length.value > 1:
+            if not constant and (not isinstance(length, ConstValue) or length.value > 1):
                 self.obligation(element, "Copy", token)
             diverges = element == NEVER
         else:
@@ -10821,6 +11352,16 @@ class Checker:
                     self.obligation(arguments[parameter], trait, expr.token)
         params = tuple(substitute(self.resolve(kind), arguments) for _, _, kind in function.params)
         result = substitute(self.resolve(function.result), arguments)
+        if function.variadic:
+            extra = [TypeVariable("variadic argument", arg.token) for arg in expr.args[len(params):]]
+            self.variables.extend(extra)
+            annotation = self.check_call(expr, scope, expected, (*params, *extra), result, arguments, first)
+            for arg, kind in zip(expr.args[len(params):], extra):
+                kind = self.resolve(kind)
+                if kind in {"f32", "i8", "i16", "u8", "u16", "bool"}:
+                    raise arg.token.error(f"can't pass `{kind}` to variadic function")
+            self.program.call_functions[id(expr)] = function
+            return annotation
         annotation = self.check_call(expr, scope, expected, params, result, arguments, first)
         if function.name.module[:1] != STD_ROOT:
             for parameter in function.type_parameters:
@@ -12879,10 +13420,10 @@ class Ownership:
                     expiring = held.expiring if held else frozenset()
                 else:
                     cursor = self.lower(target, scope, cursor)
-                promoted = (not mutable and self.promotable(target)
-                            or place_root(target).kind in {"static_item", "lazy_static"})
+                root = place_root(target)
+                promoted = not mutable and self.promotable(target) or root.kind in {"static_item", "lazy_static"}
                 local = Local(Token("<temporary value>", expr.token.line, expr.token.column),
-                              not promoted, held, static=promoted)
+                              not promoted or root.kind == "lazy_static" and root.args[0].mutable, held, static=promoted)
                 place = Place(local)
                 cursor = self.emit(cursor, "declare", place, expr.token)
                 if not promoted:
@@ -13387,7 +13928,7 @@ class Ownership:
                 self.program.moves.add(id(expr))
             return self.access(cursor, place, self.annotation(expr), token, consume=consume)
         if kind in {"literal", "name", "default", "const_value", "function_pointer", "byte_string",
-                    "lazy_const", "lazy_static"}:
+                    "lazy_const", "lazy_static", "foreign_static"}:
             return cursor
         if kind == "borrow":
             cursor, _ = self.lower_reference(expr, scope, cursor)
@@ -14621,6 +15162,25 @@ class Interpreter:
         self.type_arguments = {}
         self.statics = {name: Binding(value.value, False) for name, value in program.statics.items()}
         self.green_scheduler = None
+        # Set by the first foreign call: () when C writes straight to the real standard output, else the temporary
+        # file standing in for file descriptor 1, the saved descriptor, and how much of the file was read.
+        self.foreign_output = None
+
+    def drain_foreign_output(self, *, final=False):
+        """Move what the C library wrote to the captured output; at the end of the run, flush its buffers first and
+        give file descriptor 1 back."""
+        import ctypes
+        captured, saved, position = self.foreign_output
+        if final:
+            ctypes.CDLL(None).fflush(None)
+        data = os.pread(captured.fileno(), os.fstat(captured.fileno()).st_size - position, position)
+        self.foreign_output[2] += len(data)
+        self.stdout.write(data.decode("utf-8", "replace"))
+        if final:
+            os.dup2(saved, 1)
+            os.close(saved)
+            captured.close()
+            self.foreign_output = ()
 
     def match_bindings(self, source, address):
         pattern, types = self.program.patterns[id(source)]
@@ -15704,18 +16264,28 @@ class Interpreter:
             return ExitCodeValue(self.eval(args[0], scope))
         if kind == "pointer_cast":
             pointer = raw_pointer(self.eval(args[0], scope))
-            pointee = self.program.normalize(substitute(args[1], self.type_arguments)).arguments[0]
-            stride = 1 if isinstance(pointee, (SliceType, DynType)) or pointee == "str" else rust_layout(self, pointee)[0]
             source = self.program.normalize(substitute(self.program.expr_types[id(args[0])], self.type_arguments))
             source = source.inner if isinstance(source, ReferenceType) else source.arguments[0] if isinstance(
                 source, AppliedType) and source.name in RAW_POINTERS else None
-            if isinstance(source, ArrayType) and not isinstance(pointee, ArrayType) and pointer.single:
-                return RawPointer(pointer.place, 0, False, stride)
-            return RawPointer(pointer.place, pointer.index, pointer.single, stride)
+            return cast_pointer(self, pointer, source, substitute(args[1], self.type_arguments))
         if kind == "pointer_address":
             return self.eval(args[0], scope).address()
         if kind == "raw_pointee":
-            return self.eval(args[0], scope).target()
+            pointer = self.eval(args[0], scope)
+            if pointer.place is None and pointer.index and pointer.index not in INTERPRETER_ADDRESSES:
+                annotation = self.program.normalize(substitute(self.program.expr_types[id(args[0])], self.type_arguments))
+                return ForeignAddress(address=pointer.index, pointee=self.program.concrete_type(annotation.arguments[0]),
+                                      program=self.program)
+            return pointer.target()
+        if kind == "foreign_static":
+            import ctypes
+            annotation = self.program.concrete_type(self.program.normalize(args[0]))
+            name = token.text.rsplit(MODULE_SEPARATOR, 1)[-1]
+            try:
+                return ForeignAddress(address=ctypes.addressof(ctypes.c_char.in_dll(ctypes.CDLL(None), name)),
+                                      pointee=annotation, program=self.program).read()
+            except ValueError:
+                raise RustError(f"undefined foreign static {name!r}") from None
         if kind == "process_exit":
             status = self.eval(args[0], scope)
             # process::exit ends the process at once: no destructors run while the exception unwinds.
@@ -16118,7 +16688,7 @@ class Interpreter:
                         if index not in explicit_indexes and self.has_drop_glue(fields[index]):
                             source.child(Token(name, 0, 0)).write(MOVED_OUT)
             if type_head(ctor.annotation) in self.program.unions:
-                return union_value(ctor, *supplied[0])
+                return union_value(ctor, *supplied[0], program=self.program)
             for index, value in supplied:
                 fields[index] = value
             return Value(ctor, tuple(fields))
@@ -16346,6 +16916,10 @@ class Interpreter:
                 return Value(self.runtime_constructor(expr, ctor), values)
             _, arguments = self.program.call_types[id(expr)]
             function = self.program.call_functions[id(expr)]
+            if function.variadic:
+                return foreign_call(self, function, values, [
+                    self.program.normalize(substitute(self.program.expr_types[id(arg)], self.type_arguments))
+                    for arg in args[len(function.params):]])
             dispatch = self.program.dispatches.get(id(expr))
             if dispatch:
                 trait, receiver, name, wanted = dispatch
@@ -16485,6 +17059,7 @@ UNCOMMON_EVAL_KINDS = frozenset({
     "chars_as_str", "range_value", "lazy_adapter", "string_iterator", "reverse_iterator", "map_iterator", "function_pointer",
     "closure_value", "indirect_call", "try", "enum_method", "vector_method", "string_method", "macro_definition",
     "dyn_reference", "slice_reference", "string_reference", "pointer_cast", "pointer_address", "raw_pointee",
+    "foreign_static",
 })
 
 
@@ -19556,7 +20131,8 @@ def rust_layout(interpreter, annotation):
     if isinstance(annotation, AppliedType) and annotation.name == OPTION:
         inner = program.concrete_type(program.normalize(annotation.arguments[0]))
         if (isinstance(inner, ReferenceType) or (isinstance(inner, AppliedType) and inner.name in {
-                BOX, *RC_TYPES, VEC, MODULE_SEPARATOR.join(("std", "num_nonzero", "NonZero"))})
+                BOX, *RC_TYPES, VEC, MODULE_SEPARATOR.join(("std", "num_nonzero", "NonZero")),
+                MODULE_SEPARATOR.join(("std", "ptr", "NonNull"))})
                 or inner in {"bool", "char", STRING}):
             return rust_layout(interpreter, inner)
     if all(not ctor.fields for ctor in constructors):
@@ -19574,6 +20150,22 @@ def rust_size_of(interpreter, result):
 @intrinsic
 def rust_align_of(interpreter, result):
     return rust_layout(interpreter, interpreter.intrinsic_types[0])[1]
+
+
+@intrinsic
+def rust_offset_of_field(interpreter, result, name):
+    program = interpreter.program
+    annotation = program.concrete_type(program.normalize(interpreter.intrinsic_types[0]))
+    parts = [(field, rust_layout(interpreter, kind)) for field, kind in program.layout(annotation)[1][0].fields]
+    if "C" not in program.reprs.get(type_head(annotation), ()):
+        parts.sort(key=lambda part: -part[1][1])
+    offset = 0
+    for field, (size, align) in parts:
+        offset = (offset + align - 1) // align * align
+        if field == text_of(name):
+            return offset
+        offset += size
+    raise RustError(f"no field {text_of(name)!r} in {annotation}")
 
 
 @intrinsic
@@ -19608,6 +20200,13 @@ def pointer_moved(interpreter, result, pointer, count):
     return raw_pointer(pointer).moved(count)
 
 
+def pointer_align_offset(interpreter, result, pointer, align):
+    if align <= 0 or align & (align - 1):
+        raise RustPanic("align_offset: align is not a power-of-two")
+    address = pointer.address()
+    return next((count for count in range(align) if (address + count * pointer.stride) % align == 0), (1 << 64) - 1)
+
+
 for _name in ("ConstPtr", "MutPtr"):
     INTRINSICS[f"{_name}.is_null"] = lambda interpreter, result, pointer: pointer.place is None and not pointer.index
     INTRINSICS[f"{_name}.addr"] = lambda interpreter, result, pointer: pointer.address()
@@ -19617,21 +20216,77 @@ for _name in ("ConstPtr", "MutPtr"):
         lambda interpreter, result, pointer, count: pointer.moved(-count))
     INTRINSICS[f"{_name}.offset_from"] = lambda interpreter, result, pointer, origin: (
         (pointer.index - origin.index) // (pointer.stride if pointer.place is None else 1))
-    INTRINSICS[f"{_name}.read"] = lambda interpreter, result, pointer: pointer.target().read()
+    INTRINSICS[f"{_name}.read"] = lambda interpreter, result, pointer: (
+        ForeignAddress(address=pointer.index, pointee=result, program=interpreter.program).read()
+        if pointer.place is None and pointer.index and pointer.index not in INTERPRETER_ADDRESSES
+        else pointer.target().read())
+    INTRINSICS[f"{_name}.align_offset"] = pointer_align_offset
     INTRINSICS[f"{_name}.clone"] = lambda interpreter, result, pointer: map_of(pointer)
     INTRINSICS[f"{_name}.eq"] = lambda interpreter, result, pointer, other: map_of(pointer) == map_of(other)
     INTRINSICS[f"{_name}.as_ref"] = INTRINSICS[f"{_name}.as_mut"] = lambda interpreter, result, pointer: (
         option(interpreter, result) if pointer.place is None else option(interpreter, result, pointer.target()))
 
 
-@intrinsic
-def ConstPtr__cast(interpreter, result, pointer):
+def cast_pointer(interpreter, pointer, source, result):
+    """A pointer to `source` cast to the raw pointer type `result`. A cast between an array and its element type moves
+    between the whole array and its first element; a cast between other plain types views the pointee's bytes."""
+    program = interpreter.program
     stride = pointer_stride(interpreter, result)
-    pointee = interpreter.program.normalize(result).arguments[0]
-    if pointer.single and pointer.place is not None and not pointer.index and not isinstance(pointee, ArrayType) and (
+    pointee = program.concrete_type(program.normalize(result).arguments[0])
+    source = None if source is None else program.concrete_type(program.normalize(source))
+    if pointer.place is None:
+        base = max((base for base in PLACE_ADDRESSES if 0 <= pointer.index - base < 1 << 20), default=None)
+        if base is None:
+            return RawPointer(None, pointer.index, pointer.single, stride)
+        offset = pointer.index - base
+        if offset:
+            return RawPointer(PLACE_ADDRESSES[base], offset // stride, False, stride)
+        pointer, source = RawPointer(PLACE_ADDRESSES[base]), None
+    size = plain_size(pointee, program)
+    if isinstance(pointer.place, ByteView):
+        view = pointer.place
+        offset = view.shift + pointer.index * pointer.stride
+        if pointee == view.base and not offset:
+            return RawPointer(view.address, 0, True, stride)
+        if isinstance(view.base, ArrayType) and pointee == view.base.element and size and not offset % size:
+            return RawPointer(view.address, offset // size, False, stride)
+        if not size:
+            return RawPointer(ByteView(view.address, view.base, pointee, program, offset), 0, False, stride)
+        return RawPointer(ByteView(view.address, view.base, pointee, program, offset % size), offset // size, False,
+                          stride)
+    path, inner = (), source
+    while isinstance(inner, AppliedType) and inner.name in {MAYBE_UNINIT, MANUALLY_DROP} and inner != pointee:
+        path, inner = (*path, Token("value", 0, 0)), program.concrete_type(program.normalize(
+            program.layout(inner)[1][0].fields[0][1]))
+    if path and inner == pointee and not isinstance(pointer.place, WrapperView):
+        if pointer.single:
+            place = pointer.place
+            for name in path:
+                place = place.child(name)
+            return RawPointer(place, 0, True, stride)
+        return RawPointer(WrapperView(pointer.place, path), pointer.index, False, stride)
+    if isinstance(source, ArrayType) and pointer.single and not isinstance(pointee, ArrayType) and (
+            pointee == source.element or size is None):
+        return RawPointer(pointer.place, 0, False, stride)
+    if source is None and pointer.single and not pointer.index and not isinstance(pointee, ArrayType) and (
             isinstance(pointer.place.read(), ArrayValue)):
         return RawPointer(pointer.place, 0, False, stride)
-    return RawPointer(pointer.place, pointer.index, pointer.single, stride)
+    element = plain_size(source, program)
+    if (size is None and pointee != C_VOID) or element is None or pointee == source:
+        return RawPointer(pointer.place, pointer.index, pointer.single, stride)
+    base = source if pointer.single else ArrayType(source, None)
+    offset = pointer.index * element
+    if size is None:
+        return RawPointer(ByteView(pointer.place, base, pointee, program, offset), 0, False, stride)
+    return RawPointer(ByteView(pointer.place, base, pointee, program, offset % size), offset // size, False, stride)
+
+
+@intrinsic
+def ConstPtr__cast(interpreter, result, pointer):
+    program = interpreter.program
+    receiver = program.normalize(substitute(interpreter.intrinsic_receiver, interpreter.type_arguments))
+    source = receiver.arguments[0] if isinstance(receiver, AppliedType) and receiver.name in RAW_POINTERS else None
+    return cast_pointer(interpreter, pointer, source, result)
 
 
 INTRINSICS["MutPtr.cast"] = ConstPtr__cast
@@ -19639,7 +20294,21 @@ INTRINSICS["MutPtr.cast"] = ConstPtr__cast
 
 @intrinsic
 def MutPtr__write(interpreter, result, pointer, value):
+    if not pointer.single and type(pointer.place) is Address:
+        items = pointer.place.read()
+        if isinstance(items, ArrayValue) and pointer.index == items.length():
+            # Writing just past a Vec's initialized elements, as `with_capacity` followed by `set_len` code does.
+            pointer.place.write(ArrayValue((*items.items, value)))
+            return
     pointer.target().write(value)
+
+
+@intrinsic
+def rust_vec_set_len(interpreter, result, items, length):
+    current = items.read()
+    if length > current.length():
+        raise RustPanic(f"set_len({length}) beyond the {current.length()} elements written to this Vec")
+    items.write(ArrayValue(current.items[:length]))
 
 
 @intrinsic
@@ -19685,17 +20354,28 @@ def Box__leak(interpreter, result, value):
     return value.address
 
 
-@intrinsic
-def rust_transmute(interpreter, result, value):
-    program = interpreter.program
-    source = program.concrete_type(program.normalize(interpreter.intrinsic_types[0]))
-    target = program.concrete_type(program.normalize(result))
+def transmuted(program, value, source, target):
+    """A value of type `source` reinterpreted as `target`: plain types through their bytes, arrays element by element,
+    and MaybeUninit and ManuallyDrop, which share their content's layout, by unwrapping or wrapping it."""
+    source, target = (program.concrete_type(program.normalize(kind)) for kind in (source, target))
     if target in INTEGER_WIDTHS and isinstance(value, (RawPointer, Address, BoxValue)):
         return raw_pointer(value).address()
-    data = plain_bytes(value, source)
-    if data is None or plain_size(target) is None:
-        return value
-    return plain_value(data, target)
+    data = plain_bytes(value, source, program)
+    if data is not None and plain_size(target, program) is not None:
+        return plain_value(data, target, program)
+    if isinstance(source, ArrayType) and isinstance(target, ArrayType) and isinstance(value, ArrayValue):
+        return ArrayValue(tuple(transmuted(program, item, source.element, target.element) for item in value.items))
+    if isinstance(source, AppliedType) and source.name in {MAYBE_UNINIT, MANUALLY_DROP} and source != target:
+        return transmuted(program, value.fields[0], program.layout(source)[1][0].fields[0][1], target)
+    if isinstance(target, AppliedType) and target.name in {MAYBE_UNINIT, MANUALLY_DROP} and source != target:
+        ctor = program.layout(target)[1][0]
+        return Value(ctor, (transmuted(program, value, source, ctor.fields[0][1]),))
+    return value
+
+
+@intrinsic
+def rust_transmute(interpreter, result, value):
+    return transmuted(interpreter.program, value, interpreter.intrinsic_types[0], result)
 
 
 @intrinsic
@@ -19705,65 +20385,137 @@ def rust_transmute_copy(interpreter, result, value):
 
 @intrinsic
 def rust_zeroed(interpreter, result):
-    annotation = interpreter.program.concrete_type(interpreter.program.normalize(result))
-    size = plain_size(annotation)
-    return interpreter.placeholder(annotation) if size is None else plain_value(bytes(size), annotation)
+    program = interpreter.program
+    annotation = program.concrete_type(program.normalize(result))
+    size = plain_size(annotation, program)
+    if size is not None:
+        return plain_value(bytes(size), annotation, program)
+    if isinstance(annotation, ArrayType) and isinstance(annotation.length, ConstValue):
+        return ArrayValue((rust_zeroed(interpreter, annotation.element),) * annotation.length.value)
+    if isinstance(annotation, AppliedType) and annotation.name in RAW_POINTERS:
+        return RawPointer(None, 0, True, pointer_stride(interpreter, annotation))
+    if isinstance(annotation, AppliedType) and annotation.name in {MAYBE_UNINIT, MANUALLY_DROP}:
+        ctor = program.layout(annotation)[1][0]
+        return Value(ctor, (rust_zeroed(interpreter, ctor.fields[0][1]),))
+    return interpreter.placeholder(annotation)
 
 
 def ctypes_type(annotation):
     import ctypes
     if isinstance(annotation, AppliedType) and annotation.name in RAW_POINTERS:
         return ctypes.c_void_p
+    if isinstance(annotation, FunctionType):
+        return ctypes.CFUNCTYPE(ctypes_type(annotation.result), *map(ctypes_type, annotation.parameters))
     return {"i8": ctypes.c_int8, "i16": ctypes.c_int16, "i32": ctypes.c_int32, "i64": ctypes.c_int64,
             "u8": ctypes.c_uint8, "u16": ctypes.c_uint16, "u32": ctypes.c_uint32, "u64": ctypes.c_uint64,
             "isize": ctypes.c_ssize_t, "usize": ctypes.c_size_t, "f32": ctypes.c_float, "f64": ctypes.c_double,
             "bool": ctypes.c_bool, "()": None}[annotation]
 
 
-def foreign_call(interpreter, function, values):
-    """Call a C function from the process's libraries through ctypes. Pointer arguments into interpreter memory
-    pass as buffers holding the rest of their array; C writes to a mutable pointer are copied back."""
+def foreign_value(interpreter, value, annotation):
+    """A value C code passed or returned, as the interpreter represents a value of the given type."""
+    if isinstance(annotation, AppliedType) and annotation.name in RAW_POINTERS:
+        return RawPointer(None, value or 0, True, plain_size(annotation.arguments[0], interpreter.program) or 1)
+    return rounded_float(value, annotation) if annotation in FLOAT_TYPES else value
+
+
+def foreign_call(interpreter, function, values, variadic=()):
+    """Call a C function from the process's libraries through ctypes. A pointer argument into interpreter memory
+    passes as a buffer holding the bytes of the whole value or array it points into, and C writes through a
+    mutable pointer are copied back. A function argument passes as a C callback that runs the Rust function.
+    The C library buffers its standard output as it does under rustc, while the program's own output switches to
+    flushing at each newline as Rust's line-buffered stdout does, so the two interleave in rustc's order. When the
+    interpreter's output is captured in memory, the C library's writes go to a temporary file whose new bytes join
+    the captured output after each call and when the run ends."""
     import ctypes
     program = interpreter.program
     name = function.name.text.rsplit(MODULE_SEPARATOR, 1)[-1]
+    library = ctypes.CDLL(None)
     try:
-        symbol = getattr(ctypes.CDLL(None), name)
+        symbol = getattr(library, name)
     except AttributeError:
         raise RustError(f"undefined foreign function {name!r}") from None
     kinds = [program.concrete_type(program.normalize(kind)) for _, _, kind in function.params]
+    kinds.extend(program.concrete_type(kind) for kind in variadic)
     result = program.concrete_type(program.normalize(function.result))
     try:
         symbol.argtypes = [ctypes_type(kind) for kind in kinds]
         symbol.restype = ctypes_type(result)
     except KeyError:
         raise RustError(f"foreign function {name!r} uses a type ctypes cannot pass") from None
-    arguments, buffers = [], []
-    for value, kind in zip(values, kinds):
-        if not isinstance(value, RawPointer):
+    arguments, buffers, failures, outputs = [], [], [], []
+    for value, kind, ctype in zip(values, kinds, symbol.argtypes):
+        if isinstance(kind, FunctionType):
+            def callback(*raw, value=value, kind=kind):
+                try:
+                    answer = interpreter.call(value.name, tuple(map(foreign_value, (interpreter,) * len(raw), raw,
+                                                                    kind.parameters)), value.arguments,
+                                              value.environment)
+                except (RustPanic, RustError, ProcessExit) as failure:
+                    failures.append(failure)
+                    return 0
+                return answer.address() if isinstance(answer, RawPointer) else answer
+            arguments.append(ctype(callback))
+        elif not isinstance(value, RawPointer):
             arguments.append(value)
         elif value.place is None:
             arguments.append(value.index or None)
+        elif isinstance(kind.arguments[0], AppliedType) and kind.arguments[0].name in RAW_POINTERS and value.single:
+            # A pointer to a pointer, like strtol's end pointer: C reads and writes one machine address.
+            current = value.target().read()
+            cell = ctypes.c_void_p(current.index if current.place is None else None)
+            outputs.append((value, kind, cell))
+            arguments.append(ctypes.addressof(cell))
         else:
-            pointee = kind.arguments[0]
-            count = (len(value.place.read().items) - value.index) if not value.single else 1
-            places = [value.moved(index).target() for index in range(count)]
-            buffer = ctypes.create_string_buffer(b"".join(plain_bytes(place.read(), pointee) for place in places), )
-            buffers.append((value, kind, pointee, places, buffer))
-            arguments.append(ctypes.addressof(buffer))
-    answer = symbol(*arguments)
-    for value, kind, pointee, places, buffer in buffers:
+            view, offset = value.place, 0
+            if isinstance(view, ByteView):
+                offset = view.shift + value.index * value.stride
+            else:
+                pointee = kind.arguments[0]
+                if plain_size(pointee, program) is None:
+                    raise RustError(f"foreign function {name!r} takes a pointer to {pointee}, which has no C layout")
+                view = ByteView(view, pointee if value.single else ArrayType(pointee, None), pointee, program)
+                offset = 0 if value.single else value.index * plain_size(pointee, program)
+            base, data = view.encoded()
+            buffer = ctypes.create_string_buffer(data, len(data) + 1)
+            buffers.append((view, base, kind, buffer))
+            arguments.append(ctypes.addressof(buffer) + offset)
+    if interpreter.foreign_output is None:
+        if interpreter.stdout is sys.stdout:
+            interpreter.foreign_output = ()
+            if hasattr(sys.stdout, "reconfigure"):
+                sys.stdout.reconfigure(line_buffering=True)
+        else:
+            import tempfile
+            interpreter.foreign_output = [tempfile.TemporaryFile(), os.dup(1), 0]
+            sys.stdout.flush()
+            os.dup2(interpreter.foreign_output[0].fileno(), 1)
+    try:
+        answer = symbol(*arguments)
+    finally:
+        if interpreter.foreign_output:
+            interpreter.drain_foreign_output()
+    if failures:
+        raise failures[0]
+    for view, base, kind, buffer in buffers:
         if kind.name == MUT_POINTER:
-            size = plain_size(pointee)
-            for index, place in enumerate(places):
-                place.write(plain_value(buffer.raw[index * size:], pointee))
+            view.address.write(plain_value(buffer.raw, base, program))
+
+    def resolved(address, annotation):
+        """A pointer C returned, as the interpreter pointer into the argument buffer it points into, if any."""
+        for view, _, _, buffer in buffers:
+            offset = (address or 0) - ctypes.addressof(buffer)
+            if 0 <= offset < len(buffer.raw) - 1:
+                return cast_pointer(interpreter, RawPointer(ByteView(view.address, view.base, "u8", program), offset,
+                                                            False), "u8", annotation)
+        return foreign_value(interpreter, address, annotation)
+
+    for value, kind, cell in outputs:
+        if kind.name == MUT_POINTER:
+            value.target().write(resolved(cell.value, program.concrete_type(program.normalize(kind.arguments[0]))))
     if not isinstance(result, AppliedType) or result.name not in RAW_POINTERS:
-        return rounded_float(answer, result) if result in FLOAT_TYPES else answer
-    stride = plain_size(result.arguments[0]) or 1
-    for value, kind, pointee, places, buffer in buffers:
-        offset = (answer or 0) - ctypes.addressof(buffer)
-        if 0 <= offset < len(buffer.raw) and offset % stride == 0:
-            return value.moved(offset // stride)
-    return RawPointer(None, answer or 0, True, stride)
+        return foreign_value(interpreter, answer, result)
+    return resolved(answer, result)
 
 
 @intrinsic
@@ -20593,6 +21345,9 @@ def run(source, stdout=None, *, proc_extern=(), extern_source=(), source_path=No
         status = stop.status
     except ProcessExit as stop:
         status = stop.status & 255 if os.name == "posix" else stop.status
+    finally:
+        if interpreter.foreign_output:
+            interpreter.drain_foreign_output(final=True)
     return status or None
 
 
