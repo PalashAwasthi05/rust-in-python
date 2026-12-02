@@ -3609,6 +3609,13 @@ CALLABLE_TRAITS = ("Fn", "FnMut", "FnOnce")
 CALL_ITEM = "@call"
 # Bounds declared in where clauses on projections such as `C::Item: Display`, keyed by owner and item.
 PROJECTION_BOUNDS = {}
+
+
+def projection_key(owner):
+    """Identify a projection's owner: a type parameter by identity, a nested projection by its path."""
+    if isinstance(owner, AssociatedType):
+        return projection_key(owner.owner), owner.item
+    return id(owner)
 # `#![allow(overflowing_literals)]` makes out-of-range literals wrap instead of failing to compile.
 OVERFLOWING_LITERALS = [False]
 # Deny-by-default lints for operations on constant operands that rustc rejects unless allowed.
@@ -3849,7 +3856,7 @@ class Program:
         return annotation
 
     def projection_bounds(self, annotation):
-        declared = set(PROJECTION_BOUNDS.get((id(annotation.owner), annotation.item), ()))
+        declared = set(PROJECTION_BOUNDS.get((projection_key(annotation.owner), annotation.item), ()))
         declaration = self.projection_trait(annotation)
         if declaration is not None:
             declared |= declaration.associated[annotation.item].bounds
@@ -4546,6 +4553,16 @@ class Parser:
             self.type_parameters[name] = parameter
             return parameter
         if token.text == "dyn":
+            if self.accept("for"):
+                # 'dyn for<'a> Fn(&'a T) -> &'a U' quantifies lifetimes over the rest of the object type.
+                outer = self.lifetime_scope
+                self.lifetime_scope = outer | {lifetime.name: set() for lifetime in self.bound_lifetimes(signature)}
+                self.lookahead.appendleft(self.current)
+                self.current = token
+                try:
+                    return self.type_name(signature=signature)
+                finally:
+                    self.lifetime_scope = outer
             trait = self.trait_path()
             bindings = []
             arguments = []
@@ -5145,6 +5162,8 @@ class Parser:
                     raise token.error("unsupported const parameter type")
                 types[name.text] = TypeParameter(name.text, const_type=kind)
                 self.type_parameters[name.text] = types[name.text]
+                if self.accept("="):
+                    self.parameter_defaults[name.text] = self.const_argument()
             elif is_identifier(token.text) and token.text not in self.reserved:
                 name = identifier_text(token.text)
                 if name in types:
@@ -5384,7 +5403,7 @@ class Parser:
                 self.expect(":")
                 bounds = self.trait_bounds(bindings={}, signature=lifetimes)
                 if isinstance(projection, AssociatedType):
-                    PROJECTION_BOUNDS.setdefault((id(projection.owner), projection.item), set()).update(bounds)
+                    PROJECTION_BOUNDS.setdefault((projection_key(projection.owner), projection.item), set()).update(bounds)
                 # Bounds on other types, like `Option<T>: Debug`, are assumed rather than checked.
                 for bound in bounds:
                     TYPE_BOUNDS.add((projection, bound))
@@ -5575,6 +5594,11 @@ class Parser:
                 if not self.accept(","):
                     break
             self.expect("}")
+            if (any(ctor.path in program.discriminants for ctor in constructors)
+                    and any(ctor.style != "unit" for ctor in constructors)
+                    and not any(kind in INTEGER_TYPES for kind in self.repr)):
+                raise name.error("'#[repr(inttype)]' must be specified for enums with explicit discriminants "
+                                 "and non-unit variants")
         program.types[name.text] = (name, tuple(constructors))
         program.type_parameters[name.text] = tuple(self.type_parameters.values())
         self.type_parameters = {}
@@ -5857,6 +5881,9 @@ class Parser:
             else:
                 self.expect("as")
                 trait = self.trait_path()
+                if self.accept("<"):
+                    # '<N as Convert<String>>::convert' names the generic trait's arguments.
+                    trait = AppliedType(trait, self.type_arguments())
                 self.expect(">")
             self.expect("::")
             member = self.identifier()
@@ -5883,6 +5910,16 @@ class Parser:
             self.expect("::")
             member = self.identifier()
             owner, trait = self.self_type, self.current_trait
+            if self.modules and isinstance(type_head(owner), str) and member.text in self.modules.enum_variants.get(
+                    type_head(owner), ()):
+                # 'Self::North' names a variant of the implemented enum.
+                path = replace(member, text=f"{type_head(owner)}::{member.text}")
+                arguments = owner.arguments if isinstance(owner, AppliedType) else None
+                if self.current.text == "(":
+                    return Expr("call", path, self.arguments(), type_arguments=arguments)
+                if allow_record and self.current.text == "{":
+                    return Expr("record", path, self.record_fields(self.expression, "name"), type_arguments=arguments)
+                return Expr("name", path, type_arguments=arguments)
             while self.current.text == "::" and is_identifier(self.peek()):
                 # 'Self::Item::default()' calls through the projection 'Self::Item'.
                 self.advance()
@@ -6288,7 +6325,12 @@ class Parser:
                     target = impl.target.name if isinstance(impl.target, AppliedType) else impl.target
                     method = impl.methods.get(member)
                     if impl.trait is None and target == owner and method is not None and method.associated_const:
-                        return read(method.body, method.result)
+                        found = {}
+                        if expr.type_arguments and isinstance(impl.target, AppliedType) and not match_types(
+                                impl.target, AppliedType(owner, tuple(expr.type_arguments)), impl.parameters, found):
+                            continue
+                        # 'Grid::<2, 3>::CELLS' evaluates the impl's constant with its parameters bound.
+                        return substitute(read(method.body, method.result), found)
         if expr.kind == "call" and expr.qualified is None and expr.type_arguments is None:
             if self.modules is None or expr.token.text not in self.modules.const_functions:
                 raise expr.token.error("constant evaluation requires a const function")
@@ -8355,6 +8397,11 @@ class Checker:
                 for left, right in zip(actual.arguments, expected.arguments):
                     self.require(left, right, token)
                 return
+        for projection, other in ((actual, expected), (expected, actual)):
+            if isinstance(projection, AssociatedType) and isinstance(self.resolve(projection.owner), TypeVariable):
+                # 'F::Err' for a 'parse::<F>()' still being inferred settles once F is known.
+                self.associated_equalities.append((projection, other, token))
+                return
         raise token.error(f"expected {expected}, found {actual}")
 
     def require_argument(self, actual, expected, token):
@@ -8531,7 +8578,8 @@ class Checker:
                      and may_match_types(impl.target, annotation, impl.parameters)]
             if len(impls) != 1 or literal and any(isinstance(part, TypeParameter) for part in type_leaves(impls[0].target)):
                 continue
-            arguments = self.specialize(impls[0].parameters, None, token, callables=False, requirements=False)
+            arguments = {parameter: TypeVariable(parameter.name, token, parameter.const_type)
+                         for parameter in impls[0].parameters}
             try:
                 self.require(annotation, substitute(impls[0].target, arguments), token)
             except RustError:
@@ -9467,7 +9515,8 @@ class Checker:
         expected = self.resolve(expected)
         if (isinstance(result, AppliedType) and isinstance(expected, AppliedType) and result.name == expected.name
                 and result.name in POINTER_TYPES and result != expected and isinstance(expected.arguments[0], DynType)
-                and (is_box(result) or not isinstance(self.resolve(result.arguments[0]), DynType))):
+                and (is_box(result) or not isinstance(self.resolve(result.arguments[0]), DynType)
+                     or self.resolve(result.arguments[0]).trait != expected.arguments[0].trait)):
             self.check_dyn_conversion(result.arguments[0], expected.arguments[0], expr.token)
             result = expected
         elif (isinstance(result, AppliedType) and isinstance(expected, AppliedType) and result.name == expected.name
@@ -10739,6 +10788,13 @@ class Checker:
         params = tuple(substitute(self.resolve(kind), arguments) for _, _, kind in function.params)
         result = substitute(self.resolve(function.result), arguments)
         annotation = self.check_call(expr, scope, expected, params, result, arguments, first)
+        if function.name.module[:1] != STD_ROOT:
+            for parameter in function.type_parameters:
+                kind = self.resolve(arguments.get(parameter))
+                if parameter.name != "Self" and "?Sized" not in parameter.bounds and (
+                        isinstance(kind, (DynType, SliceType)) or kind == "str"):
+                    # Type parameters are implicitly Sized unless they opt out with ?Sized.
+                    raise expr.token.error(f"the size for values of type {kind} cannot be known at compilation time")
         self.program.call_functions[id(expr)] = self.effective_function(
             function, tuple(map(self.resolve, params)), self.resolve(result)
         )
@@ -10779,7 +10835,13 @@ class Checker:
                 elif PATTERN in parameter.bounds and isinstance(self.resolve(owner), TypeVariable):
                     self.callable_hints[self.resolve(owner)] = FunctionType(("char",), "bool")
         actual_types = []
-        for index, (expr_arg, parameter) in enumerate(zip(args, params)):
+        closures = [index for index, expr_arg in enumerate(args)
+                    if ungroup(expr_arg).kind == "closure" and not (index == 0 and first is not None)]
+        for index in (*(index for index in range(len(args)) if index not in closures), *closures):
+            if closures and index == closures[0]:
+                # Like rustc, closures are checked after the other arguments, whose types may fix their parameters.
+                self.solve_associated_equalities(self.associated_requirements(arguments, token))
+            expr_arg, parameter = args[index], params[index]
             hint = self.resolve(parameter)
             actual = first if index == 0 and first is not None else self.type_of(expr_arg, scope, hint)
             self.require_argument(actual, parameter, expr_arg.token)
@@ -10897,7 +10959,12 @@ class Checker:
         name = expr.token.text
         original, *rest = expr.args
         actual = self.type_of(original, scope)
-        while isinstance(actual, ReferenceType) and isinstance(self.resolve(actual.inner), ReferenceType):
+        while isinstance(actual, ReferenceType) and isinstance(self.resolve(actual.inner), ReferenceType) and not any(
+                name in trait.methods and trait_name not in TRAIT_MODULES
+                and self.program.implementation(self.resolve(actual.inner), trait_name) is not None
+                and self.trait_available(self.resolve(actual.inner), trait_name, expr.token)
+                for trait_name, trait in self.program.traits.items()):
+            # '(&&x).describe()' takes 'impl Describe for &i32' before dereferencing further.
             original = Expr("deref", original.token, (original, False))
             actual = self.type_of(original, scope)
             expr.args = (original, *rest)
@@ -10933,6 +11000,10 @@ class Checker:
                 return mapped
         if isinstance(actual, IteratorType) and name in {"collect", "count", "sum", "product"}:
             return self.iterator_terminal(expr, expected, actual)
+        if (isinstance(actual, ReferenceType) and actual.mutable and isinstance(base, IteratorType)
+                and name in {"collect", "count", "sum", "product"}):
+            # '&mut I' is an iterator too, so terminals consume through the reference.
+            return self.iterator_terminal(expr, expected, base)
         if (name in {"cloned", "copied", "flatten"} and not rest and expr.type_arguments is None
                 and not isinstance(actual, ReferenceType) and ITERATOR in self.program.traits
                 and self.implements(self.resolve(base), ITERATOR)):
@@ -10949,7 +11020,7 @@ class Checker:
             expr.kind, expr.args = "lazy_adapter", (original,)
             return AppliedType(LAZY, (self.resolve(inner),))
         if (name in {"collect", "sum", "product"} and not isinstance(base, IteratorType)
-                and not isinstance(actual, ReferenceType) and ITERATOR in self.program.traits
+                and (not isinstance(actual, ReferenceType) or actual.mutable) and ITERATOR in self.program.traits
                 and self.implements(self.resolve(base), ITERATOR)):
             self.require_impl_bindings(base, ITERATOR, expr.token)
             self.require_impl_associated_bounds(base, ITERATOR, expr.token)
@@ -11082,7 +11153,8 @@ class Checker:
                        and may_match_types(impl.target, base, impl.parameters)
                        and self.trait_available(base, impl.trait, expr.token)]
             if len(fitting) == 1:
-                arguments = self.specialize(fitting[0].parameters, None, expr.token, callables=False)
+                arguments = {parameter: TypeVariable(parameter.name, expr.token, parameter.const_type)
+                             for parameter in fitting[0].parameters}
                 self.require(base, substitute(fitting[0].target, arguments), expr.token)
                 return self.method_type(expr, scope, expected)
         receiver = base
@@ -11687,6 +11759,11 @@ class Checker:
             return self.call_on_type(expr, scope, expected, owner, name)
         trait = self.program.traits.get(owner)
         if trait and name in trait.methods:
+            if (trait.parameters and expr.type_arguments is not None and not trait.methods[name].method_parameters
+                    and len(expr.type_arguments) == len(trait.parameters)):
+                # 'Convert::<bool>::convert(&n)' names the generic trait's arguments.
+                owner = AppliedType(owner, tuple(expr.type_arguments))
+                expr.type_arguments = None
             actual = None
             if self.has_receiver(trait.methods[name]) and expr.args:
                 actual = self.type_of(expr.args[0], scope)
@@ -11768,7 +11845,7 @@ class Checker:
                     return len(trait.methods[name].params)
         if expr.qualified:
             owner_type, trait_name = expr.qualified
-            trait = self.program.traits.get(trait_name) if trait_name else None
+            trait = self.program.traits.get(type_head(trait_name)) if trait_name else None
             if trait and name in trait.methods:
                 method = trait.methods[name]
                 return None if method.associated_const else len(method.params)
@@ -11816,6 +11893,9 @@ class Checker:
         return self.associated_type(expr, scope, expected)
 
     def trait_call(self, expr, scope, expected, owner, trait_name, name, first=None):
+        trait_arguments = ()
+        if isinstance(trait_name, AppliedType):
+            trait_name, trait_arguments = trait_name.name, trait_name.arguments
         trait = self.program.traits.get(trait_name)
         if not trait or name not in trait.methods:
             raise expr.token.error(f"trait {trait_name!r} has no function {name!r}")
@@ -11823,6 +11903,9 @@ class Checker:
             raise expr.token.error(f"method {name!r} requires Self: Sized")
         self.obligation(owner, trait_name, expr.token)
         bindings = self.trait_bindings(trait, owner, expr)
+        for parameter, argument in zip(trait.parameters, trait_arguments):
+            if argument is not None:
+                self.require(bindings[parameter], self.fill_holes(argument, expr.token), expr.token)
         return self.function_call(expr, scope, expected, trait.methods[name], bindings, first)
 
     def call_on_type(self, expr, scope, expected, owner, name):
@@ -11853,7 +11936,7 @@ class Checker:
                 and self.trait_available(owner, impl.trait, expr.token)))
         if len(traits) == 1:
             return self.trait_call(expr, scope, expected, owner, traits[0], name)
-        if not traits and expr.kind == "call" and expr.args and isinstance(owner, (SliceType, ArrayType)):
+        if not traits and expr.kind == "call" and expr.args and (isinstance(owner, (SliceType, ArrayType)) or owner == "str"):
             # `<[T]>::len(&items)` calls a built-in slice method with an explicit receiver.
             receiver = self.type_of(expr.args[0], scope, ReferenceType(owner, False))
             self.require(receiver, ReferenceType(owner, False), expr.token)
@@ -12836,7 +12919,8 @@ class Ownership:
 
     def lower_return(self, expr, scope, cursor):
         self.check_escaping_closures(expr)
-        if not isinstance(self.annotation(expr), ReferenceType) or self.function.name.text.startswith("@closure:"):
+        if (not isinstance(self.annotation(expr), ReferenceType) or self.function.name.text.startswith("@closure:")
+                or isinstance(self.function.result, OpaqueType)):
             return self.lower(expr, scope, cursor)
         cursor, loan = self.lower_reference(expr, scope, cursor)
         if loan:

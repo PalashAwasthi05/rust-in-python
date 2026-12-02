@@ -1,0 +1,5 @@
+0
+[('a', ["apple", "avocado"]), ('b', ["banana", "blue"]), ('c', ["cherry"])]
+6
+abc
+Ok([1, 2]) true
