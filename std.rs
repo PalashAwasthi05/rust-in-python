@@ -4637,9 +4637,9 @@ pub mod time {
             if self.nanos > other.nanos { Duration { nanos: self.nanos - other.nanos } } else { Duration { nanos: other.nanos - self.nanos } }
         }
         pub fn mul_f64(self, rhs: f64) -> Duration { Duration::from_secs_f64(rhs * self.as_secs_f64()) }
-        pub fn mul_f32(self, rhs: f32) -> Duration { Duration::from_secs_f32(rhs * self.as_secs_f32()) }
+        pub fn mul_f32(self, rhs: f32) -> Duration { Duration::from_secs_f64(rhs as f64 * self.as_secs_f64()) }
         pub fn div_f64(self, rhs: f64) -> Duration { Duration::from_secs_f64(self.as_secs_f64() / rhs) }
-        pub fn div_f32(self, rhs: f32) -> Duration { Duration::from_secs_f32(self.as_secs_f32() / rhs) }
+        pub fn div_f32(self, rhs: f32) -> Duration { Duration::from_secs_f64(self.as_secs_f64() / rhs as f64) }
         pub fn div_duration_f64(self, rhs: Duration) -> f64 {
             (self.as_secs() as f64 * 1e9 + self.subsec_nanos() as f64) / (rhs.as_secs() as f64 * 1e9 + rhs.subsec_nanos() as f64)
         }
@@ -4698,7 +4698,8 @@ pub mod time {
                 pos += 1;
             }
             let mut integer = integer;
-            if fraction > 0 && fraction >= divisor * 5 {
+            let odd = if pos > 0 { digits[pos - 1] % 2 == 1 } else { integer % 2 == 1 };
+            if fraction > 0 && (fraction > divisor * 5 || fraction == divisor * 5 && odd) {
                 let mut carry = true;
                 let mut back = pos;
                 while carry && back > 0 {
