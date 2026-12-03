@@ -1,0 +1,8 @@
+0
+scoped guard: 3
+temporary guard: 40
+rc after await: 5
+rc in inner block: 12
+loop: 3
+nested: 6
+not sent: 7

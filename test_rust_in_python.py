@@ -4038,5 +4038,64 @@ class InterpreterTests(unittest.TestCase):
             self.assertEqual(errors.getvalue(), rust.stderr)
 
 
+class CargoProjectTests(unittest.TestCase):
+    """The example projects run like Cargo: against cargo itself when it is installed, else blessed output."""
+
+    def test_projects(self):
+        projects = Path(__file__).with_name("projects")
+        sys.path.insert(0, os.fspath(projects))
+        try:
+            import bless
+        finally:
+            sys.path.pop(0)
+        expected = json.loads((projects / "expected.json").read_text(encoding="utf-8"))
+        runner = Path(__file__).with_name("rust_in_python.py")
+        with TemporaryDirectory() as target:
+            for project, commands in bless.COMMANDS.items():
+                for command in commands:
+                    label = f"{project}: {' '.join(command)}"
+                    with self.subTest(label):
+                        result = subprocess.run([sys.executable, runner, *command], cwd=projects / project,
+                                                capture_output=True, text=True, timeout=600, check=False)
+                        reference = (bless.cargo(project, command, target) if shutil.which("cargo")
+                                     else expected[label])
+                        self.assertEqual({"status": result.returncode, "stdout": result.stdout}, reference,
+                                         result.stderr)
+
+    def test_manifest_errors(self):
+        with TemporaryDirectory() as folder:
+            folder = Path(folder)
+            (folder / "src").mkdir()
+            (folder / "src/main.rs").write_text("fn main() {}\n", encoding="utf-8")
+            (folder / "Cargo.toml").write_text('[package]\nname = "remote"\nedition = "2021"\n\n'
+                                               '[dependencies]\nserde = "1"\n', encoding="utf-8")
+            runner = Path(__file__).with_name("rust_in_python.py")
+            result = subprocess.run([sys.executable, runner, "--manifest-path", folder / "Cargo.toml"],
+                                    capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("dependency 'serde' needs crates.io or git", result.stderr)
+
+    def test_minimal_toml_parser(self):
+        import rust_in_python
+        text = ('[package]\nname = "x" # comment\nedition.workspace = true\n[[bin]]\nname = \'a\'\n'
+                '[[bin]]\nname = "b"\npath = "src/b.rs"\n[dependencies]\ny = { path = "../y", features = ["f",\n"g"] }\n'
+                '[features]\ndefault = []\nlevel = 3\n')
+        saved = sys.modules.get("tomllib")
+        sys.modules["tomllib"] = None
+        try:
+            parsed = rust_in_python.toml_loads(text)
+        finally:
+            if saved is None:
+                sys.modules.pop("tomllib")
+            else:
+                sys.modules["tomllib"] = saved
+        self.assertEqual(parsed, {
+            "package": {"name": "x", "edition": {"workspace": True}},
+            "bin": [{"name": "a"}, {"name": "b", "path": "src/b.rs"}],
+            "dependencies": {"y": {"path": "../y", "features": ["f", "g"]}},
+            "features": {"default": [], "level": 3},
+        })
+
+
 if __name__ == "__main__":
     unittest.main()

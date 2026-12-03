@@ -1,0 +1,6 @@
+[workspace]
+members = ["app", "geometry", "describe_derive"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"

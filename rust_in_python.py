@@ -14,7 +14,8 @@ References in aggregates and the standard library are outside its scope.
 from __future__ import annotations
 
 import argparse
-from collections import deque
+from collections import defaultdict, deque
+from contextlib import redirect_stderr
 from dataclasses import dataclass, field, fields as dataclass_fields
 from dataclasses import replace as dataclass_replace
 from decimal import Decimal
@@ -22,6 +23,7 @@ from fractions import Fraction
 import functools
 import gc
 import hashlib
+from io import StringIO
 import itertools
 import json
 import math
@@ -520,6 +522,7 @@ def macro_sequence(items, *, matcher):
 
 class MacroExpander:
     def __init__(self, edition, crate_name):
+        self.crate_root = ()
         self.edition = edition
         self.crate_name = crate_name
         self.module_path = ()
@@ -636,7 +639,7 @@ class MacroExpander:
                     index = argument + 1
                     continue
                 if builtin == "cfg":
-                    value = "true" if cfg_enabled(group.items) else "false"
+                    value = "true" if cfg_enabled(group.items, self.crate_root) else "false"
                     result.append(replace(item, text=value, end=group.closing.end))
                     index = argument + 1
                     continue
@@ -1403,6 +1406,7 @@ RC_TYPES = {RC, ARC}
 PIN = MODULE_SEPARATOR.join(("std", "pin", "Pin"))
 FUTURE = MODULE_SEPARATOR.join(("std", "future", "Future"))
 ASYNC_BLOCK = MODULE_SEPARATOR.join(("std", "future", "async_block"))
+ASYNC_BLOCK_TYPE = MODULE_SEPARATOR.join(("std", "future", "AsyncBlock"))
 AWAIT_FUTURE = MODULE_SEPARATOR.join(("std", "future", "await_future"))
 INTO_FUTURE = MODULE_SEPARATOR.join(("std", "future", "into_future"))
 # Send and Sync for std types whose implementation here (single-threaded, built on Rc and RefCell) would give the
@@ -1602,7 +1606,11 @@ CFG_VALUES = {"target_family": {"unix"}, "target_pointer_width": {"64"}, "target
               "target_has_atomic": {"8", "16", "32", "64", "ptr"}}
 
 
-def cfg_enabled(items):
+# Per-crate configuration for Cargo builds: crate root -> (flags, values), such as cfg(test) and enabled features.
+CRATE_CFG = {}
+
+
+def cfg_enabled(items, crate=()):
     """Evaluate a #[cfg(...)] predicate given the token trees inside its parentheses."""
     items = list(items)
     if not items:
@@ -1620,21 +1628,22 @@ def cfg_enabled(items):
                 current.append(part)
         if current:
             groups.append(current)
-        results = [cfg_enabled(group) for group in groups]
+        results = [cfg_enabled(group, crate) for group in groups]
         if word == "not":
             if len(results) != 1:
                 raise head.error("cfg(not(..)) takes one predicate")
             return not results[0]
         return all(results) if word == "all" else any(results)
+    flags, values = CRATE_CFG.get(crate, (CFG_FLAGS, CFG_VALUES))
     if len(items) == 1 and isinstance(head, Token):
-        return word in CFG_FLAGS
+        return word in flags
     if len(items) == 3 and tree_text(items[1]) == "=" and isinstance(items[2], Token):
-        return decode_string(items[2]) in CFG_VALUES.get(word, set())
+        return decode_string(items[2]) in values.get(word, set())
     raise getattr(head, "error", RustError)("unsupported cfg predicate")
 
 
 class Modules:
-    def __init__(self, trees, source_path, edition, dependencies=None):
+    def __init__(self, trees, source_path, edition, dependencies=None, crate_name=None):
         self.source_path = os.fspath(source_path) if source_path is not None else None
         self.directory = Path(source_path).absolute().parent if source_path is not None else None
         root = ModuleUnit((), self.directory)
@@ -1642,6 +1651,9 @@ class Modules:
         self.crate_files = {(): self.source_path}
         self.external_roots = {}
         self.edition = edition
+        self.crate_editions = {}
+        self.crate_name = crate_name
+        self.tests = {}
         self.exported = {}
         self.macro_paths = {}
         self.constants = {}
@@ -1660,13 +1672,17 @@ class Modules:
         self.local_macros = {}
         self.reexported_macros = {}
         for name, file in (dependencies or {}).items():
+            # A Cargo dependency names its own edition and, after rustc expanded its procedural macros, its trees.
+            file, crate_edition, contents = (file, edition, None) if isinstance(file, Path) else file
             key = (f"@external:{name}",)
             dependency = ModuleUnit(key, file.resolve().parent, crate_root=key)
             self.units[key] = dependency
             self.external_roots[name] = key
             self.crate_files[key] = os.fspath(file)
-            contents, _ = token_trees(lex(file.read_text(encoding="utf-8"), edition=edition,
-                                          source_file=os.fspath(file)))
+            self.crate_editions[key] = crate_edition
+            if contents is None:
+                contents, _ = token_trees(lex(file.read_text(encoding="utf-8"), edition=crate_edition,
+                                              source_file=os.fspath(file)))
             dependency.items = self.scan(dependency, contents)
         root.items = self.scan(root, trees)
         std = ModuleUnit(STD_ROOT, None)
@@ -1733,6 +1749,7 @@ class Modules:
             macro_use = False
             custom_path = None
             disabled = False
+            test_attributes = {}
             while index + 1 < len(items) and tree_text(items[index]) == "#":
                 inner = tree_text(items[index + 1]) == "!"
                 position = index + (2 if inner else 1)
@@ -1754,8 +1771,10 @@ class Modules:
                     macro_use = True
                 elif (not inner and len(attribute.items) == 2 and tree_text(attribute.items[0]) == "cfg"
                       and isinstance(attribute.items[1], TokenGroup)):
-                    if not cfg_enabled(attribute.items[1].items):
+                    if not cfg_enabled(attribute.items[1].items, unit.crate_root):
                         disabled = True
+                elif not inner and tree_text(attribute.items[0]) in {"test", "should_panic", "ignore"}:
+                    test_attributes[tree_text(attribute.items[0])] = attribute
                 elif (not inner and len(attribute.items) == 3
                       and tuple(map(tree_text, attribute.items[:2])) == ("path", "=")
                       and isinstance(attribute.items[2], Token)):
@@ -1778,6 +1797,12 @@ class Modules:
             if index >= len(items):
                 output.extend(items[start:])
                 break
+            if (index + 3 < len(items) and tuple(map(tree_text, items[index:index + 2])) == ("extern", "crate")
+                    and tree_text(items[index + 2]) in STD_CRATES and tree_text(items[index + 3]) == ";"):
+                # `extern crate core;` names a standard crate every path already reaches.
+                items = (*items[:start], *items[index + 4:])
+                index = start
+                continue
             position = index + (tree_text(items[index]) == "unsafe")
             if (position + 2 < len(items) and tree_text(items[position]) == "extern"
                     and is_string_literal(tree_text(items[position + 1]))):
@@ -1796,6 +1821,13 @@ class Modules:
                     and is_identifier(items[index + 1].text) and tree_text(items[index + 2]) in {"{", "<"}):
                 word = "@union"
                 items = (*items[:index], replace(items[index], text=word), *items[index + 1:])
+            if "test" in test_attributes and not disabled:
+                if word != "fn" or index + 1 >= len(items) or not isinstance(items[index + 1], Token):
+                    raise test_attributes["test"].opening.error("#[test] applies only to functions")
+                if "test" not in CRATE_CFG.get(unit.crate_root, (CFG_FLAGS,))[0]:
+                    disabled = True
+                else:
+                    self.tests[(*unit.path, identifier_text(items[index + 1].text))] = test_attributes
             if disabled:
                 # A #[cfg] whose predicate is false removes the whole item before name resolution.
                 if word == "mod":
@@ -2147,7 +2179,8 @@ class Modules:
             crate_file = self.crate_files[unit.crate_root]
             root = self.units[unit.crate_root]
             source_file = os.path.join(os.path.dirname(crate_file), os.path.relpath(filename, root.directory))
-            return token_trees(lex(filename.read_text(encoding="utf-8"), edition=self.edition,
+            return token_trees(lex(filename.read_text(encoding="utf-8"),
+                                   edition=self.crate_editions.get(unit.crate_root, self.edition),
                                    source_file=source_file))[0]
         except RustError as error:
             if error.located:
@@ -2158,7 +2191,7 @@ class Modules:
     def visibility(unit, group):
         words = tuple(token.text for token in flatten_trees(group.items))
         if words == ("crate",):
-            return unit.crate_root
+            return STD_ROOT if unit.path[:1] == STD_ROOT else unit.crate_root
         if words == ("self",):
             return unit.path
         if words == ("super",) and unit.path != unit.crate_root:
@@ -2464,9 +2497,10 @@ class Modules:
         return token
 
     def expand(self):
-        crate_name = Path(self.source_path).stem.replace("-", "_") if self.source_path else "rust_out"
+        crate_name = self.crate_name or (Path(self.source_path).stem.replace("-", "_") if self.source_path
+                                         else "rust_out")
         expander = MacroExpander(self.edition, crate_name)
-        builtin_items, _ = token_trees(lex(PRELUDE_MACROS))
+        builtin_items, _ = token_trees(lex(PRELUDE_MACROS, source_file="<prelude>"))
         builtins = {}
         for index in range(0, len(builtin_items), 4):
             _, _, name, body = builtin_items[index:index + 4]
@@ -2509,6 +2543,8 @@ class Modules:
             previous_crate = expander.crate_name
             expander.qualified = self.macro_qualifiers(unit)
             expander.module_path = unit.path[len(unit.crate_root):]
+            expander.crate_root = unit.crate_root
+            expander.edition = self.crate_editions.get(unit.crate_root, self.edition)
             if unit.crate_root:
                 expander.crate_name = unit.crate_root[0].removeprefix("@external:")
             try:
@@ -2517,6 +2553,8 @@ class Modules:
                 expander.qualified = previous
                 expander.module_path = previous_path
                 expander.crate_name = previous_crate
+                expander.crate_root = ()
+                expander.edition = self.edition
             unit.items = self.scan(unit, expanded, expanded=True)
             return definitions
 
@@ -2631,6 +2669,8 @@ class Function:
     # Lifetime arguments the result's struct types named before they were erased, like 'a in Token<'a>.
     result_lifetimes: tuple = ()
     variadic: bool = False
+    # Types of an async body's locals in scope at an .await, which its future holds across the suspension.
+    held: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -4055,6 +4095,8 @@ def callable_signature(annotation):
 
 
 def substitute(annotation, arguments, *, defer_const=False):
+    if annotation.__class__ is str:
+        return arguments.get(annotation, annotation)
     if isinstance(annotation, ConstExpression):
         return resolve_const_operands(annotation, functools.partial(substitute, arguments=arguments),
                                       defer_const=defer_const)
@@ -4524,6 +4566,13 @@ class Program:
     def auto_trait(self, annotation, trait, seen):
         """Whether a type is Send or Sync. Types the checker cannot see into (generic parameters, trait objects,
         unresolved inference variables) are given the benefit of the doubt."""
+        if isinstance(annotation, OpaqueType) and annotation.function in self.opaque_witnesses and annotation not in seen:
+            # An opaque type leaks its hidden type's auto traits, as in rustc.
+            seen.add(annotation)
+            try:
+                return self.auto_trait(self.concrete_type(annotation), trait, seen)
+            except (RustError, KeyError):
+                pass
         if trait == "Unpin":
             # Every reference is Unpin. Futures from async bodies and generic parameters without an Unpin bound are not.
             if isinstance(annotation, ReferenceType):
@@ -4540,13 +4589,16 @@ class Program:
             return all(self.auto_trait(element, trait, seen) for element in annotation.elements)
         if isinstance(annotation, (ArrayType, SliceType)):
             return self.auto_trait(annotation.element, trait, seen)
+        if isinstance(annotation, IteratorType):
+            return self.auto_trait(annotation.item, trait, seen)
         if isinstance(annotation, FunctionType):
             function = self.functions.get(annotation.closure) if annotation.closure else None
             if function is None:
                 return True
             return all(self.auto_trait(capture.annotation if capture.by_move
                                        else ReferenceType(capture.annotation, capture.mutable), trait, seen)
-                       for capture in function.captures)
+                       for capture in function.captures) and (trait == "Unpin" or all(
+                self.auto_trait(kind, trait, seen) for kind in function.held))
         if isinstance(annotation, AppliedType):
             name, arguments = annotation.name, annotation.arguments
         elif isinstance(annotation, str) and annotation in self.types:
@@ -4776,7 +4828,9 @@ class Parser:
     cfg_disabled = False
 
     def __init__(self, source, *, tokens=None, fragment=False, modules=None, unit=None, edition="2021"):
-        self.edition = modules.edition if modules else edition
+        crate = unit.crate_root if unit else ()
+        self.edition = modules.crate_editions.get(crate, modules.edition) if modules else edition
+        self.crate_cfg = CRATE_CFG.get(crate, (CFG_FLAGS, CFG_VALUES))
         self.tokens = iter(lex(source, edition=self.edition) if tokens is None else tokens)
         self.fragment = fragment
         self.reserved = RESERVED_BY_EDITION[self.edition]
@@ -4796,6 +4850,8 @@ class Parser:
         self.lifetime_scope = {}
         # Lifetime arguments of struct types erased while parsing a function result, like 'a in Token<'a>.
         self.erased_lifetimes = None
+        # Elided reference lifetimes in a const or static item's type are 'static.
+        self.elided_static = False
         self.parameter_defaults = {}
         self.current_trait_parameters = ()
         self.method_outer_parameters = set()
@@ -4862,8 +4918,8 @@ class Parser:
             value = self.advance()
             if not is_string_literal(value.text):
                 raise value.error("expected a string literal")
-            return decode_string(value) in CFG_VALUES.get(name.text, set())
-        return name.text in CFG_FLAGS
+            return decode_string(value) in self.crate_cfg[1].get(name.text, set())
+        return name.text in self.crate_cfg[0]
 
     def alias_record_path(self, path, type_arguments):
         """A struct expression or pattern through a type alias names the aliased struct."""
@@ -5034,7 +5090,8 @@ class Parser:
                 raise token.error("missing lifetime specifier")
             if lifetime and lifetime.text != "'static" and (signature is None or lifetime.text not in signature):
                 raise lifetime.error(f"undeclared or unsupported lifetime {lifetime.text}")
-            return ReferenceType(self.type_name(signature=signature), mutable, lifetime.text if lifetime else None)
+            return ReferenceType(self.type_name(signature=signature), mutable,
+                                 lifetime.text if lifetime else "'static" if self.elided_static else None)
         if token.text == "(":
             if self.accept(")"):
                 return "()"
@@ -5265,7 +5322,11 @@ class Parser:
         if name.text in values:
             raise name.error(f"duplicate constant {name.text!r}")
         self.expect(":")
-        annotation = self.type_name(static_string=False)
+        self.elided_static = True
+        try:
+            annotation = self.type_name(static_string=False)
+        finally:
+            self.elided_static = False
         self.expect("=")
         if foreign := self.accept("@foreign_static") or self.accept("@foreign_safe_static"):
             self.expect(";")
@@ -6463,8 +6524,8 @@ class Parser:
             self.lookahead.appendleft(self.current)
             for text in reversed(("::", "ffi", "::", "CStr", "::", "from_literal", "(",
                                   "b" + literal.text[:-1] + '\0"', ")")):
-                self.lookahead.appendleft(replace(literal, text=text))
-            self.current = replace(literal, text="std")
+                self.lookahead.appendleft(replace(literal, text=text, source_file="<prelude>", expansion_site=literal))
+            self.current = replace(literal, text="std", source_file="<prelude>", expansion_site=literal)
             return self.prefix(allow_record)
         literal = self.literal(token)
         if literal:
@@ -7218,11 +7279,23 @@ def decode_string(token, *, byte=False):
     return "".join(parts)
 
 
-@dataclass
 class Binding:
-    value: object
-    mutable: bool
-    moved: bool = False
+    __slots__ = ("value", "mutable", "moved")
+
+    def __init__(self, value, mutable, moved=False):
+        self.value = value
+        self.mutable = mutable
+        self.moved = moved
+
+    def __eq__(self, other):
+        if other.__class__ is not self.__class__:
+            return NotImplemented
+        return (self.value, self.mutable, self.moved) == (other.value, other.mutable, other.moved)
+
+    __hash__ = None
+
+    def __repr__(self):
+        return f"Binding(value={self.value!r}, mutable={self.mutable!r}, moved={self.moved!r})"
 
 
 class MovedOut:
@@ -7253,18 +7326,19 @@ def moved_path(value, item):
     return None
 
 
-@dataclass
 class Scope:
-    parent: Scope | None = None
-    bindings: dict = field(default_factory=dict)
-    owned: set = field(default_factory=set)
-    definitions: dict | None = None
-    captures: CaptureContext | None = None
+    __slots__ = ("parent", "bindings", "owned", "definitions", "captures")
 
-    def __post_init__(self):
-        self.definitions = self.parent.definitions if self.parent else {}
-        if self.parent:
-            self.captures = self.parent.captures
+    def __init__(self, parent=None, bindings=None, captures=None):
+        self.parent = parent
+        self.bindings = {} if bindings is None else bindings
+        self.owned = set()
+        if parent:
+            self.definitions = parent.definitions
+            self.captures = parent.captures
+        else:
+            self.definitions = {}
+            self.captures = captures
 
     def remember(self, token):
         frames = []
@@ -7391,10 +7465,23 @@ def iteration_item(annotation):
     return ReferenceType(element, annotation.mutable) if isinstance(annotation, ReferenceType) else element
 
 
-@dataclass(frozen=True)
 class Address:
-    binding: Binding
-    fields: tuple = ()
+    __slots__ = ("binding", "fields")
+
+    def __init__(self, binding, fields=()):
+        self.binding = binding
+        self.fields = fields
+
+    def __eq__(self, other):
+        if other.__class__ is not self.__class__:
+            return NotImplemented
+        return (self.binding, self.fields) == (other.binding, other.fields)
+
+    def __hash__(self):
+        return hash((self.binding, self.fields))
+
+    def __repr__(self):
+        return f"Address(binding={self.binding!r}, fields={self.fields!r})"
 
     def child(self, field):
         return Address(self.binding, (*self.fields, field))
@@ -7406,6 +7493,16 @@ class Address:
         return value
 
     def write(self, value):
+        if value.__class__ is ArrayValue and value.capacity is None:
+            # A Vec rewritten by a method keeps its allocation, growing it as RawVec does when the length outgrows it.
+            previous = self.read() if self.fields else self.binding.value
+            if previous.__class__ is ArrayValue:
+                capacity = previous.length() if previous.capacity is None else previous.capacity
+                length = value.length()
+                if previous.capacity is not None or length != capacity:
+                    if length > capacity:
+                        capacity = grown_capacity(capacity, length, previous.minimum)
+                    value = ArrayValue(value.items, capacity, previous.minimum)
         if self.fields:
             current = self.binding.value
             if type(current) in IN_PLACE_TYPES and refcount(current) <= SOLE_REFERENCES:
@@ -7594,6 +7691,7 @@ class ByteAddress(Address):
     """One `pointee` value `offset` bytes into a ByteView's underlying value. It is an Address with no binding, so
     references to it read and write through like any other place."""
     binding: Binding = None
+    fields: tuple = ()
     view: ByteView
     offset: int
     pointee: object
@@ -7631,6 +7729,7 @@ class ForeignAddress(Address):
     """A plain value or raw pointer of type `pointee` in memory that C code owns, at machine address `address`. It is
     an Address with no binding, so references to it read and write through like any other place."""
     binding: Binding = None
+    fields: tuple = ()
     address: int
     pointee: object
     program: object
@@ -7933,11 +8032,13 @@ class ArrayValue:
     """An array, Vec, or slice value. It behaves as an immutable tuple of items, except that an array nothing else
     references is updated in place (Address.write, Address.unique_array): no one can observe the difference."""
 
-    __slots__ = ("_items", "_list")
+    __slots__ = ("_items", "_list", "capacity", "minimum")
 
-    def __init__(self, items):
+    def __init__(self, items, capacity=None, minimum=None):
         self._items = items
         self._list = None
+        self.capacity = capacity
+        self.minimum = minimum
 
     @property
     def items(self):
@@ -7986,7 +8087,18 @@ class ArrayValue:
         index = self.index(path[0])
         items = list(self._items if self._list is None else self._list)
         items[index] = items[index].replace(path[1:], value) if path[1:] else value
-        return ArrayValue(tuple(items))
+        return ArrayValue(tuple(items), self.capacity, self.minimum)
+
+
+def grown_capacity(capacity, required, minimum):
+    """RawVec's amortized growth: double, but reach at least the required length and the minimum non-zero capacity."""
+    return max(2 * capacity, required, 4 if minimum is None else minimum)
+
+
+def minimum_capacity(interpreter, element):
+    """RawVec's MIN_NON_ZERO_CAP for an element type, 0 for zero-sized types."""
+    size = rust_layout(interpreter, element)[0]
+    return 0 if size == 0 else 8 if size == 1 else 4 if size <= 1024 else 1
 
 
 refcount = getattr(sys, "getrefcount", None)
@@ -8499,6 +8611,8 @@ class Checker:
         self.mutable_places = set()
         self.deref_sources = {}
         self.pretyped = {}
+        self.deferred_operators = []
+        self.final_operators = False
         self.std_string_search = False
         self.in_async = False
         self.async_bodies = set()
@@ -8545,11 +8659,13 @@ class Checker:
             self.check_derives(name)
         self.check_implementations()
         main = self.functions.get("main")
-        if main is None:
+        # Library crates, and crates whose main a test harness supplies, need none.
+        if main is None and not self.program.library:
             raise RustError("missing fn main()")
-        if main.params or main.type_parameters:
+        if main is not None and (main.params or main.type_parameters):
             raise main.name.error("main must take no arguments and cannot be generic")
-        self.obligation(main.result, TERMINATION, main.name)
+        if main is not None:
+            self.obligation(main.result, TERMINATION, main.name)
         for function in tuple(self.functions.values()):
             added = []
             for parameter, bounds, bindings in function.where_bounds:
@@ -8759,6 +8875,11 @@ class Checker:
         return False
 
     def check_implementations(self):
+        for impl in self.program.impls:
+            head = type_head(impl.target)
+            if impl.trait == DROP and ("Copy" in self.program.derives.get(head, {}) or any(
+                    other.trait == "Copy" and type_head(other.target) == head for other in self.program.impls)):
+                raise impl.token.error("the trait `Copy` cannot be implemented for this type; the type has a destructor")
         for trait in self.program.traits.values():
             self.check_bounds((trait.self_type,), trait.name)
             if trait.name.text in self.program.trait_closure(trait.bounds):
@@ -9226,6 +9347,7 @@ class Checker:
         return annotation
 
     def finish_inference(self):
+        self.settle_operators(final=True)
         self.solve_callables()
         settled = set()
         progress = True
@@ -9242,6 +9364,17 @@ class Checker:
                     self.check_collect(item, result, token)
                 except RustError:
                     pass
+        for name, witness in self.program.opaque_witnesses.items():
+            function = self.functions[name]
+            for binding, expected in function.result.bindings:
+                if binding.item in {CALL_ITEM, ARGS_ITEM} or isinstance(self.resolve(witness), TypeVariable):
+                    continue
+                trait = self.program.associated_trait(binding.bound, binding.item)
+                if trait is not None:
+                    try:
+                        self.require_associated_equality(binding.project(witness, trait), expected, function.name)
+                    except RustError:
+                        pass
         remaining_equalities = self.solve_associated_equalities(self.associated_equalities)
         for annotation, trait, token in self.obligations:
             # (host, 80) meeting a (&str, u16) impl: a literal settles on the one impl that fits, and
@@ -9296,17 +9429,6 @@ class Checker:
             source = self.resolve(actual)
             if not scalar_cast_supported(source, target):
                 raise token.error(f"cannot cast {source} to {target}")
-        for name, witness in self.program.opaque_witnesses.items():
-            function = self.functions[name]
-            for binding, expected in function.result.bindings:
-                if binding.item in {CALL_ITEM, ARGS_ITEM} or isinstance(self.resolve(witness), TypeVariable):
-                    continue
-                trait = self.program.associated_trait(binding.bound, binding.item)
-                if trait is not None:
-                    try:
-                        self.require_associated_equality(binding.project(witness, trait), expected, function.name)
-                    except RustError:
-                        pass
         for name, item, result, token in self.iterator_results:
             self.check_iterator_result(name, self.resolve(item), self.resolve(result), token)
         for variable in self.variables:
@@ -9338,6 +9460,7 @@ class Checker:
         for function in self.closures:
             function.captures = tuple(replace(capture, annotation=self.resolve(capture.annotation))
                                       for capture in function.captures)
+            function.held = tuple(map(self.resolve, function.held))
         for annotation, token in self.generic_arguments:
             annotation = self.resolve(annotation)
         for index, (annotation, trait, token) in enumerate(self.obligations):
@@ -9359,6 +9482,15 @@ class Checker:
                             if not self.implements(kind, trait):
                                 annotation = capture.annotation
                                 break
+                    future = annotation
+                    if isinstance(future, OpaqueType) and future.function in self.program.opaque_witnesses:
+                        future = self.program.concrete_type(future)
+                    if isinstance(future, AppliedType) and future.name == ASYNC_BLOCK_TYPE:
+                        body = self.program.functions.get(future.arguments[1].closure)
+                        for kind in body.held if body else ():
+                            if not self.implements(kind, trait):
+                                raise token.error(f"future cannot be {verb} between threads safely: `{kind}` is "
+                                                  f"held across an await")
                     raise token.error(f"`{annotation}` cannot be {verb} between threads safely")
                 raise token.error(f"{annotation} does not implement {trait}")
         for annotation, expected, token in self.numeric_operands:
@@ -10296,8 +10428,9 @@ class Checker:
         numeric_literal = isinstance(resolved_target, TypeVariable) and (
             resolved_target.integer_literal or resolved_target.float_literal)
         if isinstance(inner, ReferenceType) and (numeric_literal or not isinstance(
-                resolved_target, (ReferenceType, TypeVariable))):
-            # Deref coercion: &&T becomes &T by reading through the outer reference.
+                resolved_target, (ReferenceType, TypeVariable, DynType))):
+            # Deref coercion: &&T becomes &T by reading through the outer reference. &&T to &dyn Trait is an
+            # unsizing coercion of &T instead.
             original = replace(expr)
             for table in (self.program.call_types, self.program.call_functions, self.program.dispatches):
                 if id(expr) in table:
@@ -10737,11 +10870,11 @@ class Checker:
                             (base,) if is_box(annotation) else (base, False))
                 expr.args = (base, *bounds)
                 annotation = self.type_of(base, scope)
-            string_range = kind == "range_index" and annotation in {"str", STRING}
             while self.derefs(annotation) and not (
                     self.implements(self.resolve(annotation), MODULE_SEPARATOR.join(("std", "ops", "Index")))):
                 base, annotation = self.deref_call(base, annotation, scope, token)
                 expr.args = (base, *bounds)
+            string_range = kind == "range_index" and annotation in {"str", STRING}
             if kind == "index" and annotation != NEVER and not (
                     isinstance(annotation, (ArrayType, SliceType)) or is_vector(annotation)):
                 return self.index_call(expr, scope, base, bounds[0], annotation)
@@ -11160,6 +11293,14 @@ class Checker:
                         self.require(left_type, right_type, token)
                         trait, method = OPERATOR_TRAITS[token.text]
                         return self.operator_call(expr, scope, expected, trait, method, args, right_type)
+                    right = self.resolve(right_type)
+                    if (isinstance(right, TypeVariable) and not right.integer_literal and not right.float_literal
+                            and not self.final_operators):
+                        # `|a, b| a + b` picks its operator once a call fixes the operand types, as in rustc.
+                        result = TypeVariable("operator result", token)
+                        self.variables.append(result)
+                        self.deferred_operators.append((expr, scope, left_type, result))
+                        return result
             if token.text in {"&&", "||"}:
                 hint = "bool"
             elif (hint not in NUMBER_TYPES and not (hint == "bool" and token.text in BITWISE)) or token.text in COMPARE:
@@ -11635,10 +11776,32 @@ class Checker:
         self.associated_equalities.extend(self.solve_associated_equalities(self.associated_requirements(arguments, token)))
         self.solve_callables()
         self.select_trait_impls()
+        if self.deferred_operators:
+            self.settle_operators()
         if expected is not None and defer_projection:
             self.require_argument(result, expected, token)
         self.program.call_types[id(expr)] = (params, arguments)
         return NEVER if NEVER in actual_types else self.resolve(result)
+
+    def settle_operators(self, *, final=False):
+        pending, self.deferred_operators = self.deferred_operators, []
+        for entry in pending:
+            expr, scope, left, result = entry
+            left = self.resolve(left)
+            if isinstance(left, TypeVariable):
+                if not final:
+                    self.deferred_operators.append(entry)
+                    continue
+                if left.integer_literal or left.float_literal:
+                    # Like rustc, `{integer} - {integer}` behind a closure settles only after literal fallback.
+                    self.require(left, "f64" if left.float_literal else "i32", expr.token)
+            for operand in expr.args:
+                self.pretyped.pop(id(operand), None)
+            self.final_operators = final
+            try:
+                self.require(result, self.type_of(expr, scope), expr.token)
+            finally:
+                self.final_operators = False
 
     @staticmethod
     def local_binding(scope, token):
@@ -11735,12 +11898,38 @@ class Checker:
         function.captures = tuple(
             replace(capture, whole=False) if self.copies_fields_only(captures, capture) else capture
             for capture in captures.captures.values())
+        if id(expr) in self.async_bodies:
+            held = {}
+
+            def visit(node, live):
+                if isinstance(node, (tuple, list)):
+                    for part in node:
+                        visit(part, live)
+                    return
+                if not isinstance(node, Expr) or node.kind in {"closure", "closure_value", "function_pointer"}:
+                    return
+                if node.kind == "block":
+                    statements, tail = node.args
+                    declared = list(live)
+                    for statement in statements:
+                        visit(statement, declared)
+                        if isinstance(statement, Expr) and statement.kind == "let":
+                            bindings = self.program.patterns[id(statement.args[0])][1]
+                            declared += [((id(statement), binding), kind) for binding, (kind, _) in bindings.items()]
+                    visit(tail, declared)
+                    return
+                visit(node.args, live)
+                if node.kind == "call" and node.token.text == AWAIT_FUTURE:
+                    held.update(live)
+
+            visit(body, [])
+            function.held = tuple(map(self.resolve, held.values()))
         self.closures.append(function)
         self.program.functions[name.text] = function
         expr.kind, expr.args = ("closure_value" if function.captures else "function_pointer"), (name.text, arguments)
         self.pointers.append(expr)
         return FunctionType(tuple(kind for _, _, kind in params), self.resolve(result),
-                            name.text if function.captures else None)
+                            name.text if function.captures or function.held else None)
 
     @staticmethod
     def has_receiver(method):
@@ -11772,7 +11961,7 @@ class Checker:
         base = self.resolve(base)
         if (name in {"get", "get_mut"} and len(rest) == 1 and rest[0].kind == "range_value"
                 and (isinstance(base, (SliceType, ArrayType)) or isinstance(base, AppliedType) and base.name == VEC)):
-            expr.token = replace(expr.token, text=f"{name}_range")
+            expr.token = replace(expr.token, text=f"{name}_range", source_file="<prelude>", expansion_site=expr.token)
             return self.method_type(expr, scope, expected)
         if isinstance(base, TypeVariable) and (base.integer_literal or base.float_literal):
             representative = "f64" if base.float_literal else "i32"
@@ -12528,6 +12717,10 @@ class Checker:
     def visible_method(method, token):
         scope = method.visible_from
         if token.module[:len(scope)] != scope:
+            if scope[:1] == STD_ROOT:
+                if token.source_file == "<prelude>":
+                    return
+                raise token.error(f"no method named `{token.text.split('::')[-1]}` found")
             raise token.error(f"method {token.text!r} is private")
 
     def receiver_call(self, expr, scope, expected, method, arguments, actual):
@@ -13065,6 +13258,8 @@ class Loan:
     expiring: frozenset = frozenset()
     # For a two-phase borrow activated at a call boundary, the reserved loan it was taken as.
     reserved: Loan | None = None
+    # For an item a borrowing iterator handed out, the iterator's loan: they cover the same place without conflicting.
+    sibling: Loan | None = None
 
     def ancestors(self):
         visited = set()
@@ -13491,6 +13686,9 @@ class Ownership:
             regions = tuple(replace(origin, fields=(*origin.fields, *projection), holder=None)
                             if not origin.indexed else origin for loan in held for origin in loan.regions())
         permitted |= current
+        if parent and parent.sibling:
+            permitted |= set(parent.sibling.ancestors())
+        permitted |= {loan for loan in live if loan.sibling in permitted}
         reference = place.local.loan
         if kind == "move" and (reference or owned):
             owned = owned or {reference}
@@ -13928,7 +14126,7 @@ class Ownership:
             held = passed[0].place.local.loan
             if held not in self.item_loans:
                 self.item_loans[held] = Loan(held.place, held.mutable, held.parents, possible=held.possible,
-                                             expiring=held.expiring)
+                                             expiring=held.expiring, sibling=held)
             return cursor, self.item_loans[held]
         if constructor and function is None and passed and holds_references(result_type):
             # A variant or tuple struct built from borrows, like `Some(&mut x)`, holds their loans.
@@ -15431,9 +15629,12 @@ class Interpreter:
         MAP_ORDER = self.map_order
         # The standard library's own Drop impls (RefCell guards) switch tracking on from RefCell::new instead.
         self.track_drops = any(impl.trait == DROP and impl.token.source_file != "<std>" for impl in program.impls)
+        self.vector_minimums = {}
+        self.vector_spares = {}
         self.implementations = {}
         self.custom_hashes = {}
         self.copy_types = {}
+        self.integer_literals = {}
         self.temporaries = []
         self.program = program
         self.functions = program.functions
@@ -15441,6 +15642,9 @@ class Interpreter:
         self.type_arguments = {}
         self.statics = {name: Binding(value.value, False) for name, value in program.statics.items()}
         self.green_scheduler = None
+        self.evaluators = defaultdict(lambda: self.eval_uncommon, {
+            kind: getattr(self, name) for kind, name in COMMON_EVAL_KINDS.items()})
+        self.evaluators.update(dict.fromkeys(UNCOMMON_EVAL_KINDS, self.eval_uncommon))
         # Set by the first foreign call: () when C writes straight to the real standard output, else the temporary
         # file standing in for file descriptor 1, the saved descriptor, and how much of the file was read.
         self.foreign_output = None
@@ -15494,7 +15698,7 @@ class Interpreter:
     def eval_condition(self, condition, scope):
         """Evaluate an `if` or `while` condition, which drops its temporaries before the body runs."""
         mark = len(self.temporaries)
-        value = self.eval(condition, scope)
+        value = self.evaluators[condition.kind](condition, scope)
         if self.track_drops and len(self.temporaries) > mark:
             self.drop_temporaries(mark, condition)
         return value
@@ -15513,7 +15717,7 @@ class Interpreter:
         inner = Scope(scope)
         for source, condition in conditions:
             if source is None:
-                if not self.eval(condition, inner):
+                if not self.evaluators[condition.kind](condition, inner):
                     return None
                 continue
             bindings = next(self.match_bindings(source, self.address(condition, inner)), None)
@@ -15555,7 +15759,9 @@ class Interpreter:
             value.counts[1] += 1
             return WeakValue(value.cell, value.counts, value.concrete)
         if isinstance(value, ArrayValue):
-            return ArrayValue(tuple(map(self.clone_value, value.items)))
+            if value.capacity is None:
+                return ArrayValue(tuple(map(self.clone_value, value.items)))
+            return ArrayValue(tuple(map(self.clone_value, value.items)), value.length(), value.minimum)
         if isinstance(value, Value):
             return Value(value.constructor, tuple(map(self.clone_value, value.fields)))
         return value
@@ -15797,8 +16003,19 @@ class Interpreter:
         if name == DEQUE:
             return Value(self.program.layout(target)[1][0], (items,))
         if name == HEAP:
-            ordered = sorted(items.items, key=functools.cmp_to_key(self.compare), reverse=True)
-            return Value(self.program.layout(target)[1][0], (ArrayValue(tuple(ordered)),))
+            heap = list(items.items)
+            for hole in reversed(range(len(heap) // 2)):
+                child = 2 * hole + 1
+                while child <= len(heap) - 2:
+                    child += self.compare(heap[child], heap[child + 1]) <= 0
+                    if self.compare(heap[hole], heap[child]) >= 0:
+                        break
+                    heap[hole], heap[child] = heap[child], heap[hole]
+                    hole, child = child, 2 * child + 1
+                else:
+                    if child == len(heap) - 1 and self.compare(heap[hole], heap[child]) < 0:
+                        heap[hole], heap[child] = heap[child], heap[hole]
+            return Value(self.program.layout(target)[1][0], (ArrayValue(tuple(heap)),))
         return items
 
     def run_for(self, expr, source, body, values, scope):
@@ -15806,7 +16023,7 @@ class Interpreter:
             address = Address(Binding(value, True))
             inner = Scope(scope, next(self.match_bindings(source, address)))
             try:
-                self.eval(body, inner)
+                self.evaluators[body.kind](body, inner)
             except Continue as signal:
                 if not handles_jump(expr, signal):
                     raise
@@ -16343,7 +16560,7 @@ class Interpreter:
         self.type_arguments = {p: self.program.normalize(substitute(t, previous))
                                for p, t in (arguments or {}).items()}
         try:
-            return self.eval(function.body, Scope(bindings=bindings))
+            return self.evaluators[function.body.kind](function.body, Scope(bindings=bindings))
         except Return as signal:
             return signal.args[0]
         finally:
@@ -16364,7 +16581,7 @@ class Interpreter:
             return ArrayValue(tuple(self.default_value(annotation.element)
                                     for _ in range(annotation.length.value)))
         if is_vector(annotation):
-            return ArrayValue(())
+            return ArrayValue((), 0, minimum_capacity(self, annotation.arguments[0]))
         name = annotation.name if isinstance(annotation, AppliedType) else annotation
         if name in MAP_TYPES:
             return MapValue(ordered=MAP_TYPES[name].startswith("BTree"))
@@ -16474,40 +16691,43 @@ class Interpreter:
         return self.statics[name]
 
     def address(self, expr, scope):
-        expr = ungroup(expr)
-        if expr.kind == "static_item":
+        kind = expr.kind
+        while kind == "group":
+            expr = expr.args[0]
+            kind = expr.kind
+        if kind == "name":
+            ctor = self.program.constructors.get(expr.token.text)
+            if not ctor or ctor.style != "unit":
+                return Address(scope.find(expr.token))
+        elif kind == "index":
+            base, index = expr.args
+            root = self.address(base, scope)
+            offset = self.evaluators[index.kind](index, scope)
+            return root.child(Offset(offset))
+        elif kind == "field":
+            base, name = expr.args
+            return self.address(base, scope).child(name)
+        elif kind == "deref":
+            return self.evaluators[expr.args[0].kind](expr.args[0], scope)
+        if kind == "static_item":
             return Address(self.statics[expr.token.text])
-        if expr.kind == "lazy_static":
+        if kind == "lazy_static":
             return Address(self.lazy_static(expr.token.text))
-        if expr.kind == "box_deref":
+        if kind == "box_deref":
             value = self.eval(expr.args[0], scope)
             annotation = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
             if isinstance(annotation, DynType):
                 concrete = self.program.concrete_type(value.concrete)
                 return DynAddress(value.address, concrete)
             return value.address
-        if expr.kind == "name":
-            ctor = self.program.constructors.get(expr.token.text)
-            if not ctor or ctor.style != "unit":
-                return Address(scope.find(expr.token))
-        if expr.kind == "deref":
-            return self.eval(expr.args[0], scope)
-        if expr.kind == "field":
-            base, name = expr.args
-            return self.address(base, scope).child(name)
-        if expr.kind == "index":
-            base, index = expr.args
-            root = self.address(base, scope)
-            offset = self.eval(index, scope)
-            return root.child(Offset(offset))
-        if expr.kind == "range_index":
+        if kind == "range_index":
             base, first, last, inclusive = expr.args
             root = self.address(base, scope)
             stored = root.read()
             utf8 = stored.encode("utf-8") if isinstance(stored, str) else None
             length = len(utf8) if utf8 is not None else len(stored.items)
-            start = self.eval(first, scope) if first else 0
-            stop = self.eval(last, scope) + int(inclusive) if last else length
+            start = self.evaluators[first.kind](first, scope) if first else 0
+            stop = self.evaluators[last.kind](last, scope) + int(inclusive) if last else length
             if not 0 <= start <= stop <= length:
                 if utf8 is None and start > stop:
                     raise RustPanic(f"slice index starts at {start} but ends at {stop}")
@@ -16533,7 +16753,7 @@ class Interpreter:
             if isinstance(root, SliceAddress):
                 return SliceAddress(root.address, root.start + start, root.start + stop)
             return SliceAddress(root, start, stop)
-        binding = Binding(self.eval(expr, scope), True)
+        binding = Binding(self.evaluators[expr.kind](expr, scope), True)
         if self.track_drops:
             self.temporaries.append(binding)
         return Address(binding)
@@ -16542,17 +16762,17 @@ class Interpreter:
         """The expression kinds that run rarely, split from eval so the hot kinds below skip these tests."""
         kind, token, args = expr.kind, expr.token, expr.args
         if kind == "exit_code":
-            return ExitCodeValue(self.eval(args[0], scope))
+            return ExitCodeValue(self.evaluators[args[0].kind](args[0], scope))
         if kind == "pointer_cast":
-            pointer = raw_pointer(self.eval(args[0], scope))
+            pointer = raw_pointer(self.evaluators[args[0].kind](args[0], scope))
             source = self.program.normalize(substitute(self.program.expr_types[id(args[0])], self.type_arguments))
             source = source.inner if isinstance(source, ReferenceType) else source.arguments[0] if isinstance(
                 source, AppliedType) and source.name in RAW_POINTERS else None
             return cast_pointer(self, pointer, source, substitute(args[1], self.type_arguments))
         if kind == "pointer_address":
-            return self.eval(args[0], scope).address()
+            return self.evaluators[args[0].kind](args[0], scope).address()
         if kind == "raw_pointee":
-            pointer = self.eval(args[0], scope)
+            pointer = self.evaluators[args[0].kind](args[0], scope)
             if pointer.place is None and pointer.index and pointer.index not in INTERPRETER_ADDRESSES:
                 annotation = self.program.normalize(substitute(self.program.expr_types[id(args[0])], self.type_arguments))
                 return ForeignAddress(address=pointer.index, pointee=self.program.concrete_type(annotation.arguments[0]),
@@ -16568,7 +16788,7 @@ class Interpreter:
             except ValueError:
                 raise RustError(f"undefined foreign static {name!r}") from None
         if kind == "process_exit":
-            status = self.eval(args[0], scope)
+            status = self.evaluators[args[0].kind](args[0], scope)
             # process::exit ends the process at once: no destructors run while the exception unwinds.
             self.track_drops = False
             raise ProcessExit(status)
@@ -16576,7 +16796,7 @@ class Interpreter:
             self.track_drops = False
             raise ProcessAbort()
         if kind == "box":
-            value = self.eval(args[0], scope)
+            value = self.evaluators[args[0].kind](args[0], scope)
             concrete = self.program.normalize(substitute(self.program.expr_types[id(args[0])], self.type_arguments))
             return BoxValue(Address(Binding(value, True)), concrete)
         if kind == "box_deref":
@@ -16588,7 +16808,7 @@ class Interpreter:
         if kind == "iterator_terminal":
             source = args[0]
             annotation = self.program.expr_types[id(source)]
-            collection = self.address(source, scope) if ungroup(source).kind == "box_deref" else self.eval(source, scope)
+            collection = self.address(source, scope) if ungroup(source).kind == "box_deref" else self.evaluators[source.kind](source, scope)
             result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
             if token.text == "collect" and isinstance(result, AppliedType | str) and (
                     self.program.layout(result) is not None and FROM_ITERATOR in self.program.traits):
@@ -16647,19 +16867,19 @@ class Interpreter:
                     total = binary("*" if product else "+", total, element, token, result, runtime=True)
             return total
         if kind == "iterator":
-            return IteratorValue(self.eval(args[0], scope), borrowing_iterator(self.program.expr_types[id(expr)]))
+            return IteratorValue(self.evaluators[args[0].kind](args[0], scope), borrowing_iterator(self.program.expr_types[id(expr)]))
         if kind == "enum_cast":
-            value = map_of(self.eval(args[0], scope))
+            value = map_of(self.evaluators[args[0].kind](args[0], scope))
             return truncate_integer(self.program.discriminant(value.constructor), args[1])
         if kind == "iterator_len":
-            iterator = self.eval(args[0], scope)
+            iterator = self.evaluators[args[0].kind](args[0], scope)
             if iterator.cursor is None:
                 return sum(1 for _ in self.iteration_values(iterator, None, token))
             first, second = itertools.tee(iterator.cursor[0])
             iterator.cursor[0] = first
             return sum(1 for _ in second)
         if kind == "chars_as_str":
-            iterator = self.eval(args[0], scope)
+            iterator = self.evaluators[args[0].kind](args[0], scope)
             if iterator.cursor is None:
                 return shared("".join(map(str, self.iteration_values(iterator, None, token))))
             first, second = itertools.tee(iterator.cursor[0])
@@ -16669,12 +16889,12 @@ class Interpreter:
             start, end, inclusive = args
             annotation = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
             ctor = self.program.layout(annotation)[1][0]
-            fields = tuple(self.eval(item, scope) for item in (start, end) if item is not None)
+            fields = tuple(self.evaluators[item.kind](item, scope) for item in (start, end) if item is not None)
             return Value(ctor, (*fields, False) if inclusive and start is not None else fields)
         if kind == "lazy_adapter":
             source = args[0]
             annotation = self.program.normalize(substitute(self.program.expr_types[id(source)], self.type_arguments))
-            collection = self.address(source, scope) if ungroup(source).kind == "box_deref" else self.eval(source, scope)
+            collection = self.address(source, scope) if ungroup(source).kind == "box_deref" else self.evaluators[source.kind](source, scope)
             values = self.iteration_values(collection, annotation, source.token)
             if token.text == "flatten":
                 item = self.program.normalize(AssociatedType(self.program.concrete_type(annotation), "Item", ITERATOR))
@@ -16684,16 +16904,16 @@ class Interpreter:
                 values = (self.clone_value(value.read()) for value in values)
             return IteratorValue(None, False, cursor=[iter(values)])
         if kind == "string_iterator":
-            return IteratorValue(self.eval(args[0], scope), True, string_mode=token.text)
+            return IteratorValue(self.evaluators[args[0].kind](args[0], scope), True, string_mode=token.text)
         if kind == "reverse_iterator":
-            iterator = self.eval(args[0], scope)
+            iterator = self.evaluators[args[0].kind](args[0], scope)
             if iterator.cursor is not None:
                 # A started iterator reverses what it has left.
                 return replace(iterator, cursor=[BufferedCursor(reversed(tuple(iterator.cursor[0])))])
             return replace(iterator, reverse=not iterator.reverse)
         if kind == "map_iterator":
-            iterator = self.eval(args[0], scope)
-            mapper = self.eval(args[1], scope)
+            iterator = self.evaluators[args[0].kind](args[0], scope)
+            mapper = self.evaluators[args[1].kind](args[1], scope)
             if mapper.environment and self.program.is_copy(self.program.expr_types[id(args[1])]):
                 mapper = self.clone_value(mapper)
             if iterator.cursor is not None:
@@ -16722,11 +16942,11 @@ class Interpreter:
             return FunctionValue(name, {parameter: self.program.normalize(substitute(value, self.type_arguments))
                                         for parameter, value in arguments.items()}, environment)
         if kind == "indirect_call":
-            callee = owned = self.eval(args[0], scope)
+            callee = owned = self.evaluators[args[0].kind](args[0], scope)
             while isinstance(callee, (Address, BoxValue, DynAddress)) or (
                     isinstance(callee, Value) and callee.constructor.path == ASSERT_UNWIND_SAFE):
                 callee = callee.read() if not isinstance(callee, Value) else callee.fields[0]
-            values = tuple(self.eval(argument, scope) for argument in args[1:])
+            values = tuple(self.evaluators[argument.kind](argument, scope) for argument in args[1:])
             result = self.call(callee.name, values, callee.arguments, callee.environment)
             if self.track_drops and id(args[0]) in self.program.moves:
                 # Calling an FnOnce closure by value consumes it.
@@ -16734,7 +16954,7 @@ class Interpreter:
             return result
         if kind == "try":
             value, enclosing = args
-            value = self.eval(value, scope)
+            value = self.evaluators[value.kind](value, scope)
             variant = value.constructor.path.rsplit("::", 1)[-1]
             if variant in {"Some", "Ok"}:
                 return value.fields[0]
@@ -16749,9 +16969,9 @@ class Interpreter:
             raise Return(Value(ctor, value.fields))
         if kind == "enum_method":
             receiver, arguments, wanted, consuming = args
-            value = self.eval(receiver, scope)
+            value = self.evaluators[receiver.kind](receiver, scope)
             actual = value.constructor.path.rsplit("::", 1)[-1]
-            supplied = [self.eval(item, scope) for item in arguments]
+            supplied = [self.evaluators[item.kind](item, scope) for item in arguments]
             if not consuming:
                 if self.track_drops and ungroup(receiver).kind not in {"name", "field", "index", "deref"}:
                     self.drop_value(value)
@@ -16772,15 +16992,21 @@ class Interpreter:
             error.literal = actual == "None" and token.text != "expect"
             raise error
         if kind == "vector_method":
-            address = self.eval(args[0], scope)
+            address = self.evaluators[args[0].kind](args[0], scope)
             if token.text in {"as_slice", "as_mut_slice"}:
                 return address
-            arguments = tuple(self.eval(arg, scope) for arg in args[1:])
+            arguments = tuple(self.evaluators[arg.kind](arg, scope) for arg in args[1:])
             target = address.unique_array() if token.text in {"push", "pop"} and type(address) is Address else None
             if target is not None:
                 items = target.mutable_items()
                 if token.text == "push":
                     items.append(arguments[0])
+                    capacity = len(items) - 1 if target.capacity is None else target.capacity
+                    if len(items) > capacity:
+                        if target.minimum is None:
+                            target.minimum = self.vector_minimum(args[0])
+                        capacity = grown_capacity(capacity, len(items), target.minimum)
+                    target.capacity = capacity
                     return None
                 return self.option_value(expr, (items.pop(),) if items else ())
             items = address.read().items
@@ -16798,10 +17024,10 @@ class Interpreter:
                 return self.option_value(expr, items[-1:])
             return None
         if kind == "string_method":
-            address = self.eval(args[0], scope)
+            address = self.evaluators[args[0].kind](args[0], scope)
             if token.text in {"as_str", "as_mut_str"}:
                 return address
-            arguments = tuple(self.eval(arg, scope) for arg in args[1:])
+            arguments = tuple(self.evaluators[arg.kind](arg, scope) for arg in args[1:])
             value = address.read()
             if token.text in {"contains", "starts_with", "ends_with", "find", "rfind"}:
                 pattern = display(arguments[0], False)
@@ -16836,490 +17062,605 @@ class Interpreter:
             scope.remember(token)
             return None
         if kind == "dyn_reference":
-            value = self.eval(args[0], scope)
+            value = self.evaluators[args[0].kind](args[0], scope)
             if isinstance(value, DynAddress):
                 return value
             concrete = self.program.normalize(substitute(args[1], self.type_arguments))
             return DynAddress(value, self.program.concrete_type(concrete))
         if kind in {"slice_reference", "string_reference"}:
-            return self.eval(args[0], scope)
+            return self.evaluators[args[0].kind](args[0], scope)
         return self.eval(expr, scope, True)
 
     def eval(self, expr, scope, uncommon_done=False):
-        kind, token, args = expr.kind, expr.token, expr.args
-        if kind in UNCOMMON_EVAL_KINDS and not uncommon_done:
-            return self.eval_uncommon(expr, scope)
-        if kind == "literal":
-            if is_str_reference(args[0]):
-                return Address(Binding(args[1], False))
-            if args[0] in FLOAT_TYPES:
-                return rounded_float(args[1], self.program.expr_types[id(expr)])
-            value = args[1]
-            if type(value) is int:
-                kind = self.program.expr_types.get(id(expr))
-                if kind in INTEGER_BOUNDS and not INTEGER_BOUNDS[kind][0] <= value < INTEGER_BOUNDS[kind][1]:
-                    # Only reachable under #![allow(overflowing_literals)]: the literal wraps.
-                    value = truncate_integer(value, kind)
+        if uncommon_done:
+            if expr.kind not in COMMON_EVAL_KINDS:
+                raise AssertionError(expr.kind)
+            return getattr(self, COMMON_EVAL_KINDS[expr.kind])(expr, scope)
+        return self.evaluators[expr.kind](expr, scope)
+
+    def eval_literal(self, expr, scope):
+        value = self.integer_literals.get(id(expr))
+        if value is not None:
             return value
-        if kind == "byte_string":
-            return Address(Binding(ArrayValue(args), False))
-        if kind == "const_value":
-            return substitute(args[0], self.type_arguments).value
-        if kind == "static_item":
-            return self.statics[token.text].value
-        if kind == "lazy_const":
-            return self.call(f"@lazy:{token.text}", ())
-        if kind == "lazy_static":
-            return self.lazy_static(token.text).value
-        if kind == "string":
-            return display(self.eval(args[0], scope), False) if args else ""
-        if kind == "to_string":
-            return display(self.eval(args[0], scope), False)
-        if kind == "float_method":
-            value = self.eval(args[0], scope)
-            if token.text in FLOAT_PREDICATES:
-                return FLOAT_PREDICATES[token.text](value)
-            result = abs(value) if token.text == "abs" else math.nan if value < 0 else math.sqrt(value)
-            return rounded_float(result, self.program.expr_types[id(expr)])
-        if kind in {"array", "vector"}:
-            return ArrayValue(tuple(self.eval(item, scope) for item in args))
-        if kind == "tuple":
-            fields = tuple(self.eval(item, scope) for item in args)
-            kind = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
-            return Value(self.program.layout(kind)[1][0], fields)
-        if kind in {"array_repeat", "vector_repeat"}:
-            value, length = args
-            item = self.eval(value, scope)
-            count = self.eval(length, scope) if kind == "vector_repeat" else substitute(length, self.type_arguments).value
-            if count > 1_000_000:
-                raise token.error("array exceeds interpreter allocation limit")
-            return ArrayValue((item,) * count)
-        if kind in {"index", "range_index"}:
-            try:
-                return self.address(expr, scope).read()
-            except RustPanic as panic:
-                self.relocate_panic(panic, self.index_location(expr))
-                raise
-        if kind in {"length", "is_empty"}:
-            root = self.address(args[0], scope)
-            if isinstance(root, SliceAddress):
-                length = root.length
-            else:
-                value = root.read()
-                length = len(value.encode("utf-8")) if isinstance(value, str) else len(value.items)
-            return length if kind == "length" else length == 0
-        if kind == "default":
-            annotation = self.program.expr_types[id(expr)]
-            return self.default_value(self.program.normalize(substitute(annotation, self.type_arguments)))
-        if kind == "group":
-            return self.eval(args[0], scope)
-        if kind == "borrow":
-            return self.address(args[0], scope)
-        if kind == "deref":
-            return self.eval(args[0], scope).read()
-        if kind == "clone":
-            return self.clone_value(self.eval(args[0], scope))
-        if kind == "name":
-            ctor = self.program.constructors.get(token.text)
-            if ctor and ctor.style == "unit":
-                return Value(self.runtime_constructor(expr, ctor), ())
-            binding = scope.find(token)
-            if id(expr) in self.program.moves:
-                binding.moved = True
-            return binding.value
-        if kind == "field":
-            value, name = args
-            if id(expr) in self.program.moves:
-                root = place_root(expr)
-                if root.kind == "name":
-                    if self.track_drops:
-                        place = self.address(expr, scope)
-                        if isinstance(place, Address) and isinstance(place.binding, Binding) and place.fields:
-                            moved = place.read()
-                            place.write(MOVED_OUT)
-                            return moved
-                    scope.find(root.token).moved = True
-            if self.track_drops:
-                path, root = [name], ungroup(value)
-                while root.kind == "field":
-                    path.append(root.args[1])
-                    root = ungroup(root.args[0])
-                if root.kind not in PLACE_ROOTS:
-                    # A field read from a temporary aggregate: the rest of it drops at the end of the statement.
-                    path.reverse()
-                    aggregate = item = self.eval(root, scope)
-                    for step in path:
-                        item = item.fields[item.constructor.index(step)]
-                    if self.has_drop_glue(aggregate):
-                        if self.has_drop_glue(item):
-                            aggregate = aggregate.replace(tuple(path), MOVED_OUT)
-                        self.temporaries.append(Binding(aggregate, False))
-                    return item
-            aggregate = self.eval(value, scope)
-            return aggregate.fields[aggregate.constructor.index(name)]
-        if kind == "record":
-            explicit, update = args
-            ctor = self.runtime_constructor(expr, self.program.constructors[token.text])
-            supplied = [(ctor.index(name), self.eval(value, scope)) for name, value in explicit]
-            fields = [None] * len(ctor.fields)
-            if update:
-                source = self.address(update, scope)
-                fields = list(source.read().fields)
-                if self.track_drops and isinstance(source, Address):
-                    # Struct update syntax moves the fields it takes out of the base value.
-                    explicit_indexes = {index for index, _ in supplied}
-                    for index, (name, _) in enumerate(ctor.fields):
-                        if index not in explicit_indexes and self.has_drop_glue(fields[index]):
-                            source.child(Token(name, 0, 0)).write(MOVED_OUT)
-            if type_head(ctor.annotation) in self.program.unions:
-                return union_value(ctor, *supplied[0], program=self.program)
-            for index, value in supplied:
-                fields[index] = value
-            return Value(ctor, tuple(fields))
-        if kind == "match":
-            scrutinee, arms = args
-            address = self.address(scrutinee, scope)
-            for source, guard, body in arms:
-                for bindings in self.match_bindings(source, address):
-                    inner = Scope(scope, bindings)
-                    if guard is None or self.eval(guard, inner):
-                        try:
-                            return self.eval(body, inner)
-                        finally:
-                            if self.track_drops:
-                                self.drop_scope(bindings)
-            raise AssertionError("type checker accepted a non-exhaustive match")
-        if kind == "block":
-            statements, tail = args
-            inner = Scope(scope)
-            try:
-                for statement in statements:
-                    mark = len(self.temporaries)
+        kind, args = expr.kind, expr.args
+        if is_str_reference(args[0]):
+            return Address(Binding(args[1], False))
+        if args[0] in FLOAT_TYPES:
+            return rounded_float(args[1], self.program.expr_types[id(expr)])
+        value = args[1]
+        if type(value) is int:
+            kind = self.program.expr_types.get(id(expr))
+            if kind in INTEGER_BOUNDS and not INTEGER_BOUNDS[kind][0] <= value < INTEGER_BOUNDS[kind][1]:
+                # Only reachable under #![allow(overflowing_literals)]: the literal wraps.
+                value = truncate_integer(value, kind)
+            self.integer_literals[id(expr)] = value
+        return value
+
+    def eval_byte_string(self, expr, scope):
+        args = expr.args
+        return Address(Binding(ArrayValue(args), False))
+
+    def eval_const_value(self, expr, scope):
+        args = expr.args
+        return substitute(args[0], self.type_arguments).value
+
+    def eval_static_item(self, expr, scope):
+        token = expr.token
+        return self.statics[token.text].value
+
+    def eval_lazy_const(self, expr, scope):
+        token = expr.token
+        return self.call(f"@lazy:{token.text}", ())
+
+    def eval_lazy_static(self, expr, scope):
+        token = expr.token
+        return self.lazy_static(token.text).value
+
+    def eval_string(self, expr, scope):
+        args = expr.args
+        return display(self.evaluators[args[0].kind](args[0], scope), False) if args else ""
+
+    def eval_to_string(self, expr, scope):
+        args = expr.args
+        return display(self.evaluators[args[0].kind](args[0], scope), False)
+
+    def eval_float_method(self, expr, scope):
+        token, args = expr.token, expr.args
+        value = self.evaluators[args[0].kind](args[0], scope)
+        if token.text in FLOAT_PREDICATES:
+            return FLOAT_PREDICATES[token.text](value)
+        result = abs(value) if token.text == "abs" else math.nan if value < 0 else math.sqrt(value)
+        return rounded_float(result, self.program.expr_types[id(expr)])
+
+    def eval_array(self, expr, scope):
+        args = expr.args
+        return ArrayValue(tuple(self.evaluators[item.kind](item, scope) for item in args))
+
+    def eval_vector(self, expr, scope):
+        args = expr.args
+        return ArrayValue(tuple(self.evaluators[item.kind](item, scope) for item in args), len(args), self.vector_minimum(expr))
+
+    def vector_minimum(self, expr):
+        """MIN_NON_ZERO_CAP for the element type of the Vec, or reference to one, that expr evaluates to."""
+        annotation = self.program.expr_types.get(id(expr))
+        if self.type_arguments:
+            annotation = self.program.normalize(substitute(annotation, self.type_arguments))
+        while isinstance(annotation, ReferenceType):
+            annotation = annotation.inner
+        if not is_vector(annotation):
+            return None
+        minimum = self.vector_minimums.get(annotation)
+        if minimum is None:
+            minimum = self.vector_minimums[annotation] = minimum_capacity(self, annotation.arguments[0])
+        return minimum
+
+    def eval_tuple(self, expr, scope):
+        kind, args = expr.kind, expr.args
+        fields = tuple(self.evaluators[item.kind](item, scope) for item in args)
+        kind = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
+        return Value(self.program.layout(kind)[1][0], fields)
+
+    def eval_array_repeat(self, expr, scope):
+        kind, token, args = expr.kind, expr.token, expr.args
+        value, length = args
+        item = self.evaluators[value.kind](value, scope)
+        count = self.evaluators[length.kind](length, scope) if kind == "vector_repeat" else substitute(length, self.type_arguments).value
+        if count > 1_000_000:
+            raise token.error("array exceeds interpreter allocation limit")
+        if kind == "vector_repeat":
+            return ArrayValue((item,) * count, count, self.vector_minimum(expr))
+        return ArrayValue((item,) * count)
+
+    def eval_index(self, expr, scope):
+        try:
+            return self.address(expr, scope).read()
+        except RustPanic as panic:
+            self.relocate_panic(panic, self.index_location(expr))
+            raise
+
+    def eval_length(self, expr, scope):
+        kind, args = expr.kind, expr.args
+        root = self.address(args[0], scope)
+        if isinstance(root, SliceAddress):
+            length = root.length
+        else:
+            value = root.read()
+            length = len(value.encode("utf-8")) if isinstance(value, str) else len(value.items)
+        return length if kind == "length" else length == 0
+
+    def eval_default(self, expr, scope):
+        annotation = self.program.expr_types[id(expr)]
+        return self.default_value(self.program.normalize(substitute(annotation, self.type_arguments)))
+
+    def eval_group(self, expr, scope):
+        args = expr.args
+        return self.evaluators[args[0].kind](args[0], scope)
+
+    def eval_borrow(self, expr, scope):
+        args = expr.args
+        return self.address(args[0], scope)
+
+    def eval_deref(self, expr, scope):
+        args = expr.args
+        return self.evaluators[args[0].kind](args[0], scope).read()
+
+    def eval_clone(self, expr, scope):
+        args = expr.args
+        return self.clone_value(self.evaluators[args[0].kind](args[0], scope))
+
+    def eval_name(self, expr, scope):
+        token = expr.token
+        ctor = self.program.constructors.get(token.text)
+        if ctor and ctor.style == "unit":
+            return Value(self.runtime_constructor(expr, ctor), ())
+        binding = scope.find(token)
+        if id(expr) in self.program.moves:
+            binding.moved = True
+        return binding.value
+
+    def eval_field(self, expr, scope):
+        args = expr.args
+        value, name = args
+        if id(expr) in self.program.moves:
+            root = place_root(expr)
+            if root.kind == "name":
+                if self.track_drops:
+                    place = self.address(expr, scope)
+                    if isinstance(place, Address) and isinstance(place.binding, Binding) and place.fields:
+                        moved = place.read()
+                        place.write(MOVED_OUT)
+                        return moved
+                scope.find(root.token).moved = True
+        if self.track_drops:
+            path, root = [name], ungroup(value)
+            while root.kind == "field":
+                path.append(root.args[1])
+                root = ungroup(root.args[0])
+            if root.kind not in PLACE_ROOTS:
+                # A field read from a temporary aggregate: the rest of it drops at the end of the statement.
+                path.reverse()
+                aggregate = item = self.evaluators[root.kind](root, scope)
+                for step in path:
+                    item = item.fields[item.constructor.index(step)]
+                if self.has_drop_glue(aggregate):
+                    if self.has_drop_glue(item):
+                        aggregate = aggregate.replace(tuple(path), MOVED_OUT)
+                    self.temporaries.append(Binding(aggregate, False))
+                return item
+        aggregate = self.evaluators[value.kind](value, scope)
+        return aggregate.fields[aggregate.constructor.index(name)]
+
+    def eval_record(self, expr, scope):
+        token, args = expr.token, expr.args
+        explicit, update = args
+        ctor = self.runtime_constructor(expr, self.program.constructors[token.text])
+        supplied = [(ctor.index(name), self.evaluators[value.kind](value, scope)) for name, value in explicit]
+        fields = [None] * len(ctor.fields)
+        if update:
+            source = self.address(update, scope)
+            fields = list(source.read().fields)
+            if self.track_drops and isinstance(source, Address):
+                # Struct update syntax moves the fields it takes out of the base value.
+                explicit_indexes = {index for index, _ in supplied}
+                for index, (name, _) in enumerate(ctor.fields):
+                    if index not in explicit_indexes and self.has_drop_glue(fields[index]):
+                        source.child(Token(name, 0, 0)).write(MOVED_OUT)
+        if type_head(ctor.annotation) in self.program.unions:
+            return union_value(ctor, *supplied[0], program=self.program)
+        for index, value in supplied:
+            fields[index] = value
+        return Value(ctor, tuple(fields))
+
+    def eval_match(self, expr, scope):
+        args = expr.args
+        scrutinee, arms = args
+        address = self.address(scrutinee, scope)
+        for source, guard, body in arms:
+            for bindings in self.match_bindings(source, address):
+                inner = Scope(scope, bindings)
+                if guard is None or self.evaluators[guard.kind](guard, inner):
                     try:
-                        self.eval(statement, inner)
-                    except ProcessExit:
-                        raise
-                    except BaseException:
-                        # `guard.method()?` returning early still drops the statement's temporaries.
-                        if self.track_drops and len(self.temporaries) > mark:
-                            self.drop_temporaries(mark, statement)
-                        raise
-                    if self.track_drops and len(self.temporaries) > mark:
-                        self.drop_temporaries(mark, statement, inner)
-                return self.eval(tail, inner) if tail else None
+                        return self.evaluators[body.kind](body, inner)
+                    finally:
+                        if self.track_drops:
+                            self.drop_scope(bindings)
+        raise AssertionError("type checker accepted a non-exhaustive match")
+
+    def eval_block(self, expr, scope):
+        args = expr.args
+        statements, tail = args
+        inner = Scope(scope)
+        evaluators = self.evaluators
+        temporaries = self.temporaries
+        try:
+            for statement in statements:
+                mark = len(temporaries)
+                try:
+                    evaluators[statement.kind](statement, inner)
+                except ProcessExit:
+                    raise
+                except BaseException:
+                    # `guard.method()?` returning early still drops the statement's temporaries.
+                    if self.track_drops and len(temporaries) > mark:
+                        self.drop_temporaries(mark, statement)
+                    raise
+                if self.track_drops and len(temporaries) > mark:
+                    self.drop_temporaries(mark, statement, inner)
+            return evaluators[tail.kind](tail, inner) if tail else None
+        except Break as signal:
+            if not expr.label or not handles_jump(expr, signal):
+                raise
+            return signal.args[1]
+        finally:
+            if self.track_drops:
+                self.drop_scope(inner.bindings)
+
+    def eval_let(self, expr, scope):
+        kind, args = expr.kind, expr.args
+        source, annotation, value, otherwise = args
+        if value is None:
+            _, types = self.program.patterns[id(source)]
+            for name, (kind, mutable) in types.items():
+                scope.bindings[name] = Binding(self.placeholder(kind), mutable)
+            return None
+        address = self.address(value, scope)
+        bindings = next(self.match_bindings(source, address), None)
+        if bindings is None:
+            if otherwise:
+                self.evaluators[otherwise.kind](otherwise, scope)
+            raise AssertionError("type checker accepted a fall-through let pattern")
+        if self.track_drops and not scope.bindings.keys().isdisjoint(bindings):
+            # A shadowed binding still owns its value until the scope ends.
+            shadowed = {(object(), key) if key in bindings else key: binding
+                        for key, binding in scope.bindings.items()}
+            scope.bindings.clear()
+            scope.bindings.update(shadowed)
+        scope.bindings.update(bindings)
+        return None
+
+    def eval_discard(self, expr, scope):
+        args = expr.args
+        value = self.evaluators[args[0].kind](args[0], scope)
+        if self.track_drops and not isinstance(value, (Address, SliceAddress, StringAddress, DynAddress)):
+            self.drop_value(value)
+        return None
+
+    def eval_if(self, expr, scope):
+        args = expr.args
+        condition, yes, no = args
+        branch = yes if self.eval_condition(condition, scope) else no
+        return self.evaluators[branch.kind](branch, scope) if branch else None
+
+    def eval_if_chain(self, expr, scope):
+        args = expr.args
+        conditions, yes, no = args
+        inner = self.eval_chain(conditions, scope)
+        if inner is None:
+            return self.evaluators[no.kind](no, scope) if no else None
+        try:
+            return self.evaluators[yes.kind](yes, inner)
+        finally:
+            if self.track_drops:
+                self.drop_scope(inner.bindings)
+
+    def eval_while(self, expr, scope):
+        kind, args = expr.kind, expr.args
+        body = args[-1]
+        while True:
+            try:
+                inner = scope
+                if kind == "while" and not self.eval_condition(args[0], scope):
+                    return None
+                if kind == "while_let":
+                    condition, source, _ = args
+                    bindings = next(self.match_bindings(source, self.address(condition, scope)), None)
+                    if bindings is None:
+                        return None
+                    inner = Scope(scope, bindings)
+                if kind == "while_chain":
+                    inner = self.eval_chain(args[0], scope)
+                    if inner is None:
+                        return None
+                try:
+                    self.evaluators[body.kind](body, inner)
+                finally:
+                    if self.track_drops and inner is not scope:
+                        self.drop_scope(inner.bindings)
+                if self.green_scheduler is not None:
+                    self.green_scheduler.tick()
+            except Continue as signal:
+                if not handles_jump(expr, signal):
+                    raise
             except Break as signal:
-                if not expr.label or not handles_jump(expr, signal):
+                if not handles_jump(expr, signal):
                     raise
                 return signal.args[1]
-            finally:
-                if self.track_drops:
-                    self.drop_scope(inner.bindings)
-        if kind == "let":
-            source, annotation, value, otherwise = args
-            if value is None:
-                _, types = self.program.patterns[id(source)]
-                for name, (kind, mutable) in types.items():
-                    scope.bindings[name] = Binding(self.placeholder(kind), mutable)
-                return None
-            address = self.address(value, scope)
-            bindings = next(self.match_bindings(source, address), None)
-            if bindings is None:
-                if otherwise:
-                    self.eval(otherwise, scope)
-                raise AssertionError("type checker accepted a fall-through let pattern")
-            if self.track_drops and not scope.bindings.keys().isdisjoint(bindings):
-                # A shadowed binding still owns its value until the scope ends.
-                shadowed = {(object(), key) if key in bindings else key: binding
-                            for key, binding in scope.bindings.items()}
-                scope.bindings.clear()
-                scope.bindings.update(shadowed)
-            scope.bindings.update(bindings)
-            return None
-        if kind == "discard":
-            value = self.eval(args[0], scope)
-            if self.track_drops and not isinstance(value, (Address, SliceAddress, StringAddress, DynAddress)):
-                self.drop_value(value)
-            return None
-        if kind == "if":
-            condition, yes, no = args
-            branch = yes if self.eval_condition(condition, scope) else no
-            return self.eval(branch, scope) if branch else None
-        if kind == "if_chain":
-            conditions, yes, no = args
-            inner = self.eval_chain(conditions, scope)
-            if inner is None:
-                return self.eval(no, scope) if no else None
-            try:
-                return self.eval(yes, inner)
-            finally:
-                if self.track_drops:
-                    self.drop_scope(inner.bindings)
-        if kind in {"while", "while_let", "while_chain", "loop"}:
-            body = args[-1]
-            while True:
-                try:
-                    inner = scope
-                    if kind == "while" and not self.eval_condition(args[0], scope):
-                        return None
-                    if kind == "while_let":
-                        condition, source, _ = args
-                        bindings = next(self.match_bindings(source, self.address(condition, scope)), None)
-                        if bindings is None:
-                            return None
-                        inner = Scope(scope, bindings)
-                    if kind == "while_chain":
-                        inner = self.eval_chain(args[0], scope)
-                        if inner is None:
-                            return None
-                    try:
-                        self.eval(body, inner)
-                    finally:
-                        if self.track_drops and inner is not scope:
-                            self.drop_scope(inner.bindings)
-                    if self.green_scheduler is not None:
-                        self.green_scheduler.tick()
-                except Continue as signal:
-                    if not handles_jump(expr, signal):
-                        raise
-                except Break as signal:
-                    if not handles_jump(expr, signal):
-                        raise
-                    return signal.args[1]
-        if kind == "for":
-            source, iterable, body = args
-            if iterable.kind == "range":
-                start, stop, inclusive = iterable.args
-                first, last = self.eval(start, scope), self.eval(stop, scope)
-                if isinstance(first, Character):
-                    values = (Character(chr(code)) for code in range(ord(first), ord(last) + int(inclusive))
-                              if code not in SURROGATES)
-                else:
-                    values = range(first, last + int(inclusive))
+
+    def eval_for(self, expr, scope):
+        args = expr.args
+        source, iterable, body = args
+        if iterable.kind == "range":
+            start, stop, inclusive = iterable.args
+            first, last = self.evaluators[start.kind](start, scope), self.evaluators[stop.kind](stop, scope)
+            if isinstance(first, Character):
+                values = (Character(chr(code)) for code in range(ord(first), ord(last) + int(inclusive))
+                          if code not in SURROGATES)
             else:
-                collection = self.eval(iterable, scope)
-                values = self.iteration_values(collection, self.program.expr_types[id(iterable)], iterable.token)
-                if self.track_drops and (isinstance(collection, ArrayValue) or (
-                        isinstance(collection, IteratorValue) and not collection.borrowed and not collection.mappers
-                        and isinstance(collection.collection, ArrayValue))):
-                    # Leaving the loop early drops the items the owning iterator has not yielded.
-                    values = iter(values)
-                    try:
-                        self.run_for(expr, source, body, values, scope)
-                    finally:
-                        for value in values:
-                            self.drop_value(value)
-                    return None
-            self.run_for(expr, source, body, values, scope)
-            return None
-        if kind == "return":
-            raise Return(self.eval(args[0], scope) if args[0] else None)
-        if kind == "break":
-            raise Break(expr.label, self.eval(args[0], scope) if args[0] else None)
-        if kind == "continue":
-            raise Continue(expr.label)
-        if kind == "unary":
-            value = self.eval(args[0], scope)
-            annotation = self.program.expr_types[id(expr)]
-            if token.text == "-":
-                if annotation in FLOAT_TYPES:
-                    return rounded_float(-value, annotation)
-                return negated(value, annotation)
-            return complement(value, annotation)
-        if kind == "scalar_cast":
-            value, target = args
-            return convert_scalar(self.eval(value, scope), target)
-        if kind == "assign":
-            left, right = args
-            value = self.eval(right, scope)
-            try:
-                address = self.address(left, scope)
-                if self.track_drops and token.text == "=" and isinstance(address, Address):
-                    binding = address.binding
-                    if isinstance(binding, Binding):
-                        if not binding.moved:
-                            self.drop_value(address.read())
-                        if not address.fields:
-                            binding.moved = False
-                    else:
-                        self.drop_value(address.read())
-                if token.text != "=":
-                    current = address.read()
-                    try:
-                        value = binary(token.text[:-1], current, value, token,
-                                       self.program.expr_types[id(left)], runtime=True)
-                    except RustPanic as panic:
-                        self.relocate_panic(panic, expression_start(expr))
-                        raise
-                address.write(value)
-            except RustPanic as panic:
-                if ungroup(left).kind == "index":
-                    self.relocate_panic(panic, self.index_location(ungroup(left)))
-                raise
-            return None
-        if kind == "binary":
-            left, right = args
-            value = self.eval(left, scope)
-            if token.text == "&&":
-                return value and self.eval(right, scope)
-            if token.text == "||":
-                return value or self.eval(right, scope)
-            if token.text in COMPARE and id(expr) in self.program.cross_compares:
-                other = self.eval(right, scope)
-                left_type, right_type, trait = (self.program.normalize(substitute(kind, self.type_arguments))
-                                                if not isinstance(kind, str) or kind not in {"PartialEq", "PartialOrd"}
-                                                else kind for kind in self.program.cross_compares[id(expr)])
-                impl, arguments = self.program.implementation(left_type, trait, arguments_wanted=(right_type,))
-                pair = (shared(map_of(value)), shared(map_of(other)))
-                if isinstance(left_type, DynType):
-                    # `impl PartialEq for dyn Trait` receives trait objects, which dispatch on their concrete type.
-                    pair = tuple(self.dyn_operand(operand, evaluated, scope)
-                                 for operand, evaluated in ((left, value), (right, other)))
-                if trait == "PartialEq":
-                    same = self.call(impl.methods["eq"].name.text, pair, arguments)
-                    return same if token.text == "==" else not same
-                order = self.call(impl.methods["partial_cmp"].name.text, pair, arguments)
-                if order.constructor.path.endswith("::None"):
-                    return False
-                return COMPARE[token.text](ordering_number(order.fields[0]), 0)
-            if token.text in COMPARE:
-                other = self.eval(right, scope)
-                if value.__class__ is int and other.__class__ is int:
-                    return COMPARE[token.text](value, other)
-                compared = self.compare(value, other, equality=token.text in {"==", "!="})
-                return token.text == "!=" if compared is None else COMPARE[token.text](compared, 0)
-            other = self.eval(right, scope)
-            try:
-                return binary(token.text, value, other, token, self.program.expr_types[id(expr)], runtime=True)
-            except RustPanic as panic:
-                self.relocate_panic(panic, expression_start(expr))
-                raise
-        if kind == "call":
-            values = tuple([self.eval(arg, scope) for arg in args])
-            ctor = self.program.constructors.get(token.text)
-            if ctor and ctor.style == "tuple":
-                return Value(self.runtime_constructor(expr, ctor), values)
-            _, arguments = self.program.call_types[id(expr)]
-            function = self.program.call_functions[id(expr)]
-            if function.variadic:
-                return foreign_call(self, function, values, [
-                    self.program.normalize(substitute(self.program.expr_types[id(arg)], self.type_arguments))
-                    for arg in args[len(function.params):]])
-            dispatch = self.program.dispatches.get(id(expr))
-            if dispatch:
-                trait, receiver, name, wanted = dispatch
-                receiver = self.program.normalize(substitute(receiver, self.type_arguments))
-                wanted = tuple(self.program.normalize(substitute(kind, self.type_arguments)) for kind in wanted)
-                if isinstance(receiver, DynType):
-                    holder = values[0]
-                    while type(holder) is Address:
-                        holder = holder.read()
-                    if isinstance(holder, Value) and holder.constructor.path == PIN:
-                        # A pinned trait object, as in `Pin<Box<dyn Future>>`, dispatches on its pointee.
-                        pointer = holder.fields[0]
-                        receiver = pointer.concrete
-                        if isinstance(pointer, DynAddress) and holder is values[0]:
-                            values = (Value(holder.constructor, (pointer.address,)), *values[1:])
-                    else:
-                        receiver = holder.concrete
-                    if isinstance(values[0], DynAddress):
-                        values = (values[0].address, *values[1:])
-                receiver = self.program.concrete_type(receiver)
-                cache_key = (receiver, trait, wanted)
+                values = range(first, last + int(inclusive))
+        else:
+            collection = self.evaluators[iterable.kind](iterable, scope)
+            values = self.iteration_values(collection, self.program.expr_types[id(iterable)], iterable.token)
+            if self.track_drops and (isinstance(collection, ArrayValue) or (
+                    isinstance(collection, IteratorValue) and not collection.borrowed and not collection.mappers
+                    and isinstance(collection.collection, ArrayValue))):
+                # Leaving the loop early drops the items the owning iterator has not yielded.
+                values = iter(values)
                 try:
-                    implementation = self.program.dispatch_cache[cache_key]
-                except KeyError:
-                    implementation = self.program.dispatch_cache[cache_key] = self.program.implementation(
-                        receiver, trait, arguments_wanted=wanted or None)
-                except TypeError:
-                    implementation = self.program.implementation(receiver, trait, arguments_wanted=wanted or None)
-                if implementation is None and trait == TERMINATION:
-                    return ExitCodeValue(self.exit_status(values[0], receiver))
-                if implementation is None and trait in BUILTIN_OPERATORS:
-                    symbol = BUILTIN_OPERATORS[trait]
-                    result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
-                    return self.builtin_operator(symbol, values, receiver, result, token)
-                if implementation is None and trait == "Clone" and name == "clone":
-                    return self.clone_value(values[0].read() if isinstance(values[0], (Address, DynAddress))
-                                            else map_of(values[0]))
-                if implementation is None and trait == "Default" and name == "default":
-                    return self.default_value(receiver)
-                if implementation is None and trait in {"PartialEq", "PartialOrd", "Ord"} and name in {
-                        "eq", "partial_cmp", "cmp"}:
-                    result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
-                    return self.builtin_compare(name, values[0], values[1], result)
-                if implementation is None and trait == "Hash" and name == "hash" and len(values) == 2:
-                    hasher = self.program.normalize(substitute(arguments[function.method_parameters[0]],
-                                                               self.type_arguments))
-                    self.builtin_hash(values[0], receiver, values[1], hasher)
-                    return None
-                if implementation is None and trait == "Hash" and name == "hash":
-                    helper = self.functions[HASH_BUILTIN]
-                    hasher = next(arguments[parameter] for parameter in function.method_parameters)
-                    return self.call(HASH_BUILTIN, values, dict(zip(helper.type_parameters, (receiver, hasher))))
-                if implementation is None and trait in {"Display", "Debug"} and name == "fmt":
-                    result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
-                    return self.builtin_fmt(values[0], values[1], trait == "Debug", result, receiver)
-                if implementation is None and trait == INTO_ITERATOR and name == "into_iter":
-                    if isinstance(values[0], IteratorValue) or iteration_item(receiver) is None:
-                        return values[0]
-                    return IteratorValue(values[0], isinstance(receiver, ReferenceType))
-                if implementation is None and trait == ITERATOR and name == "next":
-                    result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
-                    return self.iterator_next(values[0], result)
-                if implementation is None and trait == DOUBLE_ENDED and name == "next_back":
-                    result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
-                    return self.iterator_next_back(values[0], result)
-                impl, specialized = implementation or (Implementation(token, receiver, trait, (), {}, {}), {})
-                if name in impl.methods:
-                    prototype = function
-                    function = impl.methods[name]
-                    arguments = specialized | {actual: arguments[declared] for declared, actual in
-                                               zip(prototype.method_parameters, function.method_parameters)}
-                else:
-                    arguments = arguments | {self.program.traits[trait].self_type: receiver}
-            try:
-                return self.call(function.name.text, values, arguments)
-            except RustPanic as panic:
-                self.relocate_panic(panic, token)
-                raise
-        if kind in {"print", "panic", "format"}:
-            if not args:
-                if kind == "panic":
-                    raise macro_panic(token)
-                print(file=sys.stderr if token.text == "eprintln" else self.stdout)
-                return None
-            template, *values = args
-            evaluated = tuple(self.eval(value, scope) for value in values)
-            rendered = []
-            for field in self.program.formats[id(expr)][1]:
-                if isinstance(field, str):
-                    rendered.append(field)
-                    continue
-                item = self.format_argument(field.argument, evaluated, template.token, scope)
-                spec = field.spec
-                adjustments = {dimension: self.format_argument(count.argument, evaluated, template.token, scope)
-                               for dimension, count in (("width", spec.width), ("precision", spec.precision))
-                               if isinstance(count, FormatCount)}
-                annotation = self.program.normalize(substitute(field.annotation, self.type_arguments))
-                text = self.dyn_format(item, annotation, replace(spec, **adjustments))
-                rendered.append(format_value(item, annotation, replace(spec, **adjustments)) if text is None else text)
-            rendered = "".join(rendered)
-            if self.track_drops:
-                # Format arguments are borrowed; temporaries among them, like a RefCell guard, drop here.
-                for value_expr, value in zip(values, evaluated):
-                    if ungroup(value_expr).kind not in {"name", "field", "index", "deref", "literal", "borrow"}:
+                    self.run_for(expr, source, body, values, scope)
+                finally:
+                    for value in values:
                         self.drop_value(value)
+                return None
+        self.run_for(expr, source, body, values, scope)
+        return None
+
+    def eval_return(self, expr, scope):
+        args = expr.args
+        raise Return(self.evaluators[args[0].kind](args[0], scope) if args[0] else None)
+
+    def eval_break(self, expr, scope):
+        args = expr.args
+        raise Break(expr.label, self.evaluators[args[0].kind](args[0], scope) if args[0] else None)
+
+    def eval_continue(self, expr, scope):
+        raise Continue(expr.label)
+
+    def eval_unary(self, expr, scope):
+        token, args = expr.token, expr.args
+        value = self.evaluators[args[0].kind](args[0], scope)
+        annotation = self.program.expr_types[id(expr)]
+        if token.text == "-":
+            if annotation in FLOAT_TYPES:
+                return rounded_float(-value, annotation)
+            return negated(value, annotation)
+        return complement(value, annotation)
+
+    def eval_scalar_cast(self, expr, scope):
+        args = expr.args
+        value, target = args
+        return convert_scalar(self.evaluators[value.kind](value, scope), target)
+
+    def eval_assign(self, expr, scope):
+        token, args = expr.token, expr.args
+        left, right = args
+        value = self.evaluators[right.kind](right, scope)
+        try:
+            address = self.address(left, scope)
+            if self.track_drops and token.text == "=" and isinstance(address, Address):
+                binding = address.binding
+                if isinstance(binding, Binding):
+                    if not binding.moved:
+                        self.drop_value(address.read())
+                    if not address.fields:
+                        binding.moved = False
+                else:
+                    self.drop_value(address.read())
+            if token.text != "=":
+                current = address.read()
+                word = token.text[:-1]
+                if current.__class__ is int and value.__class__ is int and word in ARITHMETIC:
+                    bounds = INTEGER_BOUNDS.get(self.program.expr_types[id(left)])
+                    result = ARITHMETIC[word](current, value)
+                    if bounds and bounds[0] <= result < bounds[1]:
+                        address.write(result)
+                        return None
+                try:
+                    value = binary(word, current, value, token,
+                                   self.program.expr_types[id(left)], runtime=True)
+                except RustPanic as panic:
+                    self.relocate_panic(panic, expression_start(expr))
+                    raise
+            address.write(value)
+        except RustPanic as panic:
+            if ungroup(left).kind == "index":
+                self.relocate_panic(panic, self.index_location(ungroup(left)))
+            raise
+        return None
+
+    def eval_binary(self, expr, scope):
+        token, args = expr.token, expr.args
+        left, right = args
+        evaluators = self.evaluators
+        value = evaluators[left.kind](left, scope)
+        word = token.text
+        if word == "&&":
+            return value and evaluators[right.kind](right, scope)
+        if word == "||":
+            return value or evaluators[right.kind](right, scope)
+        if word in COMPARE and id(expr) in self.program.cross_compares:
+            other = self.evaluators[right.kind](right, scope)
+            left_type, right_type, trait = (self.program.normalize(substitute(kind, self.type_arguments))
+                                            if not isinstance(kind, str) or kind not in {"PartialEq", "PartialOrd"}
+                                            else kind for kind in self.program.cross_compares[id(expr)])
+            impl, arguments = self.program.implementation(left_type, trait, arguments_wanted=(right_type,))
+            pair = (shared(map_of(value)), shared(map_of(other)))
+            if isinstance(left_type, DynType):
+                # `impl PartialEq for dyn Trait` receives trait objects, which dispatch on their concrete type.
+                pair = tuple(self.dyn_operand(operand, evaluated, scope)
+                             for operand, evaluated in ((left, value), (right, other)))
+            if trait == "PartialEq":
+                same = self.call(impl.methods["eq"].name.text, pair, arguments)
+                return same if token.text == "==" else not same
+            order = self.call(impl.methods["partial_cmp"].name.text, pair, arguments)
+            if order.constructor.path.endswith("::None"):
+                return False
+            return COMPARE[token.text](ordering_number(order.fields[0]), 0)
+        if word in COMPARE:
+            other = evaluators[right.kind](right, scope)
+            if value.__class__ is int and other.__class__ is int:
+                return COMPARE[word](value, other)
+            compared = self.compare(value, other, equality=word in {"==", "!="})
+            return word == "!=" if compared is None else COMPARE[word](compared, 0)
+        other = evaluators[right.kind](right, scope)
+        if value.__class__ is int and other.__class__ is int and word in ARITHMETIC:
+            bounds = INTEGER_BOUNDS.get(self.program.expr_types[id(expr)])
+            if bounds:
+                result = ARITHMETIC[word](value, other)
+                if bounds[0] <= result < bounds[1]:
+                    return result
+        try:
+            return binary(token.text, value, other, token, self.program.expr_types[id(expr)], runtime=True)
+        except RustPanic as panic:
+            self.relocate_panic(panic, expression_start(expr))
+            raise
+
+    def eval_call(self, expr, scope):
+        token, args = expr.token, expr.args
+        values = tuple([self.evaluators[arg.kind](arg, scope) for arg in args])
+        ctor = self.program.constructors.get(token.text)
+        if ctor and ctor.style == "tuple":
+            return Value(self.runtime_constructor(expr, ctor), values)
+        _, arguments = self.program.call_types[id(expr)]
+        function = self.program.call_functions[id(expr)]
+        if function.variadic:
+            return foreign_call(self, function, values, [
+                self.program.normalize(substitute(self.program.expr_types[id(arg)], self.type_arguments))
+                for arg in args[len(function.params):]])
+        dispatch = self.program.dispatches.get(id(expr))
+        if dispatch:
+            trait, receiver, name, wanted = dispatch
+            receiver = self.program.normalize(substitute(receiver, self.type_arguments))
+            wanted = tuple(self.program.normalize(substitute(kind, self.type_arguments)) for kind in wanted)
+            if isinstance(receiver, DynType):
+                holder = values[0]
+                while type(holder) is Address:
+                    holder = holder.read()
+                if isinstance(holder, Value) and holder.constructor.path == PIN:
+                    # A pinned trait object, as in `Pin<Box<dyn Future>>`, dispatches on its pointee.
+                    pointer = holder.fields[0]
+                    receiver = pointer.concrete
+                    if isinstance(pointer, DynAddress) and holder is values[0]:
+                        values = (Value(holder.constructor, (pointer.address,)), *values[1:])
+                else:
+                    receiver = holder.concrete
+                if isinstance(values[0], DynAddress):
+                    values = (values[0].address, *values[1:])
+            receiver = self.program.concrete_type(receiver)
+            cache_key = (receiver, trait, wanted)
+            try:
+                implementation = self.program.dispatch_cache[cache_key]
+            except KeyError:
+                implementation = self.program.dispatch_cache[cache_key] = self.program.implementation(
+                    receiver, trait, arguments_wanted=wanted or None)
+            except TypeError:
+                implementation = self.program.implementation(receiver, trait, arguments_wanted=wanted or None)
+            if implementation is None and trait == TERMINATION:
+                return ExitCodeValue(self.exit_status(values[0], receiver))
+            if implementation is None and trait in BUILTIN_OPERATORS:
+                symbol = BUILTIN_OPERATORS[trait]
+                result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
+                return self.builtin_operator(symbol, values, receiver, result, token)
+            if implementation is None and trait == "Clone" and name == "clone":
+                return self.clone_value(values[0].read() if isinstance(values[0], (Address, DynAddress))
+                                        else map_of(values[0]))
+            if implementation is None and trait == "Default" and name == "default":
+                return self.default_value(receiver)
+            if implementation is None and trait in {"PartialEq", "PartialOrd", "Ord"} and name in {
+                    "eq", "partial_cmp", "cmp"}:
+                result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
+                return self.builtin_compare(name, values[0], values[1], result)
+            if implementation is None and trait == "Hash" and name == "hash" and len(values) == 2:
+                hasher = self.program.normalize(substitute(arguments[function.method_parameters[0]],
+                                                           self.type_arguments))
+                self.builtin_hash(values[0], receiver, values[1], hasher)
+                return None
+            if implementation is None and trait == "Hash" and name == "hash":
+                helper = self.functions[HASH_BUILTIN]
+                hasher = next(arguments[parameter] for parameter in function.method_parameters)
+                return self.call(HASH_BUILTIN, values, dict(zip(helper.type_parameters, (receiver, hasher))))
+            if implementation is None and trait in {"Display", "Debug"} and name == "fmt":
+                result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
+                return self.builtin_fmt(values[0], values[1], trait == "Debug", result, receiver)
+            if implementation is None and trait == INTO_ITERATOR and name == "into_iter":
+                if isinstance(values[0], IteratorValue) or iteration_item(receiver) is None:
+                    return values[0]
+                return IteratorValue(values[0], isinstance(receiver, ReferenceType))
+            if implementation is None and trait == ITERATOR and name == "next":
+                result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
+                return self.iterator_next(values[0], result)
+            if implementation is None and trait == DOUBLE_ENDED and name == "next_back":
+                result = self.program.normalize(substitute(self.program.expr_types[id(expr)], self.type_arguments))
+                return self.iterator_next_back(values[0], result)
+            impl, specialized = implementation or (Implementation(token, receiver, trait, (), {}, {}), {})
+            if name in impl.methods:
+                prototype = function
+                function = impl.methods[name]
+                arguments = specialized | {actual: arguments[declared] for declared, actual in
+                                           zip(prototype.method_parameters, function.method_parameters)}
+            else:
+                arguments = arguments | {self.program.traits[trait].self_type: receiver}
+        try:
+            return self.call(function.name.text, values, arguments)
+        except RustPanic as panic:
+            self.relocate_panic(panic, token)
+            raise
+
+    def eval_print(self, expr, scope):
+        kind, token, args = expr.kind, expr.token, expr.args
+        if not args:
             if kind == "panic":
-                # Literal arguments are inlined into the format string, so the payload stays a &'static str.
-                raise macro_panic(token, rendered, literal=all(ungroup(value).kind == "literal" for value in values))
-            if kind == "format":
-                return rendered
-            destination = sys.stderr if token.text in {"eprint", "eprintln"} else self.stdout
-            print(rendered, end="\n" if token.text in {"println", "eprintln"} else "", file=destination)
+                raise macro_panic(token)
+            print(file=sys.stderr if token.text == "eprintln" else self.stdout)
             return None
-        if not uncommon_done:
-            return self.eval_uncommon(expr, scope)
-        raise AssertionError(kind)
+        template, *values = args
+        evaluated = tuple(self.evaluators[value.kind](value, scope) for value in values)
+        rendered = []
+        for field in self.program.formats[id(expr)][1]:
+            if isinstance(field, str):
+                rendered.append(field)
+                continue
+            item = self.format_argument(field.argument, evaluated, template.token, scope)
+            spec = field.spec
+            adjustments = {dimension: self.format_argument(count.argument, evaluated, template.token, scope)
+                           for dimension, count in (("width", spec.width), ("precision", spec.precision))
+                           if isinstance(count, FormatCount)}
+            annotation = self.program.normalize(substitute(field.annotation, self.type_arguments))
+            text = self.dyn_format(item, annotation, replace(spec, **adjustments))
+            rendered.append(format_value(item, annotation, replace(spec, **adjustments)) if text is None else text)
+        rendered = "".join(rendered)
+        if self.track_drops:
+            # Format arguments are borrowed; temporaries among them, like a RefCell guard, drop here.
+            for value_expr, value in zip(values, evaluated):
+                if ungroup(value_expr).kind not in {"name", "field", "index", "deref", "literal", "borrow"}:
+                    self.drop_value(value)
+        if kind == "panic":
+            # Literal arguments are inlined into the format string, so the payload stays a &'static str.
+            raise macro_panic(token, rendered, literal=all(ungroup(value).kind == "literal" for value in values))
+        if kind == "format":
+            return rendered
+        destination = sys.stderr if token.text in {"eprint", "eprintln"} else self.stdout
+        print(rendered, end="\n" if token.text in {"println", "eprintln"} else "", file=destination)
+        return None
 
     def exit_status(self, value, annotation):
         annotation = self.program.concrete_type(self.program.normalize(annotation))
@@ -17335,6 +17676,59 @@ class Interpreter:
         impl, arguments = self.program.implementation(annotation, TERMINATION)
         result = self.call(impl.methods["report"].name.text, (value,), arguments)
         return result.status
+
+
+# The expression kinds eval dispatches to its own methods, by method name.
+COMMON_EVAL_KINDS = {
+    "literal": "eval_literal",
+    "byte_string": "eval_byte_string",
+    "const_value": "eval_const_value",
+    "static_item": "eval_static_item",
+    "lazy_const": "eval_lazy_const",
+    "lazy_static": "eval_lazy_static",
+    "string": "eval_string",
+    "to_string": "eval_to_string",
+    "float_method": "eval_float_method",
+    "array": "eval_array",
+    "vector": "eval_vector",
+    "tuple": "eval_tuple",
+    "array_repeat": "eval_array_repeat",
+    "vector_repeat": "eval_array_repeat",
+    "index": "eval_index",
+    "range_index": "eval_index",
+    "length": "eval_length",
+    "is_empty": "eval_length",
+    "default": "eval_default",
+    "group": "eval_group",
+    "borrow": "eval_borrow",
+    "deref": "eval_deref",
+    "clone": "eval_clone",
+    "name": "eval_name",
+    "field": "eval_field",
+    "record": "eval_record",
+    "match": "eval_match",
+    "block": "eval_block",
+    "let": "eval_let",
+    "discard": "eval_discard",
+    "if": "eval_if",
+    "if_chain": "eval_if_chain",
+    "while": "eval_while",
+    "while_let": "eval_while",
+    "while_chain": "eval_while",
+    "loop": "eval_while",
+    "for": "eval_for",
+    "return": "eval_return",
+    "break": "eval_break",
+    "continue": "eval_continue",
+    "unary": "eval_unary",
+    "scalar_cast": "eval_scalar_cast",
+    "assign": "eval_assign",
+    "binary": "eval_binary",
+    "call": "eval_call",
+    "print": "eval_print",
+    "panic": "eval_print",
+    "format": "eval_print",
+}
 
 
 # The kinds eval_uncommon handles (a kind missing here still works, after eval's own tests fail).
@@ -17360,7 +17754,7 @@ fn main() {
 """
 
 
-def rustc_source(source, libraries, source_path=None, *, edition="2021"):
+def rustc_source(source, libraries, source_path=None, *, edition="2021", crate_name=None, metadata=(), config=None):
     # Keep the interpreter's library entry points through rustc expansion.
     prefix = "__rust_in_python_host"
     while prefix in source:
@@ -17452,11 +17846,14 @@ def rustc_source(source, libraries, source_path=None, *, edition="2021"):
         source = source[:first] + replacement + source[end:]
     with TemporaryDirectory(prefix="rust-in-python-") as folder:
         directory = Path(source_path).resolve().parent if source_path is not None else folder
-        crate_name = Path(source_path).stem.replace("-", "_") if source_path else "rust_out"
+        crate_name = crate_name or (Path(source_path).stem.replace("-", "_") if source_path else "rust_out")
         args = ["rustc", f"--edition={edition}", "--crate-name", crate_name,
                 "--crate-type", "lib", "-Zunpretty=expanded,hygiene", "-"]
-        for name, library in libraries.items():
+        for name, library in (*libraries.items(), *metadata):
             args.extend(("--extern", f"{name}={library}"))
+        if config is not None:
+            args.extend(part for flag in config[0] - CFG_FLAGS for part in ("--cfg", flag))
+            args.extend(part for value in config[1].get("feature", ()) for part in ("--cfg", f'feature="{value}"'))
         expand = functools.partial(subprocess.run, args, text=True, capture_output=True, timeout=30,
                                    env={**os.environ, "RUSTC_BOOTSTRAP": "1"}, check=False)
         try:
@@ -17771,17 +18168,11 @@ def method_sort(interpreter, result, items):
     items.write(ArrayValue(tuple(sorted(items_of(items), key=functools.cmp_to_key(interpreter.compare)))))
 
 
-INTRINSICS[".sort_unstable"] = method_sort
-
-
 @intrinsic
 def method_sort_by(interpreter, result, items, compare):
     def order(left, right):
         return ordering_number(interpreter.call_value(compare, shared(left), shared(right)))
     items.write(ArrayValue(tuple(sorted(items_of(items), key=functools.cmp_to_key(order)))))
-
-
-INTRINSICS[".sort_unstable_by"] = method_sort_by
 
 
 @intrinsic
@@ -17792,7 +18183,358 @@ def method_sort_by_key(interpreter, result, items, key):
     items.write(ArrayValue(tuple(values[index] for index in order)))
 
 
-INTRINSICS[".sort_unstable_by_key"] = INTRINSICS[".sort_by_cached_key"] = method_sort_by_key
+INTRINSICS[".sort_by_cached_key"] = method_sort_by_key
+
+UNSAFE_CELL_TYPES = re.compile(r"\b(UnsafeCell|Cell|RefCell|OnceCell|LazyCell|Atomic\w+|Mutex|RwLock|OnceLock|LazyLock)\b")
+
+
+def slice_element_profile(interpreter, element):
+    """size_of::<T>() and the unstable small-sort kind rustc picks for T: "network", "general", or "fallback"."""
+    program = interpreter.program
+    size = rust_layout(interpreter, element)[0]
+    if UNSAFE_CELL_TYPES.search(str(element)):
+        return size, "fallback"
+    if program.implements(element, "Copy") and size <= 8 and size * 32 <= 4096:
+        return size, "network"
+    return size, "general" if size * 48 <= 4096 else "fallback"
+
+
+def receiver_element(interpreter):
+    program = interpreter.program
+    receiver = program.normalize(substitute(interpreter.intrinsic_receiver, interpreter.type_arguments))
+    while isinstance(receiver, ReferenceType):
+        receiver = receiver.inner
+    if isinstance(receiver, AppliedType):
+        return receiver.arguments[0]
+    return receiver.element
+
+
+def insertion_sort(v, lo, hi, is_less, offset=1):
+    for tail in range(lo + offset, hi):
+        item = v[tail]
+        sift = tail
+        while sift > lo and is_less(item, v[sift - 1]):
+            v[sift] = v[sift - 1]
+            sift -= 1
+        v[sift] = item
+
+
+def stable_small_sort(v, lo, hi, is_less):
+    v[lo:hi] = sorted(v[lo:hi], key=functools.cmp_to_key(lambda a, b: -1 if is_less(a, b) else 0))
+
+
+SORT9_NETWORK = ((0, 3), (1, 7), (2, 5), (4, 8), (0, 7), (2, 4), (3, 8), (5, 6), (0, 2), (1, 3), (4, 5), (7, 8),
+                 (1, 4), (3, 6), (5, 7), (0, 1), (2, 4), (3, 5), (6, 8), (2, 3), (4, 5), (6, 7), (1, 2), (3, 4), (5, 6))
+SORT13_NETWORK = ((0, 12), (1, 10), (2, 9), (3, 7), (5, 11), (6, 8), (1, 6), (2, 3), (4, 11), (7, 9), (8, 10),
+                  (0, 4), (1, 2), (3, 6), (7, 8), (9, 10), (11, 12), (4, 6), (5, 9), (8, 11), (10, 12), (0, 5),
+                  (3, 8), (4, 7), (6, 11), (9, 10), (0, 1), (2, 5), (6, 9), (7, 8), (10, 11), (1, 3), (2, 4),
+                  (5, 6), (9, 10), (1, 2), (3, 4), (5, 7), (6, 8), (2, 3), (4, 5), (6, 7), (8, 9), (3, 4), (5, 6))
+
+
+def small_sort(v, lo, hi, is_less, kind):
+    """core::slice::sort::shared::smallsort's unstable small sorts; the general one and insertion sort are stable."""
+    length = hi - lo
+    if length < 2:
+        return
+    if kind != "network":
+        stable_small_sort(v, lo, hi, is_less)
+        return
+    half = length // 2
+    regions = ((lo, hi),) if length < 18 else ((lo, lo + half), (lo + half, hi))
+    for start, end in regions:
+        presorted = 13 if end - start >= 13 else 9 if end - start >= 9 else 1
+        for a, b in {13: SORT13_NETWORK, 9: SORT9_NETWORK}.get(presorted, ()):
+            if is_less(v[start + b], v[start + a]):
+                v[start + a], v[start + b] = v[start + b], v[start + a]
+        insertion_sort(v, start, end, is_less, presorted)
+    if len(regions) == 2:
+        stable_small_sort(v, lo, hi, is_less)
+
+
+def choose_pivot(v, lo, hi, is_less):
+    def median3(a, b, c):
+        x = is_less(v[a], v[b])
+        if x == is_less(v[a], v[c]):
+            return c if is_less(v[b], v[c]) ^ x else b
+        return a
+
+    def median3_rec(a, b, c, n):
+        if n * 8 >= 64:
+            n8 = n // 8
+            a = median3_rec(a, a + n8 * 4, a + n8 * 7, n8)
+            b = median3_rec(b, b + n8 * 4, b + n8 * 7, n8)
+            c = median3_rec(c, c + n8 * 4, c + n8 * 7, n8)
+        return median3(a, b, c)
+
+    eighth = (hi - lo) // 8
+    a, b, c = lo, lo + eighth * 4, lo + eighth * 7
+    return median3(a, b, c) if hi - lo < 64 else median3_rec(a, b, c, eighth)
+
+
+def partition(v, lo, hi, pivot_position, is_less, size):
+    """core::slice::sort::unstable::quicksort::partition: the cyclic Lomuto scheme, or Hoare for types over 96 bytes."""
+    v[lo], v[pivot_position] = v[pivot_position], v[lo]
+    pivot = v[lo]
+    base = lo + 1
+    if base == hi:
+        return 0
+    if size <= 96:
+        held = v[base]
+        gap = base
+        less = 0
+        for right in range(base + 1, hi):
+            is_lt = is_less(v[right], pivot)
+            v[gap] = v[base + less]
+            v[base + less] = v[right]
+            gap = right
+            less += is_lt
+        is_lt = is_less(held, pivot)
+        v[gap] = v[base + less]
+        v[base + less] = held
+        less += is_lt
+    else:
+        left, right = base, hi
+        held = gap = None
+        while True:
+            while left < right and is_less(v[left], pivot):
+                left += 1
+            while True:
+                right -= 1
+                if left >= right or is_less(v[right], pivot):
+                    break
+            if left >= right:
+                break
+            if gap is None:
+                held = v[left]
+            else:
+                v[gap] = v[left]
+            gap = right
+            v[left] = v[right]
+            left += 1
+        if gap is not None:
+            v[gap] = held
+        less = left - base
+    v[lo], v[lo + less] = v[lo + less], v[lo]
+    return less
+
+
+def heapsort(v, lo, hi, is_less):
+    length = hi - lo
+    for i in reversed(range(length + length // 2)):
+        if i >= length:
+            node = i - length
+        else:
+            v[lo], v[lo + i] = v[lo + i], v[lo]
+            node = 0
+        end = min(i, length)
+        while True:
+            child = 2 * node + 1
+            if child >= end:
+                break
+            if child + 1 < end:
+                child += is_less(v[lo + child], v[lo + child + 1])
+            if not is_less(v[lo + node], v[lo + child]):
+                break
+            v[lo + node], v[lo + child] = v[lo + child], v[lo + node]
+            node = child
+
+
+def unstable_sort(v, is_less, profile):
+    """core::slice::sort::unstable::sort (ipnsort) on a Python list, so equal elements end up where rustc puts them."""
+    size, kind = profile
+    length = len(v)
+    if size == 0 or length < 2:
+        return
+    if length <= 20:
+        insertion_sort(v, 0, length, is_less)
+        return
+    descending = is_less(v[1], v[0])
+    run = 2
+    while run < length and is_less(v[run], v[run - 1]) == descending:
+        run += 1
+    if run == length:
+        if descending:
+            v.reverse()
+        return
+    threshold = 32 if kind != "fallback" else 16
+
+    def quicksort(lo, hi, ancestor, limit):
+        while True:
+            if hi - lo <= threshold:
+                small_sort(v, lo, hi, is_less, kind)
+                return
+            if limit == 0:
+                heapsort(v, lo, hi, is_less)
+                return
+            limit -= 1
+            pivot_position = choose_pivot(v, lo, hi, is_less)
+            if ancestor is not None and not is_less(ancestor[0], v[pivot_position]):
+                lo += partition(v, lo, hi, pivot_position, lambda a, b: not is_less(b, a), size) + 1
+                ancestor = None
+                continue
+            less = partition(v, lo, hi, pivot_position, is_less, size)
+            quicksort(lo, lo + less, ancestor, limit)
+            ancestor = (v[lo + less],)
+            lo += less + 1
+
+    quicksort(0, length, None, 2 * ((length | 1).bit_length() - 1))
+
+
+def select_nth(v, index, is_less, size):
+    """core::slice::sort::select::partition_at_index: introselect with median of medians as its fallback."""
+    length = len(v)
+    if index >= length:
+        raise RustPanic(f"partition_at_index index {index} greater than length of slice {length}")
+
+    def extreme(lo, hi, larger):
+        best = lo
+        for position in range(lo + 1, hi):
+            if (is_less(v[best], v[position]) if larger else is_less(v[position], v[best])):
+                best = position
+        return best
+
+    def median_index(a, b, c):
+        if is_less(v[c], v[a]):
+            a, c = c, a
+        if is_less(v[c], v[b]):
+            return c
+        if is_less(v[b], v[a]):
+            return a
+        return b
+
+    def ninther(a, b, c, d, e, f, g, h, i):
+        b = median_index(a, b, c)
+        h = median_index(g, h, i)
+        if is_less(v[h], v[b]):
+            b, h = h, b
+        if is_less(v[f], v[d]):
+            d, f = f, d
+        if is_less(v[e], v[d]):
+            pass
+        elif is_less(v[f], v[e]):
+            d = f
+        else:
+            if is_less(v[e], v[b]):
+                v[e], v[b] = v[b], v[e]
+            elif is_less(v[h], v[e]):
+                v[e], v[h] = v[h], v[e]
+            return
+        if is_less(v[d], v[b]):
+            d = b
+        elif is_less(v[h], v[d]):
+            d = h
+        v[d], v[e] = v[e], v[d]
+
+    def median_of_medians(lo, hi, k):
+        while True:
+            if hi - lo <= 16:
+                insertion_sort(v, lo, hi, is_less)
+                return
+            if k == hi - lo - 1:
+                found = extreme(lo, hi, True)
+                v[found], v[lo + k] = v[lo + k], v[found]
+                return
+            if k == 0:
+                found = extreme(lo, hi, False)
+                v[found], v[lo] = v[lo], v[found]
+                return
+            n = hi - lo
+            frac = n // 12 if n <= 1024 else n // 64 if n <= 128 * 1024 else n // 1024
+            pivot = frac // 2
+            low = n // 2 - pivot
+            high = frac + low
+            gap = (n - 9 * frac) // 4
+            a = low - 4 * frac - gap
+            b = high + gap
+            for i in range(low, high):
+                ninther(lo + a, lo + i - frac, lo + b, lo + a + 1, lo + i, lo + b + 1, lo + a + 2, lo + i + frac, lo + b + 2)
+                a += 3
+                b += 3
+            median_of_medians(lo + low, lo + low + frac, pivot)
+            p = partition(v, lo, hi, lo + low + pivot, is_less, size)
+            if p == k:
+                return
+            if p > k:
+                hi = lo + p
+            else:
+                lo += p + 1
+                k -= p + 1
+
+    if size == 0:
+        return
+    if index == length - 1:
+        found = extreme(0, length, True)
+        v[found], v[index] = v[index], v[found]
+        return
+    if index == 0:
+        found = extreme(0, length, False)
+        v[found], v[0] = v[0], v[found]
+        return
+    lo, hi, ancestor, limit = 0, length, None, 16
+    while True:
+        if hi - lo <= 16:
+            insertion_sort(v, lo, hi, is_less)
+            return
+        if limit == 0:
+            median_of_medians(lo, hi, index)
+            return
+        limit -= 1
+        pivot_position = choose_pivot(v, lo, hi, is_less)
+        if ancestor is not None and not is_less(ancestor[0], v[pivot_position]):
+            middle = partition(v, lo, hi, pivot_position, lambda a, b: not is_less(b, a), size) + 1
+            if middle > index:
+                return
+            lo += middle
+            index -= middle
+            ancestor = None
+            continue
+        middle = partition(v, lo, hi, pivot_position, is_less, size)
+        if middle < index:
+            ancestor = (v[lo + middle],)
+            lo += middle + 1
+            index -= middle + 1
+        elif middle > index:
+            hi = lo + middle
+        else:
+            return
+
+
+@intrinsic
+def method_sort_unstable(interpreter, result, items):
+    values = list(items_of(items))
+    unstable_sort(values, lambda a, b: interpreter.compare(a, b) < 0,
+                  slice_element_profile(interpreter, receiver_element(interpreter)))
+    items.write(ArrayValue(tuple(values)))
+
+
+@intrinsic
+def method_sort_unstable_by(interpreter, result, items, compare):
+    values = list(items_of(items))
+    unstable_sort(values, lambda a, b: ordering_number(interpreter.call_value(compare, shared(a), shared(b))) < 0,
+                  slice_element_profile(interpreter, receiver_element(interpreter)))
+    items.write(ArrayValue(tuple(values)))
+
+
+@intrinsic
+def method_sort_unstable_by_key(interpreter, result, items, key):
+    pairs = [(interpreter.call_value(key, shared(item)), item) for item in items_of(items)]
+    unstable_sort(pairs, lambda a, b: interpreter.compare(a[0], b[0]) < 0,
+                  slice_element_profile(interpreter, receiver_element(interpreter)))
+    items.write(ArrayValue(tuple(item for _, item in pairs)))
+
+
+@intrinsic
+def method_select_nth_in_place(interpreter, result, items, index, compare=None):
+    values = list(items_of(items))
+    if compare is None:
+        is_less = lambda a, b: interpreter.compare(a, b) < 0
+    else:
+        is_less = lambda a, b: ordering_number(interpreter.call_value(compare, shared(a), shared(b))) < 0
+    select_nth(values, index, is_less, slice_element_profile(interpreter, receiver_element(interpreter))[0])
+    items.write(ArrayValue(tuple(values)))
+
+
+INTRINSICS[".select_nth_in_place_by"] = method_select_nth_in_place
 
 
 def binary_search(interpreter, result, values, probe):
@@ -17956,7 +18698,14 @@ def method_join(interpreter, result, items, separator):
     if result == STRING:
         return text_of(separator).join(values) if not isinstance(separator, Character) else separator.join(values)
     joined = []
-    gap = items_of(separator)
+    program = interpreter.program
+    joiner, separator_type = (program.concrete_type(kind) for kind in interpreter.intrinsic_types)
+    joiner = joiner.inner if isinstance(joiner, ReferenceType) else joiner
+    element = joiner.element if isinstance(joiner, (ArrayType, SliceType)) else collection_element(joiner)
+    if isinstance(separator_type, ReferenceType) and separator_type.inner == element:
+        gap = (separator.read(),)
+    else:
+        gap = items_of(separator)
     for index, value in enumerate(values):
         if index:
             joined.extend(map(interpreter.clone_value, gap))
@@ -19629,6 +20378,23 @@ def rust_map_range(interpreter, result, value, bounds):
 
 
 @intrinsic
+def rust_map_extract_if(interpreter, result, value, bounds, keep, is_set):
+    target = map_of(value)
+    pair = element_type(result)
+
+    def extract():
+        for key, _ in interpreter.map_order(target):
+            normalized = interpreter.map_key(key)
+            if normalized not in target.entries or not in_range(interpreter, key, bounds):
+                continue
+            if is_set and interpreter.call_value(keep, shared(key)):
+                yield target.entries.pop(normalized)[0]
+            elif not is_set and interpreter.call_value(keep, shared(key), Address(MapSlot(target, normalized))):
+                yield map_tuple(interpreter, pair, *target.entries.pop(normalized))
+    return lazy(extract())
+
+
+@intrinsic
 def rust_map_debug(interpreter, result, value, formatter):
     return interpreter.builtin_fmt(map_of(value), formatter, True, result)
 
@@ -19751,6 +20517,8 @@ def rust_set_range(interpreter, result, value, bounds):
 
 @intrinsic
 def rust_lazy_elements(interpreter, result, items):
+    if isinstance(items, BoxValue):
+        items = items.read()
     if isinstance(items, (Address, SliceAddress)):
         return lazy(child(items, index) for index in range(len(items_of(items))))
     return lazy(items.items)
@@ -19762,6 +20530,25 @@ def rust_range_resolve(interpreter, result, bounds, size):
     if start is None:
         raise RustPanic(f"range end index out of range for slice of length {size}")
     return make_tuple(interpreter, result, start, stop)
+
+
+@intrinsic
+def rust_vec_extract_if(interpreter, result, items, bounds, keep):
+    start, stop = interpreter.range_bounds(bounds, len(items_of(items)))
+    if start is None:
+        raise RustPanic(f"range end index out of range for slice of length {len(items_of(items))}")
+
+    def extract():
+        index, end = start, stop
+        while index < end:
+            if interpreter.call_value(keep, child(items, index)):
+                values = items_of(items)
+                items.write(ArrayValue(values[:index] + values[index + 1:]))
+                end -= 1
+                yield values[index]
+            else:
+                index += 1
+    return lazy(extract())
 
 
 @intrinsic
@@ -19868,6 +20655,25 @@ for _function in (Rc__new, Rc__clone, Rc__strong_count, Rc__weak_count, Rc__ptr_
     intrinsic(_function)
 for _key in [key for key in INTRINSICS if key.startswith("Rc.")]:
     INTRINSICS["Arc" + _key.removeprefix("Rc")] = INTRINSICS[_key]
+
+
+@intrinsic
+def rust_rc_unsized(interpreter, result, value):
+    interpreter.track_drops = True
+    if isinstance(value, BoxValue):
+        value = value.read()
+    return RcValue(Binding(value, True), [1, 0], interpreter.program.concrete_type(result.arguments[0]))
+
+
+@intrinsic
+def rust_rc_new_cyclic(interpreter, result, data_fn):
+    interpreter.track_drops = True
+    cell, counts = Binding(None, True), [0, 1]
+    concrete = interpreter.program.concrete_type(interpreter.intrinsic_types[2])
+    weak = WeakValue(cell, counts, concrete)
+    cell.value = interpreter.call_value(data_fn, Address(Binding(weak, False)))
+    counts[0], counts[1] = 1, counts[1] - 1
+    return RcValue(cell, counts, concrete)
 
 
 @intrinsic
@@ -20177,7 +20983,8 @@ CHILDREN = {}
 
 
 @intrinsic
-def rust_process_spawn(interpreter, result, program, arguments, variables, clear, directory, stdin, stdout, stderr):
+def rust_process_spawn(interpreter, result, program, arguments, variables, clear, directory, stdin, stdout, stderr, hooks,
+                       run_hooks):
     import subprocess
     import threading
     environment = {} if clear else dict(os.environ)
@@ -20208,15 +21015,39 @@ def rust_process_spawn(interpreter, result, program, arguments, variables, clear
         release_fd(interpreter, fd)
     interpreter.stdout.flush()
     sys.stderr.flush()
+    report = os.pipe() if hooks else None
+
+    def pre_exec():
+        # Runs in the forked child, which carries a copy of the interpreter, so the Rust closures run there.
+        code = interpreter.call_value(run_hooks)
+        interpreter.stdout.flush()
+        sys.stderr.flush()
+        if code >= 0:
+            os.write(report[1], code.to_bytes(4, "little"))
+            os._exit(127)
     try:
         child = subprocess.Popen([text_of(item) for item in items_of(arguments)], executable=text_of(program),
-                                 env=environment, cwd=text_of(directory) or None, stdin=streams[0], stdout=streams[1],
-                                 stderr=streams[2])
+                                 env=environment if clear or items_of(variables) else None, cwd=text_of(directory) or None,
+                                 stdin=streams[0], stdout=streams[1], stderr=streams[2], preexec_fn=pre_exec if hooks else None)
     except OSError as failure:
         for fd in opened:
             release_fd(interpreter, fd)
             os.close(fd)
+        if report:
+            os.close(report[0])
+            os.close(report[1])
         return interpreter.variant(result, "Err", failure.errno or 0)
+    if report:
+        os.close(report[1])
+        failed = os.read(report[0], 4)
+        os.close(report[0])
+        if failed:
+            child.wait()
+            for fd in opened:
+                release_fd(interpreter, fd)
+                if fd not in streams:
+                    os.close(fd)
+            return interpreter.variant(result, "Err", int.from_bytes(failed, "little"))
     for fd in streams:
         if isinstance(fd, int) and fd in opened:
             os.close(fd)
@@ -20672,8 +21503,54 @@ def MutPtr__write(interpreter, result, pointer, value):
 
 
 @intrinsic
+def rust_vec_with_capacity(interpreter, result, capacity):
+    return ArrayValue((), capacity, minimum_capacity(interpreter, interpreter.intrinsic_types[0]))
+
+
+@intrinsic
+def rust_vec_capacity(interpreter, result, items):
+    value = items.read()
+    if rust_layout(interpreter, interpreter.intrinsic_types[0])[0] == 0:
+        return 2 ** 64 - 1
+    return value.length() if value.capacity is None else value.capacity
+
+
+@intrinsic
+def rust_vec_reserve(interpreter, result, items, additional, exact):
+    value = items.read()
+    minimum = minimum_capacity(interpreter, interpreter.intrinsic_types[0])
+    capacity = value.length() if value.capacity is None else value.capacity
+    if minimum == 0 or capacity - value.length() >= additional:
+        return True
+    required = value.length() + additional
+    if required * rust_layout(interpreter, interpreter.intrinsic_types[0])[0] > 2 ** 63 - 1:
+        return False
+    items.write(ArrayValue(value.items, required if exact else grown_capacity(capacity, required, minimum), minimum))
+    return True
+
+
+@intrinsic
+def rust_vec_shrink_to(interpreter, result, items, minimum):
+    value = items.read()
+    capacity = value.length() if value.capacity is None else value.capacity
+    if capacity > minimum and rust_layout(interpreter, interpreter.intrinsic_types[0])[0]:
+        items.write(ArrayValue(value.items, max(value.length(), minimum), value.minimum))
+
+
+@intrinsic
+def rust_vec_spare(interpreter, result, items, slots):
+    spare = interpreter.vector_spares[id(items.binding), items.fields] = Binding(slots, True)
+    return Address(spare)
+
+
+@intrinsic
 def rust_vec_set_len(interpreter, result, items, length):
     current = items.read()
+    spare = interpreter.vector_spares.pop((id(items.binding), items.fields), None) if type(items) is Address else None
+    if spare is not None and current.length() < length <= current.length() + spare.value.length():
+        written = spare.value.items[:length - current.length()]
+        items.write(ArrayValue((*current.items, *(slot.fields[0].fields[0] for slot in written))))
+        return
     if length > current.length():
         raise RustPanic(f"set_len({length}) beyond the {current.length()} elements written to this Vec")
     items.write(ArrayValue(current.items[:length]))
@@ -21670,7 +22547,11 @@ def rust_async_suspend(interpreter, result):
     interpreter.async_task.suspend()
 
 
-def compile_program(source, *, proc_extern=(), extern_source=(), source_path=None, edition="2021"):
+def compile_program(source, *, proc_extern=(), extern_source=(), source_path=None, edition="2021",
+                    dependencies=None, crate_name=None, config=None, metadata=(), library=False):
+    """Compile one crate. Cargo builds also pass dependency crates as name -> (root, edition, trees or None),
+    the crate name, per-crate cfg as crate root -> (flags, values), and rustc metadata for source dependencies
+    that let rustc expand procedural macros in a crate that imports them."""
     gc.set_threshold(COMPILE_GC_THRESHOLD, *RUN_GC_THRESHOLDS[1:])
     PROJECTION_BOUNDS.clear()
     TYPE_BOUNDS.clear()
@@ -21681,6 +22562,8 @@ def compile_program(source, *, proc_extern=(), extern_source=(), source_path=Non
     UNSAFE_FUNCTIONS.clear()
     UNSAFE_TOKENS.clear()
     ASYNC_FUNCTIONS.clear()
+    CRATE_CFG.clear()
+    CRATE_CFG.update(config or {})
     ALLOWED_LINTS.update(re.findall(r"\b(?:arithmetic_overflow|unconditional_panic)\b", source))
     if edition not in RUST_EDITIONS:
         raise RustError(f"unsupported Rust edition {edition!r}")
@@ -21688,16 +22571,19 @@ def compile_program(source, *, proc_extern=(), extern_source=(), source_path=Non
         if extern_source:
             raise RustError("source dependencies and compiled macro crates require separate expansion modes")
         libraries = external_files(proc_extern, "compiled Rust macro crate")
-        trees, end = rustc_source(source, libraries, source_path, edition=edition)
+        trees, end = rustc_source(source, libraries, source_path, edition=edition, crate_name=crate_name,
+                                  metadata=metadata, config=CRATE_CFG.get(()))
     else:
         source_file = os.fspath(source_path) if source_path is not None else None
         trees, end = token_trees(lex(source, edition=edition, source_file=source_file))
-    dependencies = external_files(extern_source, "Rust dependency source")
-    modules = Modules(trees, source_path, edition, dependencies)
+    dependencies = {**external_files(extern_source, "Rust dependency source"), **(dependencies or {})}
+    modules = Modules(trees, source_path, edition, dependencies, crate_name)
     modules.expand()
     program = Program(type_aliases=modules.type_aliases, statics=modules.statics, lazy_items=modules.lazy_items,
                       edition=edition)
-    program.crate_name = Path(source_path).stem.replace("-", "_") if source_path else "rust_out"
+    program.library = library
+    program.crate_name = crate_name or (Path(source_path).stem.replace("-", "_") if source_path else "rust_out")
+    program.tests = {MODULE_SEPARATOR.join(path): attributes for path, attributes in modules.tests.items()}
     program.add_prelude()
     scalars = modules.constants | modules.statics
     prelude = modules.units[STD_PRELUDE]
@@ -21730,6 +22616,10 @@ def compile_program(source, *, proc_extern=(), extern_source=(), source_path=Non
 def run(source, stdout=None, *, proc_extern=(), extern_source=(), source_path=None, edition="2021"):
     program = compile_program(source, proc_extern=proc_extern, extern_source=extern_source,
                               source_path=source_path, edition=edition)
+    return run_program(program, stdout)
+
+
+def run_program(program, stdout=None):
     interpreter = Interpreter(program, sys.stdout if stdout is None else stdout)
     try:
         value = interpreter.call("main", ())
@@ -21748,7 +22638,535 @@ def run(source, stdout=None, *, proc_extern=(), extern_source=(), source_path=No
     return status or None
 
 
+CARGO_COMMANDS = ("run", "test", "check", "build")
+
+
+def toml_loads(text):
+    """Parse TOML with tomllib, or on Python 3.10 with a small parser covering what Cargo manifests use:
+    tables, arrays of tables, dotted keys, strings, integers, booleans, arrays, and inline tables."""
+    try:
+        import tomllib
+    except ImportError:
+        tomllib = None
+    if tomllib is not None:
+        try:
+            return tomllib.loads(text)
+        except tomllib.TOMLDecodeError as error:
+            raise RustError(f"invalid TOML: {error}") from error
+    position = 0
+
+    def skip(newlines=True):
+        nonlocal position
+        while position < len(text):
+            if text[position] == "#":
+                while position < len(text) and text[position] != "\n":
+                    position += 1
+            elif text[position] in " \t\r" or (newlines and text[position] == "\n"):
+                position += 1
+            else:
+                break
+
+    def key():
+        nonlocal position
+        parts = []
+        while True:
+            skip(False)
+            if text[position] in "\"'":
+                parts.append(value())
+            else:
+                match = re.compile(r"[A-Za-z0-9_-]+").match(text, position)
+                if not match:
+                    raise RustError(f"invalid TOML key at offset {position}")
+                parts.append(match.group())
+                position = match.end()
+            skip(False)
+            if text[position] != ".":
+                return parts
+            position += 1
+
+    def value():
+        nonlocal position
+        skip()
+        if text.startswith(('"""', "'''"), position):
+            quote = text[position:position + 3]
+            end = text.index(quote, position + 3)
+            raw = text[position + 3:end].removeprefix("\n")
+            position = end + 3
+            return raw if quote == "'''" else json.loads('"' + raw.replace("\n", "\\n") + '"')
+        if text[position] == '"':
+            match = re.compile(r'"(?:[^"\\\n]|\\.)*"').match(text, position)
+            position = match.end()
+            return json.loads(match.group())
+        if text[position] == "'":
+            end = text.index("'", position + 1)
+            raw, position = text[position + 1:end], end + 1
+            return raw
+        if text[position] in "[{":
+            closing = "]" if text[position] == "[" else "}"
+            position += 1
+            result = [] if closing == "]" else {}
+            while True:
+                skip()
+                if text[position] == closing:
+                    position += 1
+                    return result
+                if closing == "]":
+                    result.append(value())
+                else:
+                    *parents, last = key()
+                    position += 1
+                    target = result
+                    for part in parents:
+                        target = target.setdefault(part, {})
+                    target[last] = value()
+                skip()
+                if text[position] == ",":
+                    position += 1
+        match = re.compile(r"true|false|[+-]?[0-9][0-9_]*(?:\.[0-9_]+)?").match(text, position)
+        if not match:
+            raise RustError(f"invalid TOML value at offset {position}")
+        position = match.end()
+        word = match.group().replace("_", "")
+        return word == "true" if word in {"true", "false"} else float(word) if "." in word else int(word)
+
+    root = table = {}
+    while True:
+        skip()
+        if position >= len(text):
+            return root
+        if text[position] == "[":
+            array = text.startswith("[[", position)
+            position += 2 if array else 1
+            *parents, last = key()
+            position += 2 if array else 1
+            table = root
+            for part in parents:
+                table = table.setdefault(part, {})
+                table = table[-1] if isinstance(table, list) else table
+            if array:
+                table.setdefault(last, []).append({})
+                table = table[last][-1]
+            else:
+                table = table.setdefault(last, {})
+            continue
+        *parents, last = key()
+        if text[position] != "=":
+            raise RustError(f"expected = in TOML at offset {position}")
+        position += 1
+        target = table
+        for part in parents:
+            target = target.setdefault(part, {})
+        target[last] = value()
+
+
+@dataclass(eq=False)
+class CargoPackage:
+    manifest: Path
+    name: str
+    edition: str
+    lib: Path | None
+    lib_name: str
+    proc_macro: bool
+    bins: list
+    tests: list
+    features: dict
+    # Dependency key -> (package, specification, crate name), for [dependencies] and [dev-dependencies].
+    dependencies: dict
+    dev_dependencies: dict
+    default_run: str | None = None
+    enabled: set = field(default_factory=set)
+    active: set = field(default_factory=set)
+    activated: bool = False
+
+
+def cargo_package(manifest, packages, workspace=None):
+    """Load the package a Cargo.toml describes, and its path dependencies, once per manifest."""
+    manifest = manifest.resolve()
+    if manifest in packages:
+        return packages[manifest]
+    if not manifest.is_file():
+        raise RustError(f"manifest does not exist: {manifest}")
+    data = toml_loads(manifest.read_text(encoding="utf-8"))
+    info = data.get("package")
+    if info is None:
+        raise RustError(f"{manifest}: no [package] table (a virtual workspace needs -p or a member manifest)")
+    inherited = (workspace or {}).get("package", {})
+    info = {name: inherited.get(name) if isinstance(item, dict) and item.get("workspace") else item
+            for name, item in info.items()}
+    root = manifest.parent
+    lib_table = data.get("lib", {})
+    lib = root / lib_table.get("path", "src/lib.rs")
+    bins = {}
+    if (root / "src/main.rs").is_file():
+        bins[info["name"]] = root / "src/main.rs"
+    for file in sorted((root / "src/bin").glob("*.rs")):
+        bins[file.stem] = file
+    for file in sorted((root / "src/bin").glob("*/main.rs")):
+        bins[file.parent.name] = file
+    for entry in data.get("bin", []):
+        default = "src/main.rs" if entry["name"] == info["name"] else f"src/bin/{entry['name']}.rs"
+        bins[entry["name"]] = root / entry.get("path", default)
+    tests = {file.stem: file for file in sorted((root / "tests").glob("*.rs"))}
+    tests.update({entry["name"]: root / entry.get("path", f"tests/{entry['name']}.rs")
+                  for entry in data.get("test", [])})
+    edition = str(info.get("edition") or "2015")
+    if edition not in RUST_EDITIONS:
+        raise RustError(f"{manifest}: unsupported edition {edition!r}")
+    package = packages[manifest] = CargoPackage(
+        manifest, info["name"], edition, lib if lib.is_file() else None,
+        lib_table.get("name", info["name"]).replace("-", "_"), bool(lib_table.get("proc-macro")),
+        sorted(bins.items()), sorted(tests.items()), data.get("features", {}), {}, {}, info.get("default-run"))
+    for table, target in (("dependencies", package.dependencies), ("dev-dependencies", package.dev_dependencies)):
+        for key, spec in data.get(table, {}).items():
+            if isinstance(spec, dict) and spec.get("workspace"):
+                spec = {**(workspace or {}).get("dependencies", {}).get(key, {}), **spec}
+            if not isinstance(spec, dict) or "path" not in spec:
+                raise RustError(f"{manifest}: dependency {key!r} needs crates.io or git, which is not supported; "
+                                "only path dependencies are")
+            dependency = cargo_package(root / spec["path"] / "Cargo.toml", packages, workspace)
+            if dependency.lib is None:
+                raise RustError(f"{manifest}: dependency {key!r} has no library target")
+            target[key] = (dependency, spec, key.replace("-", "_") if "package" in spec else dependency.lib_name)
+    return package
+
+
+def cargo_activate(package, spec):
+    """Enable the features a dependency specification asks for, and on first use the non-optional dependencies."""
+    for feature in spec.get("features", ()):
+        cargo_enable(package, feature)
+    if spec.get("default-features", spec.get("default_features", True)) and "default" in package.features:
+        cargo_enable(package, "default")
+    if not package.activated:
+        package.activated = True
+        for key, (dependency, dependency_spec, _) in package.dependencies.items():
+            if not dependency_spec.get("optional"):
+                package.active.add(key)
+                cargo_activate(dependency, dependency_spec)
+
+
+def cargo_enable(package, feature):
+    if feature in package.enabled:
+        return
+    optional = {key for key, (_, spec, _) in package.dependencies.items() if spec.get("optional")}
+    if feature not in package.features and feature not in optional:
+        raise RustError(f"package {package.name!r} does not have the feature {feature!r}")
+    package.enabled.add(feature)
+    entries = package.features.get(feature, (f"dep:{feature}",))
+    for entry in entries:
+        name, slash, child = entry.partition("/")
+        key = name.removeprefix("dep:").removesuffix("?")
+        if not slash and not name.startswith("dep:"):
+            cargo_enable(package, entry)
+            continue
+        if key not in package.dependencies:
+            raise RustError(f"feature {feature!r} of package {package.name!r} names unknown dependency {key!r}")
+        dependency, spec, _ = package.dependencies[key]
+        if name.endswith("?") and key not in package.active:
+            continue
+        if key not in package.active:
+            package.active.add(key)
+            cargo_activate(dependency, spec)
+        if slash:
+            cargo_enable(dependency, child)
+
+
+def cargo_label(path, workspace_root):
+    """Cargo hands rustc paths relative to the workspace root for its members, so panics print them that way."""
+    path = Path(path).resolve()
+    return os.path.relpath(path, workspace_root) if path.is_relative_to(workspace_root) else os.fspath(path)
+
+
+def cargo_newer(output, package):
+    return output.is_file() and output.stat().st_mtime >= max(
+        file.stat().st_mtime for file in (package.manifest, *package.manifest.parent.rglob("*.rs")))
+
+
+def cargo_rustc(package, build, compiled):
+    """Build a proc-macro crate as a dynamic library, or a source crate's rustc metadata so rustc can expand
+    procedural macros in crates that import it. Outputs live in target/rust-in-python, rebuilt when sources change."""
+    if package.manifest in compiled:
+        return compiled[package.manifest]
+    build.mkdir(parents=True, exist_ok=True)
+    extension = "dylib" if sys.platform == "darwin" else "so"
+    output = build / (f"lib{package.lib_name}.{extension}" if package.proc_macro else f"lib{package.lib_name}.rmeta")
+    args = ["rustc", f"--edition={package.edition}", "--crate-name", package.lib_name, "-L", f"dependency={build}",
+            "--crate-type", "proc-macro" if package.proc_macro else "lib", "--cap-lints", "allow", "-o", output]
+    args.extend(("--extern", "proc_macro") if package.proc_macro else ("--emit=metadata",))
+    for feature in sorted(package.enabled):
+        args.extend(("--cfg", f'feature="{feature}"'))
+    for key in sorted(package.active):
+        dependency, _, crate = package.dependencies[key]
+        args.extend(("--extern", f"{crate}={cargo_rustc(dependency, build, compiled)}"))
+    args.append(package.lib)
+    if not cargo_newer(output, package):
+        result = subprocess.run(args, capture_output=True, text=True, check=False)
+        if result.returncode:
+            raise RustError(f"rustc could not build {package.name}\n{result.stderr.strip()}")
+    compiled[package.manifest] = output
+    return output
+
+
+def cargo_crate(package, root, crate_name, workspace_root, *, test=False, with_lib=False, compiled=None):
+    """Compile one Cargo target: its source path dependencies become extern crates with their own editions and
+    features, and its proc-macro dependencies are built with rustc and expanded through the macro host."""
+    build = workspace_root / "target" / "rust-in-python"
+    compiled = {} if compiled is None else compiled
+    direct = {key: package.dependencies[key] for key in sorted(package.active)}
+    if test:
+        for key, entry in package.dev_dependencies.items():
+            cargo_activate(entry[0], entry[1])
+            direct[key] = entry
+    direct = list(direct.values())
+    if with_lib:
+        direct.insert(0, (package, {}, package.lib_name))
+    sources = {}
+    pending = list(direct)
+    while pending:
+        dependency, _, crate = pending.pop(0)
+        if dependency.proc_macro:
+            continue
+        if sources.setdefault(crate, dependency) is not dependency:
+            raise RustError(f"two dependencies provide a crate named {crate!r}")
+        pending.extend(dependency.dependencies[key] for key in sorted(dependency.active))
+    config = {(): (CFG_FLAGS | {"test"} if test else CFG_FLAGS, {**CFG_VALUES, "feature": package.enabled})}
+    dependencies = {}
+    for crate, dependency in sources.items():
+        config[(f"@external:{crate}",)] = (CFG_FLAGS, {**CFG_VALUES, "feature": dependency.enabled})
+        label = Path(cargo_label(dependency.lib, workspace_root))
+        macros = {name: cargo_rustc(item, build, compiled) for item, _, name in
+                  (dependency.dependencies[key] for key in sorted(dependency.active)) if item.proc_macro}
+        trees = None
+        if macros:
+            metadata = [(name, cargo_rustc(item, build, compiled)) for item, _, name in
+                        (dependency.dependencies[key] for key in sorted(dependency.active)) if not item.proc_macro]
+            trees = rustc_source(label.read_text(encoding="utf-8"), macros, label, edition=dependency.edition,
+                                 crate_name=crate, metadata=metadata,
+                                 config=config[(f"@external:{crate}",)])[0]
+        dependencies[crate] = (label, dependency.edition, trees)
+    macros = [f"{crate}={cargo_rustc(item, build, compiled)}" for item, _, crate in direct if item.proc_macro]
+    metadata = [(crate, cargo_rustc(item, build, compiled)) for item, _, crate in direct
+                if macros and not item.proc_macro]
+    label = cargo_label(root, workspace_root)
+    return compile_program(Path(label).read_text(encoding="utf-8"), proc_extern=macros, source_path=label,
+                           edition=package.edition, dependencies=dependencies, crate_name=crate_name,
+                           config=config, metadata=metadata, library=test or root == package.lib)
+
+
+def cargo_tests(program, filters, *, exact=False, ignored="skip"):
+    """Run a crate's #[test] functions one at a time and print libtest's report; return whether all passed.
+    A proc-macro crate, which cannot run here, has no program and must have no tests."""
+    tests = program.tests if program is not None else {}
+    names = sorted((key.replace(MODULE_SEPARATOR, "::"), key) for key in tests)
+    selected = [(name, key) for name, key in names
+                if not filters or any(name == part if exact else part in name for part in filters)]
+    if ignored == "only":
+        selected = [(name, key) for name, key in selected if "ignore" in tests[key]]
+    print(f"\nrunning {len(selected)} test{'' if len(selected) == 1 else 's'}")
+    passed, failures, skipped = 0, [], 0
+    for name, key in selected:
+        attributes = tests[key]
+        expected = attributes.get("should_panic")
+        title = f"test {name}{' - should panic' if expected else ''} ... "
+        if "ignore" in attributes and ignored == "skip":
+            reason = attributes["ignore"].items[2:]
+            print(title + "ignored" + (f", {decode_string(reason[0])}" if reason else ""), flush=True)
+            skipped += 1
+            continue
+        if expected is not None and len(expected.items) > 1:
+            arguments = expected.items[1].items
+            expected = decode_string(arguments[-1]) if arguments else ""
+        else:
+            expected = "" if expected is not None else None
+        captured = StringIO()
+        note = None
+        with redirect_stderr(captured):
+            interpreter = Interpreter(program, captured)
+            function = program.functions[key]
+            try:
+                value = interpreter.call(key, ())
+                failed = bool(interpreter.exit_status(value, function.result))
+                if expected is not None:
+                    token = function.name
+                    note = f"test did not panic as expected at {token.source_file}:{token.line}:{token.column}"
+                    failed = True
+            except RustPanic as error:
+                report_panic(interpreter, error, name)
+                failed = expected is None
+                message = str(error)
+                if expected and expected not in message:
+                    failed = True
+                    note = (f"panic did not contain expected string\n      panic message: {display(message, True)}"
+                            f"\n expected substring: {display(expected, True)}")
+            finally:
+                if interpreter.foreign_output:
+                    interpreter.drain_foreign_output(final=True)
+        if note is not None:
+            captured.write(f"note: {note}")
+        print(title + ("FAILED" if failed else "ok"), flush=True)
+        if failed:
+            failures.append((name, captured.getvalue()))
+        else:
+            passed += 1
+    if failures:
+        print("\nfailures:\n")
+        for name, output in failures:
+            if output:
+                print(f"---- {name} stdout ----\n{output}")
+        print("\nfailures:")
+        for name, _ in failures:
+            print(f"    {name}")
+    print(f"\ntest result: {'FAILED' if failures else 'ok'}. {passed} passed; {len(failures)} failed; {skipped} ignored; "
+          f"0 measured; {len(names) - len(selected)} filtered out; finished in 0.00s\n", flush=True)
+    return not failures
+
+
+def cargo_main(argv):
+    """Run, test, or check a Cargo project: python3 rust_in_python.py [run|test|check] [--manifest-path PATH]."""
+    command = argv.pop(0) if argv and argv[0] in CARGO_COMMANDS else "run"
+    rest = argv[argv.index("--") + 1:] if "--" in argv else []
+    argv = argv[:argv.index("--")] if "--" in argv else argv
+    parser = argparse.ArgumentParser(prog=f"rust_in_python.py {command}")
+    parser.add_argument("--manifest-path", type=Path)
+    parser.add_argument("-p", "--package")
+    parser.add_argument("--bin")
+    parser.add_argument("--lib", action="store_true")
+    parser.add_argument("--test", action="append", default=[])
+    parser.add_argument("-F", "--features", action="append", default=[])
+    parser.add_argument("--all-features", action="store_true")
+    parser.add_argument("--no-default-features", action="store_true")
+    parser.add_argument("--release", "-r", action="store_true")
+    parser.add_argument("-q", "--quiet", action="store_true")
+    if command == "test":
+        parser.add_argument("filters", nargs="*")
+    args = parser.parse_args(argv)
+    manifest = args.manifest_path
+    if manifest is None:
+        manifest = next((folder / "Cargo.toml" for folder in (Path.cwd(), *Path.cwd().parents)
+                         if (folder / "Cargo.toml").is_file()), None)
+        if manifest is None:
+            raise RustError(f"could not find Cargo.toml in {Path.cwd()} or any parent directory")
+    manifest = manifest.resolve()
+    if not manifest.is_file():
+        raise RustError(f"manifest path {manifest} does not exist")
+    workspace_manifest = next((folder / "Cargo.toml" for folder in (manifest.parent, *manifest.parent.parents)
+                               if (folder / "Cargo.toml").is_file()
+                               and "workspace" in toml_loads((folder / "Cargo.toml").read_text(encoding="utf-8"))),
+                              manifest)
+    workspace_root = workspace_manifest.parent
+    workspace_data = toml_loads(workspace_manifest.read_text(encoding="utf-8"))
+    workspace = workspace_data.get("workspace", {})
+    packages = {}
+    members = [cargo_package(path / "Cargo.toml", packages, workspace) for pattern in workspace.get("members", ())
+               for path in sorted(workspace_root.glob(pattern)) if (path / "Cargo.toml").is_file()]
+    if "package" in workspace_data:
+        members.insert(0, cargo_package(workspace_manifest, packages, workspace))
+    current = cargo_package(manifest, packages, workspace) if "package" in toml_loads(
+        manifest.read_text(encoding="utf-8")) else None
+    if args.package:
+        selected = [package for package in members or [current] if package.name == args.package]
+        if not selected:
+            raise RustError(f"package {args.package!r} is not a member of the workspace")
+    elif current is not None:
+        selected = [current]
+    else:
+        selected = sorted(members, key=lambda package: package.name)
+    features = [part for item in args.features for part in re.split(r"[ ,]+", item) if part]
+    for package in selected:
+        own = [part for part in features if "/" not in part or len(selected) == 1]
+        if args.all_features:
+            own += list(package.features)
+        cargo_activate(package, {"features": own, "default-features": not args.no_default_features})
+    compiled = {}
+    invocation = Path.cwd()
+    testing = command == "test"
+    if command == "run":
+        candidates = [(package, name, path) for package in selected for name, path in package.bins
+                      if args.bin in {None, name}]
+        if args.bin is None and len(candidates) > 1:
+            candidates = [entry for entry in candidates if entry[1] == entry[0].default_run] or candidates
+        if len(candidates) != 1:
+            names = ", ".join(sorted(name for _, name, _ in candidates)) or "none"
+            raise RustError(f"could not determine which binary to run; use --bin (available binaries: {names})")
+        package, name, path = candidates[0]
+        os.chdir(workspace_root)
+        try:
+            program = cargo_crate(package, path, name.replace("-", "_"), workspace_root,
+                                  with_lib=package.lib is not None and not package.proc_macro, compiled=compiled)
+        finally:
+            os.chdir(invocation)
+        PROGRAM_ARGUMENTS[:] = [os.fspath(workspace_root / "target" / "debug" / name), *rest]
+        return run_program(program) or 0
+    targets = []
+    for package in selected:
+        with_lib = package.lib is not None and not package.proc_macro
+        everything = not (args.lib or args.bin or args.test)
+        if package.lib is not None and (everything or args.lib):
+            if package.proc_macro and testing and re.search(r"#\[\s*test\s*\]", package.lib.read_text(encoding="utf-8")):
+                raise RustError(f"the tests of proc-macro crate {package.name!r} cannot run in the interpreter")
+            targets.append((package, "unittests", package.lib, package.lib_name, False, "--lib"))
+        for name, path in package.bins:
+            if everything or args.bin == name:
+                targets.append((package, "unittests", path, name.replace("-", "_"), with_lib, f"--bin {name}"))
+        for name, path in package.tests:
+            if everything and command == "test" or name in args.test:
+                targets.append((package, "tests", path, name.replace("-", "_"), with_lib, f"--test {name}"))
+    programs = []
+    os.chdir(workspace_root)
+    try:
+        for package, kind, path, crate, with_lib, flag in targets:
+            programs.append(cargo_rustc(package, workspace_root / "target" / "rust-in-python", compiled) and None
+                            if package.proc_macro and path == package.lib else
+                            cargo_crate(package, path, crate, workspace_root, test=testing, with_lib=with_lib,
+                                        compiled=compiled))
+    finally:
+        os.chdir(invocation)
+    if not testing:
+        return 0
+    filters = [*getattr(args, "filters", ()), *(part for part in rest if not part.startswith("-"))]
+    options = {part.split("=")[0] for part in rest if part.startswith("-")}
+    unknown = options - {"--exact", "--ignored", "--include-ignored", "--test-threads", "--quiet", "-q"}
+    if unknown:
+        raise RustError(f"unsupported test harness option {sorted(unknown)[0]}")
+    ignored = "only" if "--ignored" in options else "run" if "--include-ignored" in options else "skip"
+    for (package, kind, path, crate, with_lib, flag), program in zip(targets, programs):
+        label = cargo_label(path, package.manifest.parent)
+        print(f"     Running {'unittests ' if kind == 'unittests' else ''}{label} (rust-in-python)",
+              file=sys.stderr, flush=True)
+        os.chdir(package.manifest.parent)
+        try:
+            ok = cargo_tests(program, filters, exact="--exact" in options, ignored=ignored)
+        finally:
+            os.chdir(invocation)
+        if not ok:
+            print(f"error: test failed, to rerun pass `{flag}`", file=sys.stderr)
+            return 101
+    for package in selected:
+        if package.lib is not None and not (args.lib or args.bin or args.test):
+            print(f"   Doc-tests {package.lib_name}", file=sys.stderr, flush=True)
+            if re.search(r"^\s*//[/!].*```", package.lib.read_text(encoding="utf-8"), re.M):
+                print("note: documentation tests are not run", file=sys.stderr)
+            print("\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; "
+                  "finished in 0.00s\n", flush=True)
+    return 0
+
+
 def main():
+    command_line = sys.argv[1:sys.argv.index("--") if "--" in sys.argv else None]
+    if command_line[:1] and command_line[0] in CARGO_COMMANDS or any(
+            part == "--manifest-path" or part.startswith("--manifest-path=") for part in command_line):
+        try:
+            return cargo_main(sys.argv[1:])
+        except (RustError, OSError, UnicodeError) as error:
+            print(f"error: {error}".replace(MODULE_SEPARATOR, "::"), file=sys.stderr)
+            return 1
+        except RustPanic as error:
+            if error.reported or error.resumed:
+                return 101
+            location = error.location
+            if location is not None and not isinstance(location, str):
+                location = f"{location.source_file}:{location.line}:{location.column}"
+            print(f"\nthread 'main' panicked at {location}:\n{error}{backtrace_note()}", file=sys.stderr)
+            return 101
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", nargs="?", help="Rust source file, or - for stdin")
     parser.add_argument("--demo", action="store_true", help="run a built-in Rust program")
@@ -21816,4 +23234,7 @@ DEEP_STACK_BYTES = 1 << 30
 
 
 if __name__ == "__main__":
-    sys.exit(main_on_deep_stack())
+    exit_status = main_on_deep_stack()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(exit_status)
